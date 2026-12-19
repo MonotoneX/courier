@@ -101,6 +101,7 @@ export function ThreadList() {
     ? (searchQuery.data ?? [])
     : (threadsQuery.data ?? []);
   const isLoading = isSearching ? searchQuery.isLoading : threadsQuery.isLoading;
+  const activeError = isSearching ? searchQuery.error : threadsQuery.error;
 
   const toggleUnread = useToggleUnread();
   const toggleStarred = useToggleStarred();
@@ -358,6 +359,16 @@ export function ThreadList() {
                 className="h-16 animate-pulse rounded-md border border-border bg-surface"
               />
             ))}
+          </div>
+        ) : activeError ? (
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <Mail className="mb-2 h-6 w-6 text-danger" />
+            <p className="text-xs font-medium text-danger">
+              Failed to load messages
+            </p>
+            <p className="mt-1 font-mono text-[0.75rem] text-fg-muted break-all">
+              {String(activeError)}
+            </p>
           </div>
         ) : threads.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
