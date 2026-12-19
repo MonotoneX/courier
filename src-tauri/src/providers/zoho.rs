@@ -26,13 +26,20 @@ pub struct ZohoProvider {
     client_id: String,
     client_secret: String,
     refresh_token: String,
-    token: Arc<Mutex<Option<CachedToken>>>,
+    token: Arc<Mutex<TokenState>>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedToken {
     access_token: String,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TokenState {
+    cached: Option<CachedToken>,
+    backoff_until: Option<Instant>,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -345,17 +352,28 @@ impl ZohoProvider {
             client_id,
             client_secret,
             refresh_token,
-            token: Arc::new(Mutex::new(None)),
+            token: Arc::new(Mutex::new(TokenState::default())),
         }
     }
 
     async fn access_token(&self) -> Result<String> {
         let mut guard = self.token.lock().await;
-        if let Some(tok) = guard.as_ref() {
+        if let Some(tok) = guard.cached.as_ref() {
             if Instant::now() + Duration::from_secs(60) < tok.expires_at {
                 return Ok(tok.access_token.clone());
             }
         }
+        if let Some(until) = guard.backoff_until {
+            if Instant::now() < until {
+                let rem = until.saturating_duration_since(Instant::now()).as_secs();
+                let prev = guard
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("rate limited");
+                bail!("Zoho token refresh paused for {rem}s ({prev})");
+            }
+        }
+
         let url = format!("{}/oauth/v2/token", accounts_base_url(&self.dc));
         let resp = self
             .http
@@ -372,13 +390,19 @@ impl ZohoProvider {
         let status = resp.status();
         let body: TokenResponse = resp.json().await?;
         if let Some(err) = body.error {
-            bail!("Zoho token refresh error ({status}): {err}");
+            let msg = format!("Zoho token refresh error ({status}): {err}");
+            // Back off for 90s on Access Denied / rate limit so Zoho's window can recover
+            guard.backoff_until = Some(Instant::now() + Duration::from_secs(90));
+            guard.last_error = Some(msg.clone());
+            bail!("{msg}");
         }
         let access_token = body
             .access_token
             .ok_or_else(|| anyhow!("Zoho token refresh missing access_token"))?;
         let expires_in = body.expires_in.unwrap_or(3600);
-        *guard = Some(CachedToken {
+        guard.backoff_until = None;
+        guard.last_error = None;
+        guard.cached = Some(CachedToken {
             access_token: access_token.clone(),
             expires_at: Instant::now() + Duration::from_secs(expires_in),
         });
@@ -472,8 +496,9 @@ fn clean_zoho_addr(raw: &str) -> String {
 
 fn classify_zoho_folder(name: &str, folder_type: Option<&str>) -> (&'static str, i64) {
     let ft = folder_type.unwrap_or("").to_lowercase();
-    let n = name.to_lowercase();
-    if ft == "inbox" || n == "inbox" {
+    let n = name.trim().to_lowercase();
+    // Zoho marks custom subfolders of Inbox with folderType="Inbox", so require name=="inbox"
+    if n == "inbox" {
         ("inbox", 1)
     } else if ft == "sent" || n == "sent" {
         ("sent", 2)
