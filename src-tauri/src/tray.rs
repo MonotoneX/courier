@@ -1,0 +1,153 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tracing::warn;
+
+use crate::commands::AppState;
+use crate::settings::save_settings;
+
+pub const TRAY_ID: &str = "courier-tray";
+
+static TRAY_ICON_NORMAL: &[u8] = include_bytes!("../icons/tray.png");
+static TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.png");
+
+pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Courier")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(860.0, 560.0)
+        .resizable(true)
+        .center()
+        .build()?;
+
+    let app_handle = app.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let close_to_tray = app_handle
+                .try_state::<Arc<AppState>>()
+                .map(|s| s.settings.lock().unwrap().close_to_tray)
+                .unwrap_or(true);
+            if close_to_tray {
+                // Allow the WebView window to close & destroy itself to drop idle RAM,
+                // while RunEvent::ExitRequested prevents the Rust process from exiting.
+                let _ = api;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+pub fn toggle_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        // Destroy WebView window on toggle-hide to free WebKitGTK RAM (~15-25 MB idle)
+        let _ = win.destroy();
+    } else if let Err(err) = show_or_create_main_window(app) {
+        warn!("Failed to recreate main window: {err}");
+    }
+}
+
+pub fn update_tray_unread(app: &AppHandle, unread_count: i64) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let bytes = if unread_count > 0 {
+            TRAY_ICON_UNREAD
+        } else {
+            TRAY_ICON_NORMAL
+        };
+        if let Ok(img) = Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(img));
+        }
+        let tooltip = if unread_count > 0 {
+            format!("Courier — {unread_count} unread")
+        } else {
+            "Courier".to_string()
+        };
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
+
+pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
+    let open_item = MenuItem::with_id(app, "open", "Open Courier", true, None::<&str>)?;
+    let compose_item = MenuItem::with_id(app, "compose", "New Email", true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, "sync", "Sync Now", true, None::<&str>)?;
+    let mute_label = if state.settings.lock().unwrap().notifications_muted {
+        "Unmute Notifications"
+    } else {
+        "Mute Notifications"
+    };
+    let mute_item = MenuItem::with_id(app, "mute", mute_label, true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Courier", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &compose_item,
+            &sync_item,
+            &mute_item,
+            &sep,
+            &quit_item,
+        ],
+    )?;
+
+    let icon = Image::from_bytes(TRAY_ICON_NORMAL)?;
+    let state_for_menu = state.clone();
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip("Courier")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        })
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            "open" => {
+                let _ = show_or_create_main_window(app);
+            }
+            "compose" => {
+                let _ = show_or_create_main_window(app);
+                let _ = app.emit("ui:compose", ());
+            }
+            "sync" => {
+                let app_clone = app.clone();
+                let st = state_for_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::sync::sync_all_accounts(app_clone, st).await;
+                });
+            }
+            "mute" => {
+                let mut guard = state_for_menu.settings.lock().unwrap();
+                guard.notifications_muted = !guard.notifications_muted;
+                let _ = save_settings(&state_for_menu.paths, &guard);
+                let _ = app.emit("settings:updated", guard.clone());
+            }
+            "quit" => {
+                state_for_menu.allow_exit();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .build(app)?;
+
+    Ok(())
+}

@@ -1,0 +1,606 @@
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use tauri::{AppHandle, Emitter, State};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    Account, AccountUpdateRequest, AppSettings, Contact, ContactInput, Folder, MessageDetail,
+    ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind, SearchQuery,
+    SendMailRequest, SyncStatus, ThreadSummary, ZohoConnectRequest,
+};
+use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
+use crate::providers::zoho::{authorize_url, exchange_code, fetch_accounts};
+use crate::secrets::{
+    account_refresh_token_key, delete_secret, get_secret, provider_client_id_key,
+    provider_client_secret_key, set_secret,
+};
+use crate::settings::{AppPaths, save_settings};
+use crate::sync::{build_provider, sync_account, sync_all_accounts};
+use crate::tray::update_tray_unread;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub paths: AppPaths,
+    pub settings: Mutex<AppSettings>,
+    pub sync_status: Mutex<SyncStatus>,
+    exit_allowed: AtomicBool,
+}
+
+impl AppState {
+    pub fn new(db: Arc<Database>, paths: AppPaths, settings: AppSettings) -> Self {
+        let unread_total = db.total_unread_inbox().unwrap_or(0);
+        Self {
+            db,
+            paths,
+            settings: Mutex::new(settings),
+            sync_status: Mutex::new(SyncStatus {
+                syncing: false,
+                last_synced_at: None,
+                last_error: None,
+                unread_total,
+            }),
+            exit_allowed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn allow_exit(&self) {
+        self.exit_allowed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_exit_allowed(&self) -> bool {
+        self.exit_allowed.load(Ordering::SeqCst)
+    }
+}
+
+// ---------- Settings ----------
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
+    Ok(state.settings.lock().unwrap().clone())
+}
+
+#[tauri::command]
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> AppResult<AppSettings> {
+    save_settings(&state.paths, &settings)?;
+    *state.settings.lock().unwrap() = settings.clone();
+    let _ = app.emit("settings:updated", settings.clone());
+    Ok(settings)
+}
+
+// ---------- Accounts & OAuth ----------
+
+#[tauri::command]
+pub fn list_accounts(state: State<'_, Arc<AppState>>) -> AppResult<Vec<Account>> {
+    Ok(state.db.list_accounts()?)
+}
+
+#[tauri::command]
+pub fn update_account(
+    state: State<'_, Arc<AppState>>,
+    req: AccountUpdateRequest,
+) -> AppResult<Account> {
+    Ok(state.db.update_account(&req)?)
+}
+
+#[tauri::command]
+pub fn delete_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> AppResult<()> {
+    let _ = delete_secret(&account_refresh_token_key(&account_id));
+    state.db.delete_account(&account_id)?;
+    let unread = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread);
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_provider_credentials_status() -> AppResult<Vec<ProviderCredentialsStatus>> {
+    let providers = [
+        ProviderKind::Zoho,
+        ProviderKind::Google,
+        ProviderKind::Microsoft365,
+    ];
+    let mut out = Vec::new();
+    for prov in providers {
+        let cid = get_secret(&provider_client_id_key(prov.as_str())).unwrap_or(None);
+        let csec = get_secret(&provider_client_secret_key(prov.as_str())).unwrap_or(None);
+        let configured = cid.as_deref().is_some_and(|s| !s.is_empty())
+            && csec.as_deref().is_some_and(|s| !s.is_empty());
+        let preview = cid.map(|s| {
+            if s.len() > 10 {
+                format!("{}…{}", &s[..6], &s[s.len() - 4..])
+            } else {
+                s
+            }
+        });
+        out.push(ProviderCredentialsStatus {
+            provider: prov,
+            configured,
+            client_id_preview: preview,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn save_provider_credentials(
+    input: ProviderCredentialsInput,
+) -> AppResult<ProviderCredentialsStatus> {
+    let cid = input.client_id.trim();
+    let csec = input.client_secret.trim();
+    if cid.is_empty() || csec.is_empty() {
+        return Err(AppError::Message(
+            "Client ID and Client Secret are required".to_string(),
+        ));
+    }
+    set_secret(&provider_client_id_key(input.provider.as_str()), cid)?;
+    set_secret(&provider_client_secret_key(input.provider.as_str()), csec)?;
+    let preview = if cid.len() > 10 {
+        format!("{}…{}", &cid[..6], &cid[cid.len() - 4..])
+    } else {
+        cid.to_string()
+    };
+    Ok(ProviderCredentialsStatus {
+        provider: input.provider,
+        configured: true,
+        client_id_preview: Some(preview),
+    })
+}
+
+#[tauri::command]
+pub async fn connect_zoho_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: ZohoConnectRequest,
+) -> AppResult<Account> {
+    let dc = req.dc.trim().trim_start_matches('.').to_lowercase();
+    let dc = if dc.is_empty() {
+        "com".to_string()
+    } else {
+        dc
+    };
+
+    let client_id = get_secret(&provider_client_id_key("zoho"))?
+        .ok_or_else(|| AppError::Message("Save your Zoho Client ID & Secret first".into()))?;
+    let client_secret = get_secret(&provider_client_secret_key("zoho"))?
+        .ok_or_else(|| AppError::Message("Save your Zoho Client ID & Secret first".into()))?;
+
+    let tokens = if let Some(code) = req
+        .self_client_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        exchange_code(&dc, &client_id, &client_secret, code, None).await?
+    } else {
+        let pkce = PkcePair::generate();
+        let auth_url = authorize_url(&dc, &client_id, OAUTH_REDIRECT_URI, &pkce.state);
+        let code = run_browser_oauth_flow(&auth_url, &pkce.state).await?;
+        exchange_code(
+            &dc,
+            &client_id,
+            &client_secret,
+            &code,
+            Some(OAUTH_REDIRECT_URI),
+        )
+        .await?
+    };
+
+    let zoho_accounts = fetch_accounts(&dc, &tokens.access_token).await?;
+    let primary = zoho_accounts
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Message("No Zoho Mail accounts found on this login".into()))?;
+    let email = primary
+        .email()
+        .ok_or_else(|| AppError::Message("Zoho account missing primary email address".into()))?
+        .to_string();
+    let display_name = primary
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| email.clone());
+
+    let palette = [
+        "#0070f3", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4",
+    ];
+    let existing_count = state.db.list_accounts().map(|v| v.len()).unwrap_or(0);
+    let color = req
+        .color
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| palette[existing_count % palette.len()].to_string());
+
+    let account = state.db.upsert_account(&Account {
+        id: Uuid::new_v4().to_string(),
+        provider: ProviderKind::Zoho,
+        email,
+        display_name,
+        color,
+        remote_account_id: primary.account_id,
+        dc: Some(dc),
+        sync_window_days: 90,
+        notifications_enabled: true,
+        signature: String::new(),
+        last_synced_at: None,
+        created_at: Utc::now().timestamp(),
+    })?;
+
+    set_secret(
+        &account_refresh_token_key(&account.id),
+        &tokens.refresh_token,
+    )?;
+
+    // Kick off background sync immediately for the newly connected account
+    let app_clone = app.clone();
+    let st = state.inner().clone();
+    let acc_clone = account.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = sync_account(&app_clone, &st, &acc_clone).await {
+            warn!("Initial sync failed for {}: {err}", acc_clone.email);
+        }
+        let unread = st.db.total_unread_inbox().unwrap_or(0);
+        update_tray_unread(&app_clone, unread);
+        let _ = app_clone.emit("mail:synced", ());
+    });
+
+    Ok(account)
+}
+
+// ---------- Sync ----------
+
+#[tauri::command]
+pub fn get_sync_status(state: State<'_, Arc<AppState>>) -> AppResult<SyncStatus> {
+    let mut status = state.sync_status.lock().unwrap().clone();
+    status.unread_total = state.db.total_unread_inbox().unwrap_or(status.unread_total);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn trigger_sync(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+) -> AppResult<()> {
+    let st = state.inner().clone();
+    if let Some(id) = account_id {
+        if let Some(acc) = st.db.get_account(&id)? {
+            sync_account(&app, &st, &acc).await?;
+            let unread = st.db.total_unread_inbox().unwrap_or(0);
+            update_tray_unread(&app, unread);
+            let _ = app.emit("mail:synced", ());
+        }
+    } else {
+        sync_all_accounts(app, st).await;
+    }
+    Ok(())
+}
+
+// ---------- Folders, Threads & Messages ----------
+
+#[tauri::command]
+pub fn list_folders(
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+) -> AppResult<Vec<Folder>> {
+    Ok(state.db.list_folders(account_id.as_deref())?)
+}
+
+#[tauri::command]
+pub fn list_threads(
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    folder_role: Option<String>,
+    starred_only: bool,
+    limit: i64,
+    offset: i64,
+) -> AppResult<Vec<ThreadSummary>> {
+    let threaded = state.settings.lock().unwrap().threaded_view;
+    Ok(state.db.list_threads(
+        account_id.as_deref(),
+        folder_id.as_deref(),
+        folder_role.as_deref(),
+        starred_only,
+        threaded,
+        limit,
+        offset,
+    )?)
+}
+
+#[tauri::command]
+pub fn search_threads(
+    state: State<'_, Arc<AppState>>,
+    req: SearchQuery,
+) -> AppResult<Vec<ThreadSummary>> {
+    Ok(state.db.search_threads(&req)?)
+}
+
+#[tauri::command]
+pub async fn get_thread_messages(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<Vec<MessageDetail>> {
+    let mut messages = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let needs_body = messages.iter().any(|m| m.body_html.is_none());
+    if needs_body {
+        if let Some(account) = state.db.get_account(&account_id)? {
+            if let Ok(provider) = build_provider(&account) {
+                for msg in &mut messages {
+                    if msg.body_html.is_none() {
+                        if let Ok(body) = provider
+                            .fetch_message_body(&msg.id, &msg.remote_folder_id, &msg.remote_id)
+                            .await
+                        {
+                            let snippet = body
+                                .body_text
+                                .as_deref()
+                                .map(|t| t.chars().take(180).collect::<String>())
+                                .unwrap_or_default();
+                            let _ = state.db.update_message_body(
+                                &msg.id,
+                                body.body_html.as_deref(),
+                                body.body_text.as_deref(),
+                                &snippet,
+                            );
+                            let _ = state
+                                .db
+                                .replace_message_attachments(&msg.id, &body.attachments);
+                            msg.body_html = body.body_html;
+                            msg.body_text = body.body_text;
+                            msg.attachments = body.attachments;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(messages)
+}
+
+#[tauri::command]
+pub async fn set_thread_unread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+    unread: bool,
+) -> AppResult<()> {
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    state.db.set_thread_unread(&account_id, &thread_id, unread)?;
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+
+    if let Some(account) = state.db.get_account(&account_id)? {
+        if let Ok(provider) = build_provider(&account) {
+            for m in msgs {
+                if let Err(err) = provider.set_unread(&m.remote_id, unread).await {
+                    warn!("Remote set_unread failed for {}: {err}", m.remote_id);
+                }
+            }
+        }
+    }
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_thread_starred(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+    starred: bool,
+) -> AppResult<()> {
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    state
+        .db
+        .set_thread_starred(&account_id, &thread_id, starred)?;
+
+    if let Some(account) = state.db.get_account(&account_id)? {
+        if let Ok(provider) = build_provider(&account) {
+            for m in msgs {
+                if let Err(err) = provider.set_starred(&m.remote_id, starred).await {
+                    warn!("Remote set_starred failed for {}: {err}", m.remote_id);
+                }
+            }
+        }
+    }
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn archive_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<()> {
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let archive = state
+        .db
+        .find_folder_by_role(&account_id, "archive")?
+        .ok_or_else(|| AppError::Message("No Archive folder found for this account".into()))?;
+
+    state
+        .db
+        .move_thread_to_folder(&account_id, &thread_id, &archive.id, &archive.remote_id)?;
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+
+    if let Some(account) = state.db.get_account(&account_id)? {
+        if let Ok(provider) = build_provider(&account) {
+            for m in msgs {
+                if let Err(err) = provider.move_message(&m.remote_id, &archive.remote_id).await {
+                    warn!("Remote archive failed for {}: {err}", m.remote_id);
+                }
+            }
+        }
+    }
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn trash_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<()> {
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let trash = state.db.find_folder_by_role(&account_id, "trash")?;
+
+    if let Some(trash_folder) = trash {
+        state.db.move_thread_to_folder(
+            &account_id,
+            &thread_id,
+            &trash_folder.id,
+            &trash_folder.remote_id,
+        )?;
+        if let Some(account) = state.db.get_account(&account_id)? {
+            if let Ok(provider) = build_provider(&account) {
+                for m in msgs {
+                    let _ = provider
+                        .move_message(&m.remote_id, &trash_folder.remote_id)
+                        .await;
+                }
+            }
+        }
+    } else {
+        state.db.delete_thread_local(&account_id, &thread_id)?;
+        if let Some(account) = state.db.get_account(&account_id)? {
+            if let Ok(provider) = build_provider(&account) {
+                for m in msgs {
+                    let _ = provider
+                        .delete_message(&m.remote_folder_id, &m.remote_id)
+                        .await;
+                }
+            }
+        }
+    }
+
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_mail(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: SendMailRequest,
+) -> AppResult<()> {
+    let account = state
+        .db
+        .get_account(&req.account_id)?
+        .ok_or_else(|| AppError::Message("Selected account not found".into()))?;
+    let provider = build_provider(&account)?;
+    provider.send_mail(&account.email, &req).await?;
+
+    // Auto-add recipients to contacts
+    for addr in req
+        .to
+        .split(',')
+        .chain(req.cc.as_deref().unwrap_or("").split(','))
+    {
+        let clean = addr.trim();
+        if clean.contains('@') {
+            let _ = state.db.upsert_contact(
+                &ContactInput {
+                    id: None,
+                    account_id: Some(account.id.clone()),
+                    name: String::new(),
+                    email: clean.to_string(),
+                    phone: String::new(),
+                    company: String::new(),
+                    notes: String::new(),
+                },
+                "auto",
+                None,
+            );
+        }
+    }
+
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_attachment(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    remote_folder_id: String,
+    remote_message_id: String,
+    remote_attachment_id: String,
+    filename: String,
+) -> AppResult<String> {
+    let account = state
+        .db
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::Message("Account not found".into()))?;
+    let provider = build_provider(&account)?;
+    let bytes = provider
+        .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
+        .await?;
+
+    let safe_name = filename.replace(['/', '\\'], "_");
+    let dest = state.paths.attachments_cache_dir().join(&safe_name);
+    fs::write(&dest, bytes)?;
+    let _ = open::that(&dest);
+    Ok(dest.display().to_string())
+}
+
+// ---------- Contacts ----------
+
+#[tauri::command]
+pub fn list_contacts(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+) -> AppResult<Vec<Contact>> {
+    Ok(state.db.list_contacts(query.as_deref())?)
+}
+
+#[tauri::command]
+pub fn save_contact(state: State<'_, Arc<AppState>>, input: ContactInput) -> AppResult<Contact> {
+    if input.email.trim().is_empty() {
+        return Err(AppError::Message("Contact email is required".into()));
+    }
+    Ok(state.db.upsert_contact(&input, "local", None)?)
+}
+
+#[tauri::command]
+pub fn delete_contact(state: State<'_, Arc<AppState>>, contact_id: String) -> AppResult<()> {
+    Ok(state.db.delete_contact(&contact_id)?)
+}
+
+// ---------- Privacy (Trusted Senders) ----------
+
+#[tauri::command]
+pub fn list_trusted_senders(state: State<'_, Arc<AppState>>) -> AppResult<Vec<String>> {
+    Ok(state.db.list_trusted_senders()?)
+}
+
+#[tauri::command]
+pub fn add_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> AppResult<()> {
+    Ok(state.db.add_trusted_sender(&email)?)
+}
+
+#[tauri::command]
+pub fn remove_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> AppResult<()> {
+    Ok(state.db.remove_trusted_sender(&email)?)
+}

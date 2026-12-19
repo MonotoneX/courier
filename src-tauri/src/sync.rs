@@ -1,0 +1,217 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use tauri::{AppHandle, Emitter};
+use tracing::{error, info, warn};
+
+use crate::commands::AppState;
+use crate::db::{UpsertFolder, UpsertMessage};
+use crate::models::{Account, ContactInput, ProviderKind, SyncStatus};
+use crate::notifications::{MailNotificationPayload, send_mail_notification};
+use crate::providers::MailProvider;
+use crate::providers::zoho::ZohoProvider;
+use crate::secrets::{
+    account_refresh_token_key, get_secret, provider_client_id_key, provider_client_secret_key,
+};
+use crate::tray::update_tray_unread;
+
+pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
+    match &account.provider {
+        ProviderKind::Zoho => {
+            let client_id = get_secret(&provider_client_id_key("zoho"))?
+                .context("Zoho OAuth Client ID not found in OS keyring")?;
+            let client_secret = get_secret(&provider_client_secret_key("zoho"))?
+                .context("Zoho OAuth Client Secret not found in OS keyring")?;
+            let refresh_token = get_secret(&account_refresh_token_key(&account.id))?
+                .context("Zoho refresh token not found in OS keyring")?;
+            let dc = account.dc.clone().unwrap_or_else(|| "com".to_string());
+            Ok(Box::new(ZohoProvider::new(
+                dc,
+                account.remote_account_id.clone(),
+                client_id,
+                client_secret,
+                refresh_token,
+            )))
+        }
+        other => bail!("Provider {:?} is scheduled for a later milestone", other),
+    }
+}
+
+pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<()> {
+    let provider = build_provider(account)?;
+    let is_initial_sync = account.last_synced_at.is_none();
+
+    let remote_folders = provider.list_folders().await?;
+    let mut folder_map: Vec<(String, String, String)> = Vec::new();
+    for rf in remote_folders {
+        let local_id = state.db.upsert_folder(&UpsertFolder {
+            account_id: account.id.clone(),
+            remote_id: rf.remote_id.clone(),
+            name: rf.name,
+            role: rf.role.clone(),
+            sort_order: rf.sort_order,
+        })?;
+        folder_map.push((local_id, rf.remote_id, rf.role));
+    }
+
+    let cutoff_ts = if account.sync_window_days > 0 {
+        Utc::now().timestamp() - account.sync_window_days * 86_400
+    } else {
+        0
+    };
+
+    let notifications_allowed =
+        account.notifications_enabled && !state.settings.lock().unwrap().notifications_muted;
+
+    for (local_folder_id, remote_folder_id, role) in folder_map {
+        // Prioritize primary folders first; fetch up to 50 recent messages per folder per cycle
+        let limit = if role == "inbox" { 50 } else { 30 };
+        let messages = match provider.list_messages(&remote_folder_id, 0, limit).await {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(
+                    "Failed to list messages for account {} folder {}: {err}",
+                    account.email, remote_folder_id
+                );
+                continue;
+            }
+        };
+
+        for msg in messages {
+            if cutoff_ts > 0 && msg.received_at > 0 && msg.received_at < cutoff_ts {
+                continue;
+            }
+
+            let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
+                account_id: account.id.clone(),
+                folder_id: local_folder_id.clone(),
+                remote_id: msg.remote_id.clone(),
+                remote_folder_id: msg.remote_folder_id.clone(),
+                thread_id: msg.thread_id.clone(),
+                subject: msg.subject.clone(),
+                from_name: msg.from_name.clone(),
+                from_email: msg.from_email.clone(),
+                to_addrs: msg.to_addrs.clone(),
+                cc_addrs: msg.cc_addrs.clone(),
+                received_at: msg.received_at,
+                unread: msg.unread,
+                starred: msg.starred,
+                has_attachments: msg.has_attachments,
+                snippet: msg.snippet.clone(),
+                body_html: None,
+                body_text: None,
+            })?;
+
+            // Auto-populate contact book from sender addresses
+            if !msg.from_email.is_empty() && msg.from_email.contains('@') {
+                let _ = state.db.upsert_contact(
+                    &ContactInput {
+                        id: None,
+                        account_id: Some(account.id.clone()),
+                        name: msg.from_name.clone(),
+                        email: msg.from_email.clone(),
+                        phone: String::new(),
+                        company: String::new(),
+                        notes: String::new(),
+                    },
+                    "auto",
+                    None,
+                );
+            }
+
+            // Fire actionable D-Bus notification for newly arrived unread inbox mail (not on first sync)
+            if is_new && !is_initial_sync && msg.unread && role == "inbox" && notifications_allowed {
+                let _ = state.db.mark_message_notified(&local_msg_id);
+                send_mail_notification(
+                    app.clone(),
+                    state.db.clone(),
+                    MailNotificationPayload {
+                        account_id: account.id.clone(),
+                        thread_id: msg.thread_id.clone(),
+                        sender: if msg.from_name.is_empty() {
+                            msg.from_email.clone()
+                        } else {
+                            msg.from_name.clone()
+                        },
+                        subject: msg.subject.clone(),
+                        snippet: msg.snippet.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Best-effort remote contacts sync
+    if let Ok(remote_contacts) = provider.list_contacts().await {
+        for rc in remote_contacts {
+            let mut input = rc.input;
+            input.account_id = Some(account.id.clone());
+            let _ = state
+                .db
+                .upsert_contact(&input, account.provider.as_str(), Some(&rc.remote_id));
+        }
+    }
+
+    state
+        .db
+        .set_account_last_synced(&account.id, Utc::now().timestamp())?;
+    Ok(())
+}
+
+pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
+    {
+        let mut status = state.sync_status.lock().unwrap();
+        if status.syncing {
+            return;
+        }
+        status.syncing = true;
+        status.last_error = None;
+        let _ = app.emit("sync:status", status.clone());
+    }
+
+    let accounts = match state.db.list_accounts() {
+        Ok(a) => a,
+        Err(err) => {
+            error!("Failed to list accounts for sync: {err}");
+            Vec::new()
+        }
+    };
+
+    let mut last_error: Option<String> = None;
+    for account in &accounts {
+        info!("Syncing account {}", account.email);
+        if let Err(err) = sync_account(&app, &state, account).await {
+            error!("Sync failed for {}: {err}", account.email);
+            last_error = Some(format!("{}: {err}", account.email));
+        }
+    }
+
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+
+    let final_status = SyncStatus {
+        syncing: false,
+        last_synced_at: Some(Utc::now().timestamp()),
+        last_error,
+        unread_total,
+    };
+    *state.sync_status.lock().unwrap() = final_status.clone();
+    let _ = app.emit("sync:status", final_status);
+    let _ = app.emit("mail:synced", ());
+}
+
+pub fn spawn_background_sync_loop(app: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        // Initial sync shortly after launch
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        sync_all_accounts(app.clone(), state.clone()).await;
+
+        loop {
+            let secs = state.settings.lock().unwrap().sync_interval_secs.max(15);
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            sync_all_accounts(app.clone(), state.clone()).await;
+        }
+    });
+}
