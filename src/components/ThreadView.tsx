@@ -125,127 +125,97 @@ function isRichStyledHtml(html: string): boolean {
   );
 }
 
-function AutoHeightEmailFrame({
-  title,
-  srcDoc,
+/**
+ * Renders DOMPurify-sanitized HTML email inside an isolated Shadow DOM root.
+ * Avoids WebKitGTK's software-composited iframe scroll jitter (especially with
+ * inline photos under WEBKIT_DISABLE_DMABUF_RENDERER=1) while keeping email CSS
+ * completely isolated from Courier's UI styles.
+ */
+function ShadowEmailBody({
+  sanitizedHtml,
   renderDark,
+  readingFontSize,
 }: {
-  title: string;
-  srcDoc: string;
+  sanitizedHtml: string;
   renderDark: boolean;
+  readingFontSize: number;
 }) {
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [height, setHeight] = useState(260);
-
-  const measure = () => {
-    const iframe = iframeRef.current;
-    const doc = iframe?.contentDocument;
-    if (!doc) return;
-    const h = Math.max(
-      doc.body?.scrollHeight ?? 0,
-      doc.documentElement?.scrollHeight ?? 0,
-      120,
-    );
-    setHeight(h + 8);
-  };
+  const hostRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const iframe = iframeRef.current;
-    if (!iframe) return;
-    let ro: ResizeObserver | null = null;
+    const host = hostRef.current;
+    if (!host) return;
+    const shadow = host.shadowRoot ?? host.attachShadow({ mode: "open" });
 
-    const onLoad = () => {
-      measure();
-      const doc = iframe.contentDocument;
-      if (!doc?.body) return;
-      if (typeof ResizeObserver !== "undefined") {
-        ro = new ResizeObserver(() => measure());
-        ro.observe(doc.body);
-      }
-      doc.querySelectorAll("img").forEach((img) => {
-        if (!img.complete) {
-          img.addEventListener("load", measure, { once: true });
-          img.addEventListener("error", measure, { once: true });
-        }
-      });
-    };
+    const bg = renderDark ? "#0a0a0a" : "#ffffff";
+    const fg = renderDark ? "#f4f4f5" : "#18181b";
+    const muted = renderDark ? "#a1a1aa" : "#52525b";
+    const border = renderDark ? "#27272a" : "#e4e4e7";
 
-    iframe.addEventListener("load", onLoad);
-    return () => {
-      iframe.removeEventListener("load", onLoad);
-      ro?.disconnect();
-    };
-  }, [srcDoc]);
+    shadow.innerHTML = `<style>
+  :host {
+    display: block;
+    contain: content;
+    color-scheme: ${renderDark ? "dark" : "light"};
+  }
+  .email-root {
+    margin: 0;
+    padding: 18px 20px;
+    background: ${bg};
+    color: ${fg};
+    font-family: "Geist Variable", "Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: ${readingFontSize}px;
+    font-weight: 400;
+    line-height: 1.65;
+    max-width: 100%;
+    overflow-x: auto;
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  .email-root *, .email-root *::before, .email-root *::after {
+    box-sizing: border-box;
+  }
+  .email-root a { color: #0070f3; }
+  .email-root img {
+    max-width: 100%;
+    height: auto;
+  }
+  .email-root pre, .email-root code {
+    font-family: "Geist Mono Variable", "Geist Mono", ui-monospace, monospace;
+    font-size: 0.9em;
+    white-space: pre-wrap;
+  }
+  .email-root blockquote {
+    margin: 0.75em 0;
+    padding-left: 0.9em;
+    border-left: 2px solid ${border};
+    color: ${muted};
+  }
+  .email-root table { max-width: 100% !important; }
+  .email-root hr { border: none; border-top: 1px solid ${border}; }
+</style><div class="email-root">${sanitizedHtml}</div>`;
+
+    // Ensure all links open externally and images decode asynchronously
+    shadow.querySelectorAll("a").forEach((a) => {
+      a.setAttribute("target", "_blank");
+      a.setAttribute("rel", "noopener noreferrer");
+    });
+    shadow.querySelectorAll("img").forEach((img) => {
+      img.setAttribute("decoding", "async");
+      img.setAttribute("loading", "lazy");
+    });
+  }, [sanitizedHtml, renderDark, readingFontSize]);
 
   return (
-    <iframe
-      ref={iframeRef}
-      title={title}
-      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-      scrolling="no"
-      srcDoc={srcDoc}
-      style={{ height: `${height}px` }}
-      className={`block w-full border-0 ${
+    <div
+      ref={hostRef}
+      className={`w-full overflow-hidden ${
         renderDark
           ? "bg-[#0a0a0a]"
           : "rounded-md bg-white shadow-sm ring-1 ring-black/10"
       }`}
     />
   );
-}
-
-function buildIframeSrcDoc(
-  sanitizedHtml: string,
-  renderDark: boolean,
-  readingFontSize: number,
-): string {
-  const bg = renderDark ? "#0a0a0a" : "#ffffff";
-  const fg = renderDark ? "#f4f4f5" : "#18181b";
-  const muted = renderDark ? "#a1a1aa" : "#52525b";
-  const border = renderDark ? "#27272a" : "#e4e4e7";
-
-  return `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<base target="_blank" />
-<style>
-  *, *::before, *::after { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 18px 20px;
-    background: ${bg};
-    color: ${fg};
-    font-family: "Inter", "Geist", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    font-size: ${readingFontSize}px;
-    font-weight: 400;
-    line-height: 1.65;
-    max-width: 100%;
-    overflow-x: auto;
-    overflow-y: hidden;
-    word-wrap: break-word;
-    overflow-wrap: anywhere;
-    color-scheme: ${renderDark ? "dark" : "light"};
-  }
-  a { color: #0070f3; }
-  img { max-width: 100%; height: auto; }
-  pre, code {
-    font-family: "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
-    font-size: 0.9em;
-    white-space: pre-wrap;
-  }
-  blockquote {
-    margin: 0.75em 0;
-    padding-left: 0.9em;
-    border-left: 2px solid ${border};
-    color: ${muted};
-  }
-  table { max-width: 100% !important; }
-  hr { border: none; border-top: 1px solid ${border}; }
-</style>
-</head>
-<body>${sanitizedHtml}</body>
-</html>`;
 }
 
 function buildQuotedHtml(msg: MessageDetail): string {
@@ -645,13 +615,7 @@ export function ThreadView({
                 ? forceDarkMap[msg.id]
                 : defaultDarkForMsg;
 
-            const iframeSrcDoc = sanitized
-              ? buildIframeSrcDoc(
-                  sanitized.html,
-                  renderDark,
-                  settings.readingFontSize,
-                )
-              : null;
+            const hasHtmlBody = Boolean(sanitized);
 
             const cleanTo = cleanAddressHeader(msg.toAddrs);
             const cleanCc = cleanAddressHeader(msg.ccAddrs);
@@ -749,7 +713,7 @@ export function ThreadView({
                         ? formatFullDate(msg.receivedAt)
                         : formatShortDate(msg.receivedAt)}
                     </span>
-                    {isExpanded && iframeSrcDoc && (
+                    {isExpanded && hasHtmlBody && (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -839,11 +803,11 @@ export function ThreadView({
 
                     {/* Body */}
                     <div className={renderDark ? "p-0" : "p-3 bg-surface/40"}>
-                      {iframeSrcDoc ? (
-                        <AutoHeightEmailFrame
-                          title={`Message ${msg.id}`}
-                          srcDoc={iframeSrcDoc}
+                      {sanitized ? (
+                        <ShadowEmailBody
+                          sanitizedHtml={sanitized.html}
                           renderDark={renderDark}
+                          readingFontSize={settings.readingFontSize}
                         />
                       ) : (
                         <pre
