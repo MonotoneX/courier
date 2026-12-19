@@ -192,6 +192,49 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     state
         .db
         .set_account_last_synced(&account.id, Utc::now().timestamp())?;
+
+    // Background-prefetch the 25 most recent uncached Inbox/Sent message bodies
+    // so clicking recent threads opens instantaneously from SQLite.
+    if let Ok(uncached) = state.db.list_uncached_inbox_messages(&account.id, 25) {
+        if !uncached.is_empty() {
+            let db_clone = state.db.clone();
+            let acc_clone = account.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(prov) = build_provider(&acc_clone) {
+                    let prov: Arc<dyn MailProvider> = Arc::from(prov);
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let mut set = tokio::task::JoinSet::new();
+                    for (local_id, remote_folder_id, remote_id) in uncached {
+                        let p = prov.clone();
+                        let db = db_clone.clone();
+                        let s = sem.clone();
+                        set.spawn(async move {
+                            let _permit = s.acquire().await;
+                            if let Ok(body) = p
+                                .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
+                                .await
+                            {
+                                let snippet = body
+                                    .body_text
+                                    .as_deref()
+                                    .map(|t| t.chars().take(180).collect::<String>())
+                                    .unwrap_or_default();
+                                let _ = db.update_message_body(
+                                    &local_id,
+                                    body.body_html.as_deref(),
+                                    body.body_text.as_deref(),
+                                    &snippet,
+                                );
+                                let _ = db.replace_message_attachments(&local_id, &body.attachments);
+                            }
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
+                }
+            });
+        }
+    }
+
     Ok(())
 }
 

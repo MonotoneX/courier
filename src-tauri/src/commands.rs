@@ -2,6 +2,8 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use tauri::{AppHandle, Emitter, State};
 use tracing::warn;
@@ -10,12 +12,14 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Account, AccountUpdateRequest, AppSettings, Contact, ContactInput, Folder, MessageDetail,
-    ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind, SearchQuery,
-    SendMailRequest, SyncStatus, ThreadSummary, ZohoConnectRequest,
+    Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, Contact, ContactInput,
+    Folder, MessageDetail, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
+    SearchQuery, SendMailRequest, SyncStatus, ThreadSummary, ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
-use crate::providers::zoho::{authorize_url, exchange_code, fetch_accounts};
+use crate::providers::zoho::{
+    authorize_url, exchange_code, fetch_accounts, guess_mime_from_filename,
+};
 use crate::secrets::{
     account_refresh_token_key, delete_secret, get_secret, provider_client_id_key,
     provider_client_secret_key, set_secret,
@@ -334,34 +338,51 @@ pub async fn get_thread_messages(
     thread_id: String,
 ) -> AppResult<Vec<MessageDetail>> {
     let mut messages = state.db.get_thread_messages(&account_id, &thread_id)?;
-    let needs_body = messages.iter().any(|m| m.body_html.is_none());
-    if needs_body {
+    let missing_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.body_html.is_none())
+        .map(|(i, _)| i)
+        .collect();
+
+    if !missing_indices.is_empty() {
         if let Some(account) = state.db.get_account(&account_id)? {
             if let Ok(provider) = build_provider(&account) {
-                for msg in &mut messages {
-                    if msg.body_html.is_none() {
-                        if let Ok(body) = provider
-                            .fetch_message_body(&msg.id, &msg.remote_folder_id, &msg.remote_id)
-                            .await
-                        {
-                            let snippet = body
-                                .body_text
-                                .as_deref()
-                                .map(|t| t.chars().take(180).collect::<String>())
-                                .unwrap_or_default();
-                            let _ = state.db.update_message_body(
-                                &msg.id,
-                                body.body_html.as_deref(),
-                                body.body_text.as_deref(),
-                                &snippet,
-                            );
-                            let _ = state
-                                .db
-                                .replace_message_attachments(&msg.id, &body.attachments);
-                            msg.body_html = body.body_html;
-                            msg.body_text = body.body_text;
-                            msg.attachments = body.attachments;
-                        }
+                let provider: Arc<dyn crate::providers::MailProvider> = Arc::from(provider);
+                let mut join_set = tokio::task::JoinSet::new();
+
+                for idx in missing_indices {
+                    let p = provider.clone();
+                    let local_id = messages[idx].id.clone();
+                    let remote_folder_id = messages[idx].remote_folder_id.clone();
+                    let remote_id = messages[idx].remote_id.clone();
+                    join_set.spawn(async move {
+                        let res = p
+                            .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
+                            .await;
+                        (idx, local_id, res)
+                    });
+                }
+
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok((idx, local_id, Ok(body))) = joined {
+                        let snippet = body
+                            .body_text
+                            .as_deref()
+                            .map(|t| t.chars().take(180).collect::<String>())
+                            .unwrap_or_default();
+                        let _ = state.db.update_message_body(
+                            &local_id,
+                            body.body_html.as_deref(),
+                            body.body_text.as_deref(),
+                            &snippet,
+                        );
+                        let _ = state
+                            .db
+                            .replace_message_attachments(&local_id, &body.attachments);
+                        messages[idx].body_html = body.body_html;
+                        messages[idx].body_text = body.body_text;
+                        messages[idx].attachments = body.attachments;
                     }
                 }
             }
@@ -549,20 +570,56 @@ pub async fn download_attachment(
     remote_attachment_id: String,
     filename: String,
 ) -> AppResult<String> {
-    let account = state
-        .db
-        .get_account(&account_id)?
-        .ok_or_else(|| AppError::Message("Account not found".into()))?;
-    let provider = build_provider(&account)?;
-    let bytes = provider
-        .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
-        .await?;
-
     let safe_name = filename.replace(['/', '\\'], "_");
     let dest = state.paths.attachments_cache_dir().join(&safe_name);
-    fs::write(&dest, bytes)?;
+    if !dest.exists() {
+        let account = state
+            .db
+            .get_account(&account_id)?
+            .ok_or_else(|| AppError::Message("Account not found".into()))?;
+        let provider = build_provider(&account)?;
+        let bytes = provider
+            .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
+            .await?;
+        fs::write(&dest, bytes)?;
+    }
     let _ = open::that(&dest);
     Ok(dest.display().to_string())
+}
+
+#[tauri::command]
+pub async fn get_attachment_preview(
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    remote_folder_id: String,
+    remote_message_id: String,
+    remote_attachment_id: String,
+    filename: String,
+) -> AppResult<AttachmentPreviewData> {
+    let safe_name = filename.replace(['/', '\\'], "_");
+    let dest = state.paths.attachments_cache_dir().join(&safe_name);
+    let bytes = if dest.exists() {
+        fs::read(&dest)?
+    } else {
+        let account = state
+            .db
+            .get_account(&account_id)?
+            .ok_or_else(|| AppError::Message("Account not found".into()))?;
+        let provider = build_provider(&account)?;
+        let downloaded = provider
+            .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
+            .await?;
+        fs::write(&dest, &downloaded)?;
+        downloaded
+    };
+
+    let content_type = guess_mime_from_filename(&filename).to_string();
+    Ok(AttachmentPreviewData {
+        filename,
+        content_type,
+        data_base64: STANDARD.encode(&bytes),
+        cached_path: dest.display().to_string(),
+    })
 }
 
 // ---------- Contacts ----------

@@ -791,6 +791,35 @@ impl Database {
         Ok(())
     }
 
+    /// Returns `(local_id, remote_folder_id, remote_id)` for recent messages missing a cached body.
+    pub fn list_uncached_inbox_messages(
+        &self,
+        account_id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT m.id, m.remote_folder_id, m.remote_id
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.account_id = ?1
+              AND m.body_html IS NULL
+              AND f.role IN ('inbox', 'sent')
+            ORDER BY m.received_at DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![account_id, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // ---------- SQLite FTS5 + strsim Fuzzy Search ----------
 
     pub fn search_threads(&self, req: &SearchQuery) -> Result<Vec<ThreadSummary>> {

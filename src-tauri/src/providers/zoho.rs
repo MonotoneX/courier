@@ -147,12 +147,82 @@ struct ZohoMessageContent {
 
 #[derive(Debug, Deserialize)]
 struct ZohoAttachmentMeta {
-    #[serde(rename = "attachmentId")]
+    #[serde(rename = "attachmentId", deserialize_with = "de_string_or_null")]
     attachment_id: String,
-    #[serde(rename = "attachmentName")]
+    #[serde(rename = "attachmentName", deserialize_with = "de_string_or_null")]
     attachment_name: String,
-    #[serde(rename = "attachmentSize")]
+    #[serde(rename = "attachmentSize", default)]
     attachment_size: Option<i64>,
+    #[serde(rename = "cid", default, deserialize_with = "de_opt_string")]
+    cid: Option<String>,
+}
+
+pub fn guess_mime_from_filename(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "rs" | "py" | "go" | "nix" | "toml" | "yaml" | "yml" | "sh" => "text/plain",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Extracts quoted `src="..."` or `src='...'` URLs from HTML.
+fn extract_img_srcs(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find("src=") {
+        let start = i + pos + 4;
+        if start >= bytes.len() {
+            break;
+        }
+        let quote = bytes[start];
+        if quote == b'"' || quote == b'\'' {
+            if let Some(end_rel) = html[start + 1..].find(quote as char) {
+                let raw = &html[start + 1..start + 1 + end_rel];
+                if !raw.is_empty() && !raw.starts_with("data:") {
+                    out.push(raw.to_string());
+                }
+                i = start + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i = start;
+    }
+    out
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -589,43 +659,33 @@ impl MailProvider for ZohoProvider {
         remote_message_id: &str,
     ) -> Result<RemoteMessageBody> {
         let token = self.access_token().await?;
+        let base = mail_base_url(&self.dc);
         let content_url = format!(
-            "{}/api/accounts/{}/folders/{}/messages/{}/content",
-            mail_base_url(&self.dc),
-            self.remote_account_id,
-            remote_folder_id,
-            remote_message_id
+            "{base}/api/accounts/{}/folders/{}/messages/{}/content",
+            self.remote_account_id, remote_folder_id, remote_message_id
         );
-        let resp = self
-            .http
-            .get(&content_url)
-            .header("Authorization", Self::auth_header(&token))
-            .send()
-            .await?;
+        let att_url = format!(
+            "{base}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo",
+            self.remote_account_id, remote_folder_id, remote_message_id
+        );
+
+        let auth = Self::auth_header(&token);
+        let (content_res, att_res) = tokio::join!(
+            self.http.get(&content_url).header("Authorization", &auth).send(),
+            self.http.get(&att_url).header("Authorization", &auth).send(),
+        );
+
+        let resp = content_res?;
         let status = resp.status();
         if !status.is_success() {
             let txt = resp.text().await.unwrap_or_default();
             bail!("Zoho fetch_message_body failed ({status}): {txt}");
         }
         let env: ApiEnvelope<ZohoMessageContent> = resp.json().await?;
-        let html = env.data.content.unwrap_or_default();
+        let mut html = env.data.content.unwrap_or_default();
         let plain = strip_html_tags(&html);
 
-        // Fetch attachments metadata (best effort)
-        let att_url = format!(
-            "{}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo",
-            mail_base_url(&self.dc),
-            self.remote_account_id,
-            remote_folder_id,
-            remote_message_id
-        );
-        let attachments = match self
-            .http
-            .get(&att_url)
-            .header("Authorization", Self::auth_header(&token))
-            .send()
-            .await
-        {
+        let parsed_atts: Vec<ZohoAttachmentMeta> = match att_res {
             Ok(r) if r.status().is_success() => {
                 let val: serde_json::Value = r.json().await.unwrap_or_default();
                 let arr = val
@@ -633,23 +693,96 @@ impl MailProvider for ZohoProvider {
                     .and_then(|d| d.get("attachments"))
                     .cloned()
                     .unwrap_or(serde_json::Value::Array(vec![]));
-                let parsed: Vec<ZohoAttachmentMeta> =
-                    serde_json::from_value(arr).unwrap_or_default();
-                parsed
-                    .into_iter()
-                    .map(|a| AttachmentMeta {
-                        id: Uuid::new_v4().to_string(),
-                        message_id: local_message_id.to_string(),
-                        remote_id: a.attachment_id,
-                        filename: a.attachment_name,
-                        content_type: "application/octet-stream".to_string(),
-                        size_bytes: a.attachment_size.unwrap_or(0),
-                        is_inline: false,
-                    })
-                    .collect()
+                serde_json::from_value(arr).unwrap_or_default()
             }
             _ => Vec::new(),
         };
+
+        // Resolve inline/signature images that Zoho serves via authenticated relative URLs,
+        // Zoho ImageDisplay URLs, or `cid:` references.
+        let srcs = extract_img_srcs(&html);
+        let mut inline_att_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for raw_src in srcs {
+            let decoded_src = decode_html_entities(&raw_src);
+            if let Some(cid_ref) = decoded_src.strip_prefix("cid:") {
+                let cid_clean = cid_ref.trim().trim_matches(|c| c == '<' || c == '>');
+                if let Some(att) = parsed_atts.iter().find(|a| {
+                    a.cid
+                        .as_deref()
+                        .map(|c| c.trim_matches(|ch| ch == '<' || ch == '>').eq_ignore_ascii_case(cid_clean))
+                        .unwrap_or(false)
+                        || a.attachment_name.eq_ignore_ascii_case(cid_clean)
+                }) {
+                    inline_att_ids.insert(att.attachment_id.clone());
+                    if let Ok(bytes) = self
+                        .download_attachment(remote_folder_id, remote_message_id, &att.attachment_id)
+                        .await
+                    {
+                        let mime = guess_mime_from_filename(&att.attachment_name);
+                        let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+                        html = html.replace(&raw_src, &data_uri);
+                    }
+                }
+                continue;
+            }
+
+            let is_zoho_internal = decoded_src.starts_with('/')
+                || decoded_src.starts_with(&base)
+                || decoded_src.contains("/mail/ImageDisplay")
+                || decoded_src.contains("/api/accounts/");
+
+            if is_zoho_internal {
+                let full_url = if decoded_src.starts_with('/') {
+                    format!("{base}{decoded_src}")
+                } else {
+                    decoded_src.clone()
+                };
+                if let Ok(img_resp) = self
+                    .http
+                    .get(&full_url)
+                    .header("Authorization", &auth)
+                    .send()
+                    .await
+                {
+                    if img_resp.status().is_success() {
+                        let ct = img_resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("image/png")
+                            .split(';')
+                            .next()
+                            .unwrap_or("image/png")
+                            .to_string();
+                        if let Ok(bytes) = img_resp.bytes().await {
+                            if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
+                                let data_uri =
+                                    format!("data:{ct};base64,{}", STANDARD.encode(&bytes));
+                                html = html.replace(&raw_src, &data_uri);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let attachments = parsed_atts
+            .into_iter()
+            .filter(|a| !a.attachment_id.is_empty())
+            .map(|a| {
+                let is_inline = inline_att_ids.contains(&a.attachment_id) || a.cid.is_some();
+                let ct = guess_mime_from_filename(&a.attachment_name).to_string();
+                AttachmentMeta {
+                    id: Uuid::new_v4().to_string(),
+                    message_id: local_message_id.to_string(),
+                    remote_id: a.attachment_id,
+                    filename: a.attachment_name,
+                    content_type: ct,
+                    size_bytes: a.attachment_size.unwrap_or(0),
+                    is_inline,
+                }
+            })
+            .collect();
 
         Ok(RemoteMessageBody {
             body_html: Some(html),

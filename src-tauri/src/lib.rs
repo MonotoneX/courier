@@ -64,6 +64,7 @@ pub fn run(start_minimized: bool) {
             commands::trash_thread,
             commands::send_mail,
             commands::download_attachment,
+            commands::get_attachment_preview,
             commands::list_contacts,
             commands::save_contact,
             commands::delete_contact,
