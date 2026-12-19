@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import DOMPurify from "dompurify";
 import {
@@ -12,8 +13,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { api } from "@/lib/ipc";
 import {
   DEFAULT_SETTINGS,
+  queryKeys,
   useAccounts,
   useArchiveThread,
   useFolders,
@@ -67,9 +70,11 @@ export function ThreadList() {
   const accountWizardOpen = useUiStore((s) => s.accountWizardOpen);
 
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
+  const openThreadTab = useUiStore((s) => s.openThreadTab);
   const setSearchText = useUiStore((s) => s.setSearchText);
   const toggleFuzzySearch = useUiStore((s) => s.toggleFuzzySearch);
   const showToast = useUiStore((s) => s.showToast);
+  const queryClient = useQueryClient();
 
   const [searchFocused, setSearchFocused] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -132,7 +137,7 @@ export function ThreadList() {
     folders,
   ]);
 
-  const scaleFactor = (settings.uiFontSize * settings.uiScale) / 16;
+  const scaleFactor = (settings.uiFontSize * settings.uiScale * 1.25) / 16;
   const rowHeight = Math.round(
     (settings.density === "compact"
       ? 68
@@ -427,12 +432,57 @@ export function ThreadList() {
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() =>
+                    onMouseEnter={() => {
+                      void queryClient.prefetchQuery({
+                        queryKey: queryKeys.threadMessages(
+                          thread.accountId,
+                          thread.threadId,
+                        ),
+                        queryFn: () =>
+                          api.getThreadMessages(
+                            thread.accountId,
+                            thread.threadId,
+                          ),
+                        staleTime: 60_000,
+                      });
+                    }}
+                    onClick={(e) => {
+                      if (e.ctrlKey || e.metaKey) {
+                        openThreadTab({
+                          accountId: thread.accountId,
+                          threadId: thread.threadId,
+                          title: decodeHtmlEntities(
+                            thread.subject || "(No subject)",
+                          ),
+                        });
+                        return;
+                      }
                       setSelectedThread({
                         accountId: thread.accountId,
                         threadId: thread.threadId,
-                      })
-                    }
+                      });
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        openThreadTab({
+                          accountId: thread.accountId,
+                          threadId: thread.threadId,
+                          title: decodeHtmlEntities(
+                            thread.subject || "(No subject)",
+                          ),
+                        });
+                      }
+                    }}
+                    onDoubleClick={() => {
+                      openThreadTab({
+                        accountId: thread.accountId,
+                        threadId: thread.threadId,
+                        title: decodeHtmlEntities(
+                          thread.subject || "(No subject)",
+                        ),
+                      });
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
@@ -486,7 +536,10 @@ export function ThreadList() {
 
                       <div className="flex shrink-0 items-center gap-1.5">
                         {thread.hasAttachments && (
-                          <Paperclip className="h-3.5 w-3.5 text-fg-muted" />
+                          <Paperclip
+                            className="h-3.5 w-3.5 text-sky-400"
+                            aria-label="Has attachments"
+                          />
                         )}
                         <span className="font-mono text-[0.75rem] tabular-nums text-fg-muted group-hover:hidden">
                           {formatShortDate(thread.lastMessageAt)}

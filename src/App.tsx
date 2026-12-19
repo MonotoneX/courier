@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { RotateCcw, X } from "lucide-react";
 import { Sidebar } from "@/components/Sidebar";
+import { TabBar } from "@/components/TabBar";
 import { ThreadList } from "@/components/ThreadList";
 import { ThreadView } from "@/components/ThreadView";
 import { ContactsView } from "@/components/ContactsView";
@@ -94,9 +95,12 @@ export function App() {
   useTauriSyncEvents();
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
-  const activeView = useUiStore((s) => s.activeView);
+  const activeTabId = useUiStore((s) => s.activeTabId);
+  const tabs = useUiStore((s) => s.tabs);
   const toastMessage = useUiStore((s) => s.toastMessage);
   const clearToast = useUiStore((s) => s.clearToast);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
 
   // Apply theme, UI scale, font sizes to root document
   useEffect(() => {
@@ -104,11 +108,11 @@ export function App() {
     root.style.setProperty("--ui-scale", String(settings.uiScale || 1));
     root.style.setProperty(
       "--ui-font-size",
-      `${settings.uiFontSize || 14}px`,
+      `${settings.uiFontSize || 16}px`,
     );
     root.style.setProperty(
       "--reading-font-size",
-      `${settings.readingFontSize || 15}px`,
+      `${settings.readingFontSize || 18}px`,
     );
 
     const applyTheme = (mode: "dark" | "light" | "system") => {
@@ -157,6 +161,20 @@ export function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") {
+        if (store.activeTabId !== "mail") {
+          e.preventDefault();
+          store.closeTab(store.activeTabId);
+        }
+        return;
+      }
+
+      if (e.ctrlKey && e.key === "Tab") {
+        e.preventDefault();
+        store.cycleTab();
+        return;
+      }
+
       if (
         !e.ctrlKey &&
         !e.metaKey &&
@@ -180,15 +198,30 @@ export function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-bg text-fg">
       <Sidebar />
 
-      {activeView === "mail" && (
-        <div className="flex min-w-0 flex-1 overflow-hidden">
-          <ThreadList />
-          <ThreadView />
-        </div>
-      )}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <TabBar />
 
-      {activeView === "contacts" && <ContactsView />}
-      {activeView === "settings" && <SettingsView />}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {activeTabId === "mail" && (
+            <>
+              <ThreadList />
+              <ThreadView />
+            </>
+          )}
+
+          {activeTab?.kind === "thread" && (
+            <ThreadView
+              overrideThread={{
+                accountId: activeTab.accountId,
+                threadId: activeTab.threadId,
+              }}
+            />
+          )}
+
+          {activeTab?.kind === "contacts" && <ContactsView />}
+          {activeTab?.kind === "settings" && <SettingsView />}
+        </div>
+      </div>
 
       {/* Modals */}
       <CommandPalette />

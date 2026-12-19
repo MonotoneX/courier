@@ -8,6 +8,25 @@ export interface SelectedThread {
   threadId: string;
 }
 
+export type OpenTab =
+  | {
+      id: string;
+      kind: "thread";
+      title: string;
+      accountId: string;
+      threadId: string;
+    }
+  | {
+      id: string;
+      kind: "contacts";
+      title: string;
+    }
+  | {
+      id: string;
+      kind: "settings";
+      title: string;
+    };
+
 export type ComposerMode = "new" | "reply" | "replyAll" | "forward";
 
 export interface ComposerState {
@@ -62,8 +81,18 @@ interface UiState {
   accountWizardOpen: boolean;
   toastMessage: ToastMessage | null;
   pendingUndoSend: PendingUndoSend | null;
+  tabs: OpenTab[];
+  activeTabId: string;
 
   setActiveView: (view: ActiveView) => void;
+  openThreadTab: (opts: {
+    accountId: string;
+    threadId: string;
+    title: string;
+  }) => void;
+  setActiveTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  cycleTab: () => void;
   selectUnifiedView: (opts: {
     folderRole?: string | null;
     starredOnly?: boolean;
@@ -102,12 +131,119 @@ export const useUiStore = create<UiState>((set) => ({
   accountWizardOpen: false,
   toastMessage: null,
   pendingUndoSend: null,
+  tabs: [],
+  activeTabId: "mail",
 
-  setActiveView: (activeView) => set({ activeView }),
+  setActiveView: (activeView) =>
+    set((state) => {
+      if (activeView === "mail") {
+        return { activeView, activeTabId: "mail" };
+      }
+      const tabId = activeView;
+      const exists = state.tabs.some((t) => t.id === tabId);
+      const nextTabs: OpenTab[] = exists
+        ? state.tabs
+        : [
+            ...state.tabs,
+            {
+              id: tabId,
+              kind: activeView,
+              title: activeView === "contacts" ? "Contacts" : "Settings",
+            },
+          ];
+      return { activeView, tabs: nextTabs, activeTabId: tabId };
+    }),
+
+  openThreadTab: ({ accountId, threadId, title }) =>
+    set((state) => {
+      const id = `thread:${accountId}:${threadId}`;
+      const exists = state.tabs.some((t) => t.id === id);
+      const nextTabs: OpenTab[] = exists
+        ? state.tabs
+        : [
+            ...state.tabs,
+            {
+              id,
+              kind: "thread",
+              title: title || "(No subject)",
+              accountId,
+              threadId,
+            },
+          ];
+      return {
+        tabs: nextTabs,
+        activeTabId: id,
+        activeView: "mail",
+      };
+    }),
+
+  setActiveTab: (tabId) =>
+    set((state) => {
+      if (tabId === "mail") {
+        return { activeTabId: "mail", activeView: "mail" };
+      }
+      const tab = state.tabs.find((t) => t.id === tabId);
+      if (!tab) return { activeTabId: "mail", activeView: "mail" };
+      return {
+        activeTabId: tab.id,
+        activeView:
+          tab.kind === "contacts"
+            ? "contacts"
+            : tab.kind === "settings"
+              ? "settings"
+              : "mail",
+      };
+    }),
+
+  closeTab: (tabId) =>
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return state;
+      const nextTabs = state.tabs.filter((t) => t.id !== tabId);
+      if (state.activeTabId !== tabId) {
+        return { tabs: nextTabs };
+      }
+      const fallback = nextTabs[idx - 1] ?? nextTabs[0];
+      if (!fallback) {
+        return { tabs: nextTabs, activeTabId: "mail", activeView: "mail" };
+      }
+      return {
+        tabs: nextTabs,
+        activeTabId: fallback.id,
+        activeView:
+          fallback.kind === "contacts"
+            ? "contacts"
+            : fallback.kind === "settings"
+              ? "settings"
+              : "mail",
+      };
+    }),
+
+  cycleTab: () =>
+    set((state) => {
+      const allIds = ["mail", ...state.tabs.map((t) => t.id)];
+      if (allIds.length <= 1) return state;
+      const cur = allIds.indexOf(state.activeTabId);
+      const nextId = allIds[(cur + 1) % allIds.length] ?? "mail";
+      if (nextId === "mail") {
+        return { activeTabId: "mail", activeView: "mail" };
+      }
+      const tab = state.tabs.find((t) => t.id === nextId);
+      return {
+        activeTabId: nextId,
+        activeView:
+          tab?.kind === "contacts"
+            ? "contacts"
+            : tab?.kind === "settings"
+              ? "settings"
+              : "mail",
+      };
+    }),
 
   selectUnifiedView: ({ folderRole = "inbox", starredOnly = false }) =>
     set({
       activeView: "mail",
+      activeTabId: "mail",
       selectedAccountId: null,
       selectedFolderId: null,
       selectedFolderRole: starredOnly ? null : folderRole,
@@ -118,6 +254,7 @@ export const useUiStore = create<UiState>((set) => ({
   selectAccountFolder: (accountId, folderId, folderRole) =>
     set({
       activeView: "mail",
+      activeTabId: "mail",
       selectedAccountId: accountId,
       selectedFolderId: folderId,
       selectedFolderRole: folderRole,

@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  ExternalLink,
+  Eye,
   Forward,
   ImageOff,
   Mail,
@@ -43,8 +45,16 @@ import {
   normalizeReplySubject,
   parseEmailList,
 } from "@/lib/format";
+import {
+  AttachmentPreviewModal,
+  isWebviewPreviewable,
+} from "@/components/AttachmentPreviewModal";
 import { useUiStore } from "@/store/uiStore";
-import type { AttachmentMeta, MessageDetail } from "@/types/courier";
+import type {
+  AttachmentMeta,
+  AttachmentPreviewData,
+  MessageDetail,
+} from "@/types/courier";
 
 function sanitizeEmailHtml(
   rawHtml: string,
@@ -178,9 +188,15 @@ function buildQuotedHtml(msg: MessageDetail): string {
   return `<br/>${header}<blockquote>${body}</blockquote>`;
 }
 
-export function ThreadView() {
-  const selectedThread = useUiStore((s) => s.selectedThread);
+export function ThreadView({
+  overrideThread,
+}: {
+  overrideThread?: { accountId: string; threadId: string } | null;
+} = {}) {
+  const storeSelectedThread = useUiStore((s) => s.selectedThread);
+  const selectedThread = overrideThread ?? storeSelectedThread;
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
+  const openThreadTab = useUiStore((s) => s.openThreadTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -206,6 +222,13 @@ export function ThreadView() {
   );
   const [forceDarkMap, setForceDarkMap] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<AttachmentPreviewData | null>(
+    null,
+  );
+  const [previewTarget, setPreviewTarget] = useState<{
+    msg: MessageDetail;
+    att: AttachmentMeta;
+  } | null>(null);
   const autoMarkedRef = useRef<string | null>(null);
 
   const threadKey = selectedThread
@@ -328,6 +351,42 @@ export function ThreadView() {
     });
   };
 
+  const handleOpenAttachment = async (
+    msg: MessageDetail,
+    att: AttachmentMeta,
+  ) => {
+    setDownloadingId(att.id);
+    try {
+      if (isWebviewPreviewable(att.filename, att.contentType)) {
+        const data = await api.getAttachmentPreview(
+          msg.accountId,
+          msg.remoteFolderId,
+          msg.remoteId,
+          att.remoteId,
+          att.filename,
+        );
+        setPreviewTarget({ msg, att });
+        setPreviewData(data);
+      } else {
+        const savedPath = await api.downloadAttachment(
+          msg.accountId,
+          msg.remoteFolderId,
+          msg.remoteId,
+          att.remoteId,
+          att.filename,
+        );
+        showToast(`Saved ${att.filename} to ${savedPath}`, "success");
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to open attachment",
+        "error",
+      );
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
   const handleDownloadAttachment = async (
     msg: MessageDetail,
     att: AttachmentMeta,
@@ -368,6 +427,22 @@ export function ThreadView() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {!overrideThread && selectedThread && (
+            <button
+              type="button"
+              onClick={() =>
+                openThreadTab({
+                  accountId: selectedThread.accountId,
+                  threadId: selectedThread.threadId,
+                  title: decodeHtmlEntities(threadSubject),
+                })
+              }
+              title="Open conversation in new tab"
+              className="rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+          )}
           {latestMessage && (
             <>
               <button
@@ -583,6 +658,19 @@ export function ThreadView() {
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
+                    {(msg.hasAttachments || visibleAttachments.length > 0) && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[0.72rem] font-medium text-sky-400"
+                        title="This message contains attachments"
+                      >
+                        <Paperclip className="h-3 w-3 shrink-0" />
+                        <span>
+                          {visibleAttachments.length > 0
+                            ? visibleAttachments.length
+                            : "Attachment"}
+                        </span>
+                      </span>
+                    )}
                     <span
                       className="font-mono text-[0.76rem] tabular-nums text-fg-muted"
                       title={formatFullDate(msg.receivedAt)}
@@ -707,35 +795,68 @@ export function ThreadView() {
                     {/* Attachments */}
                     {visibleAttachments.length > 0 && (
                       <div className="border-t border-border bg-surface/50 px-4 py-3">
-                        <div className="mb-2 flex items-center gap-1.5 text-[0.7rem] font-medium uppercase tracking-wider text-fg-muted">
-                          <Paperclip className="h-3 w-3" />
+                        <div className="mb-2 flex items-center gap-1.5 text-[0.72rem] font-medium uppercase tracking-wider text-sky-400">
+                          <Paperclip className="h-3.5 w-3.5" />
                           <span>
                             {visibleAttachments.length} Attachment
                             {visibleAttachments.length > 1 ? "s" : ""}
                           </span>
                         </div>
                         <div className="flex flex-wrap gap-2">
-                          {visibleAttachments.map((att) => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              disabled={downloadingId === att.id}
-                              onClick={() =>
-                                void handleDownloadAttachment(msg, att)
-                              }
-                              className="flex items-center gap-2 rounded-md border border-border bg-bg px-2.5 py-1.5 text-left text-xs transition-colors hover:border-border-strong hover:bg-surface-2 disabled:opacity-60"
-                            >
-                              <Download className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                              <div className="min-w-0">
-                                <div className="max-w-[14rem] truncate font-medium text-fg">
-                                  {att.filename}
-                                </div>
-                                <div className="font-mono text-[0.65rem] text-fg-muted">
-                                  {formatBytes(att.sizeBytes)}
-                                </div>
+                          {visibleAttachments.map((att) => {
+                            const canPreview = isWebviewPreviewable(
+                              att.filename,
+                              att.contentType,
+                            );
+                            return (
+                              <div
+                                key={att.id}
+                                className="flex items-center overflow-hidden rounded-md border border-sky-500/25 bg-bg transition-colors hover:border-sky-400/50"
+                              >
+                                <button
+                                  type="button"
+                                  disabled={downloadingId === att.id}
+                                  onClick={() =>
+                                    void handleOpenAttachment(msg, att)
+                                  }
+                                  title={
+                                    canPreview
+                                      ? `Preview ${att.filename}`
+                                      : `Download ${att.filename}`
+                                  }
+                                  className="flex items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-2 disabled:opacity-60"
+                                >
+                                  {canPreview ? (
+                                    <Eye className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="max-w-[14rem] truncate font-medium text-fg">
+                                      {att.filename}
+                                    </div>
+                                    <div className="font-mono text-[0.68rem] text-fg-muted">
+                                      {formatBytes(att.sizeBytes)}
+                                      {canPreview ? " · Preview" : " · Download"}
+                                    </div>
+                                  </div>
+                                </button>
+                                {canPreview && (
+                                  <button
+                                    type="button"
+                                    disabled={downloadingId === att.id}
+                                    onClick={() =>
+                                      void handleDownloadAttachment(msg, att)
+                                    }
+                                    title={`Download ${att.filename}`}
+                                    className="border-l border-border px-2 py-2.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-60"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
                               </div>
-                            </button>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -746,6 +867,19 @@ export function ThreadView() {
           })
         )}
       </div>
+
+      <AttachmentPreviewModal
+        preview={previewData}
+        onClose={() => {
+          setPreviewData(null);
+          setPreviewTarget(null);
+        }}
+        onOpenExternal={() => {
+          if (previewTarget) {
+            void handleDownloadAttachment(previewTarget.msg, previewTarget.att);
+          }
+        }}
+      />
     </main>
   );
 }
