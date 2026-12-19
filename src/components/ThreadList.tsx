@@ -24,7 +24,11 @@ import {
   useToggleUnread,
   useTrashThread,
 } from "@/lib/queries";
-import { formatSenderLabel, formatShortDate } from "@/lib/format";
+import {
+  decodeHtmlEntities,
+  formatSenderLabel,
+  formatShortDate,
+} from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
 import type { ThreadSummary } from "@/types/courier";
 
@@ -128,12 +132,14 @@ export function ThreadList() {
     folders,
   ]);
 
-  const rowHeight =
-    settings.density === "compact"
+  const scaleFactor = (settings.uiFontSize * settings.uiScale) / 16;
+  const rowHeight = Math.round(
+    (settings.density === "compact"
       ? 68
       : settings.density === "comfortable"
-        ? 98
-        : 82;
+        ? 116
+        : 102) * scaleFactor,
+  );
 
   const virtualizer = useVirtualizer({
     count: threads.length,
@@ -144,7 +150,7 @@ export function ThreadList() {
 
   useEffect(() => {
     virtualizer.measure();
-  }, [rowHeight, virtualizer]);
+  }, [rowHeight, settings.density, settings.uiFontSize, settings.uiScale, virtualizer]);
 
   // Keyboard navigation in thread list
   useEffect(() => {
@@ -408,12 +414,13 @@ export function ThreadList() {
               return (
                 <div
                   key={`${thread.accountId}:${thread.threadId}`}
+                  data-index={vRow.index}
+                  ref={virtualizer.measureElement}
                   style={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     width: "100%",
-                    height: `${vRow.size}px`,
                     transform: `translateY(${vRow.start}px)`,
                   }}
                 >
@@ -435,7 +442,7 @@ export function ThreadList() {
                         });
                       }
                     }}
-                    className={`group relative flex h-full cursor-pointer flex-col justify-center border-b border-border px-3 ${paddingY} transition-colors ${
+                    className={`group relative flex cursor-pointer flex-col gap-1 border-b border-border px-3.5 ${paddingY} transition-colors ${
                       isSelected
                         ? "bg-surface-2"
                         : "bg-bg hover:bg-surface"
@@ -448,9 +455,9 @@ export function ThreadList() {
 
                     {/* Row 1: sender + count + attachment + date */}
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                      <div className="flex min-w-0 items-center gap-2">
                         {thread.unread && (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-accent" />
                         )}
                         <span
                           className="h-2 w-2 shrink-0 rounded-full opacity-85"
@@ -460,16 +467,18 @@ export function ThreadList() {
                           title={thread.accountEmail}
                         />
                         <span
-                          className={`truncate text-xs ${
+                          className={`truncate text-[0.875rem] leading-snug ${
                             thread.unread
                               ? "font-semibold text-fg"
-                              : "font-medium text-fg/85"
+                              : "font-medium text-fg/90"
                           }`}
                         >
-                          {formatSenderLabel(thread.fromName, thread.fromEmail)}
+                          {decodeHtmlEntities(
+                            formatSenderLabel(thread.fromName, thread.fromEmail),
+                          )}
                         </span>
                         {thread.messageCount > 1 && (
-                          <span className="shrink-0 rounded bg-surface-2 px-1 py-0.2 font-mono text-[0.65rem] text-fg-muted border border-border">
+                          <span className="shrink-0 rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[0.7rem] leading-none text-fg-muted">
                             {thread.messageCount}
                           </span>
                         )}
@@ -477,9 +486,9 @@ export function ThreadList() {
 
                       <div className="flex shrink-0 items-center gap-1.5">
                         {thread.hasAttachments && (
-                          <Paperclip className="h-3 w-3 text-fg-muted" />
+                          <Paperclip className="h-3.5 w-3.5 text-fg-muted" />
                         )}
-                        <span className="font-mono text-[0.68rem] text-fg-muted group-hover:hidden">
+                        <span className="font-mono text-[0.75rem] tabular-nums text-fg-muted group-hover:hidden">
                           {formatShortDate(thread.lastMessageAt)}
                         </span>
                         {/* Quick hover actions */}
@@ -548,15 +557,15 @@ export function ThreadList() {
                     </div>
 
                     {/* Row 2: subject + star */}
-                    <div className="mt-0.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2">
                       <span
-                        className={`truncate text-xs ${
+                        className={`truncate text-[0.85rem] leading-snug ${
                           thread.unread
-                            ? "font-medium text-fg"
-                            : "text-fg/80"
+                            ? "font-semibold text-fg"
+                            : "font-medium text-fg/85"
                         }`}
                       >
-                        {thread.subject || "(No subject)"}
+                        {decodeHtmlEntities(thread.subject || "(No subject)")}
                       </span>
                       <button
                         type="button"
@@ -585,15 +594,17 @@ export function ThreadList() {
 
                     {/* Row 3: snippet or FTS5 highlight */}
                     {settings.density !== "compact" && (
-                      <div className="courier-snippet mt-0.5 truncate text-[0.75rem] text-fg-muted">
+                      <div className="courier-snippet truncate text-[0.8rem] leading-snug text-fg-muted">
                         {thread.highlight ? (
                           <span
                             dangerouslySetInnerHTML={{
-                              __html: sanitizeHighlight(thread.highlight),
+                              __html: sanitizeHighlight(
+                                decodeHtmlEntities(thread.highlight),
+                              ),
                             }}
                           />
                         ) : (
-                          thread.snippet || "\u00A0"
+                          decodeHtmlEntities(thread.snippet) || "\u00A0"
                         )}
                       </div>
                     )}
