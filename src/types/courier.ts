@@ -172,6 +172,13 @@ export interface AppSettings {
   syncIntervalSecs: number;
 }
 
+export interface AttachmentPreviewData {
+  filename: string;
+  contentType: string;
+  dataBase64: string;
+  cachedPath: string;
+}
+
 export interface SyncStatus {
   syncing: boolean;
   lastSyncedAt: number | null;

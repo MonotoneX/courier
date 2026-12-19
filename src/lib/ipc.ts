@@ -3,6 +3,7 @@ import type {
   Account,
   AccountUpdateRequest,
   AppSettings,
+  AttachmentPreviewData,
   Contact,
   ContactInput,
   Folder,
@@ -80,6 +81,20 @@ export const api = {
     filename: string,
   ) =>
     invoke<string>("download_attachment", {
+      accountId,
+      remoteFolderId,
+      remoteMessageId,
+      remoteAttachmentId,
+      filename,
+    }),
+  getAttachmentPreview: (
+    accountId: string,
+    remoteFolderId: string,
+    remoteMessageId: string,
+    remoteAttachmentId: string,
+    filename: string,
+  ) =>
+    invoke<AttachmentPreviewData>("get_attachment_preview", {
       accountId,
       remoteFolderId,
       remoteMessageId,
