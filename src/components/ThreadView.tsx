@@ -212,7 +212,7 @@ function ShadowEmailBody({
       className={`w-full overflow-hidden ${
         renderDark
           ? "bg-[#0a0a0a]"
-          : "rounded-md bg-white shadow-sm ring-1 ring-black/10"
+          : "rounded-md border border-border bg-white"
       }`}
     />
   );
