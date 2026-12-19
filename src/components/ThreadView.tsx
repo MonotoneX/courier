@@ -125,6 +125,75 @@ function isRichStyledHtml(html: string): boolean {
   );
 }
 
+function AutoHeightEmailFrame({
+  title,
+  srcDoc,
+  renderDark,
+}: {
+  title: string;
+  srcDoc: string;
+  renderDark: boolean;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(260);
+
+  const measure = () => {
+    const iframe = iframeRef.current;
+    const doc = iframe?.contentDocument;
+    if (!doc) return;
+    const h = Math.max(
+      doc.body?.scrollHeight ?? 0,
+      doc.documentElement?.scrollHeight ?? 0,
+      120,
+    );
+    setHeight(h + 8);
+  };
+
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    let ro: ResizeObserver | null = null;
+
+    const onLoad = () => {
+      measure();
+      const doc = iframe.contentDocument;
+      if (!doc?.body) return;
+      if (typeof ResizeObserver !== "undefined") {
+        ro = new ResizeObserver(() => measure());
+        ro.observe(doc.body);
+      }
+      doc.querySelectorAll("img").forEach((img) => {
+        if (!img.complete) {
+          img.addEventListener("load", measure, { once: true });
+          img.addEventListener("error", measure, { once: true });
+        }
+      });
+    };
+
+    iframe.addEventListener("load", onLoad);
+    return () => {
+      iframe.removeEventListener("load", onLoad);
+      ro?.disconnect();
+    };
+  }, [srcDoc]);
+
+  return (
+    <iframe
+      ref={iframeRef}
+      title={title}
+      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      scrolling="no"
+      srcDoc={srcDoc}
+      style={{ height: `${height}px` }}
+      className={`block w-full border-0 ${
+        renderDark
+          ? "bg-[#0a0a0a]"
+          : "rounded-md bg-white shadow-sm ring-1 ring-black/10"
+      }`}
+    />
+  );
+}
+
 function buildIframeSrcDoc(
   sanitizedHtml: string,
   renderDark: boolean,
@@ -153,6 +222,7 @@ function buildIframeSrcDoc(
     line-height: 1.65;
     max-width: 100%;
     overflow-x: auto;
+    overflow-y: hidden;
     word-wrap: break-word;
     overflow-wrap: anywhere;
     color-scheme: ${renderDark ? "dark" : "light"};
@@ -770,15 +840,10 @@ export function ThreadView({
                     {/* Body */}
                     <div className={renderDark ? "p-0" : "p-3 bg-surface/40"}>
                       {iframeSrcDoc ? (
-                        <iframe
+                        <AutoHeightEmailFrame
                           title={`Message ${msg.id}`}
-                          sandbox="allow-popups allow-popups-to-escape-sandbox"
                           srcDoc={iframeSrcDoc}
-                          className={`w-full min-h-[28rem] h-[58vh] border-0 ${
-                            renderDark
-                              ? "bg-[#0a0a0a]"
-                              : "rounded-md bg-white shadow-sm ring-1 ring-black/10"
-                          }`}
+                          renderDark={renderDark}
                         />
                       ) : (
                         <pre
