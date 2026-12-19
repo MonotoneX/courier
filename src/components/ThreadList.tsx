@@ -540,24 +540,28 @@ export function ThreadList() {
                         : "bg-bg hover:bg-surface"
                     }`}
                   >
-                    {/* Left selection bar */}
-                    {isSelected && (
+                    {/* Left selection bar or subtle unified-inbox account stripe */}
+                    {isSelected ? (
                       <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />
-                    )}
+                    ) : !selectedAccountId && accounts.length > 1 ? (
+                      <span
+                        className="absolute inset-y-2 left-0 w-0.5 rounded-r opacity-75"
+                        style={{
+                          backgroundColor: thread.accountColor || "#0070f3",
+                        }}
+                        title={thread.accountEmail}
+                      />
+                    ) : null}
 
-                    {/* Row 1: sender + count + attachment + date */}
+                    {/* Row 1: unread dot + sender + count + attachment + date */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         {thread.unread && (
-                          <span className="h-2 w-2 shrink-0 rounded-full bg-accent" />
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full bg-accent"
+                            title="Unread"
+                          />
                         )}
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full opacity-85"
-                          style={{
-                            backgroundColor: thread.accountColor || "#0070f3",
-                          }}
-                          title={thread.accountEmail}
-                        />
                         <span
                           className={`truncate text-[0.875rem] leading-snug ${
                             thread.unread
