@@ -1,0 +1,104 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Account,
+  AccountUpdateRequest,
+  AppSettings,
+  Contact,
+  ContactInput,
+  Folder,
+  MessageDetail,
+  ProviderCredentialsInput,
+  ProviderCredentialsStatus,
+  SearchQuery,
+  SendMailRequest,
+  SyncStatus,
+  ThreadSummary,
+  ZohoConnectRequest,
+} from "@/types/courier";
+
+export const api = {
+  // Settings
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("update_settings", { settings }),
+
+  // Accounts & OAuth
+  listAccounts: () => invoke<Account[]>("list_accounts"),
+  updateAccount: (req: AccountUpdateRequest) =>
+    invoke<Account>("update_account", { req }),
+  deleteAccount: (accountId: string) =>
+    invoke<void>("delete_account", { accountId }),
+  getProviderCredentialsStatus: () =>
+    invoke<ProviderCredentialsStatus[]>("get_provider_credentials_status"),
+  saveProviderCredentials: (input: ProviderCredentialsInput) =>
+    invoke<ProviderCredentialsStatus>("save_provider_credentials", { input }),
+  connectZohoAccount: (req: ZohoConnectRequest) =>
+    invoke<Account>("connect_zoho_account", { req }),
+
+  // Sync
+  getSyncStatus: () => invoke<SyncStatus>("get_sync_status"),
+  triggerSync: (accountId?: string | null) =>
+    invoke<void>("trigger_sync", { accountId: accountId ?? null }),
+
+  // Folders & Threads
+  listFolders: (accountId?: string | null) =>
+    invoke<Folder[]>("list_folders", { accountId: accountId ?? null }),
+  listThreads: (params: {
+    accountId?: string | null;
+    folderId?: string | null;
+    folderRole?: string | null;
+    starredOnly?: boolean;
+    limit?: number;
+    offset?: number;
+  }) =>
+    invoke<ThreadSummary[]>("list_threads", {
+      accountId: params.accountId ?? null,
+      folderId: params.folderId ?? null,
+      folderRole: params.folderRole ?? null,
+      starredOnly: params.starredOnly ?? false,
+      limit: params.limit ?? 100,
+      offset: params.offset ?? 0,
+    }),
+  searchThreads: (req: SearchQuery) =>
+    invoke<ThreadSummary[]>("search_threads", { req }),
+  getThreadMessages: (accountId: string, threadId: string) =>
+    invoke<MessageDetail[]>("get_thread_messages", { accountId, threadId }),
+  setThreadUnread: (accountId: string, threadId: string, unread: boolean) =>
+    invoke<void>("set_thread_unread", { accountId, threadId, unread }),
+  setThreadStarred: (accountId: string, threadId: string, starred: boolean) =>
+    invoke<void>("set_thread_starred", { accountId, threadId, starred }),
+  archiveThread: (accountId: string, threadId: string) =>
+    invoke<void>("archive_thread", { accountId, threadId }),
+  trashThread: (accountId: string, threadId: string) =>
+    invoke<void>("trash_thread", { accountId, threadId }),
+  sendMail: (req: SendMailRequest) => invoke<void>("send_mail", { req }),
+  downloadAttachment: (
+    accountId: string,
+    remoteFolderId: string,
+    remoteMessageId: string,
+    remoteAttachmentId: string,
+    filename: string,
+  ) =>
+    invoke<string>("download_attachment", {
+      accountId,
+      remoteFolderId,
+      remoteMessageId,
+      remoteAttachmentId,
+      filename,
+    }),
+
+  // Contacts
+  listContacts: (query?: string | null) =>
+    invoke<Contact[]>("list_contacts", { query: query ?? null }),
+  saveContact: (input: ContactInput) =>
+    invoke<Contact>("save_contact", { input }),
+  deleteContact: (contactId: string) =>
+    invoke<void>("delete_contact", { contactId }),
+
+  // Privacy (Trusted Senders)
+  listTrustedSenders: () => invoke<string[]>("list_trusted_senders"),
+  addTrustedSender: (email: string) =>
+    invoke<void>("add_trusted_sender", { email }),
+  removeTrustedSender: (email: string) =>
+    invoke<void>("remove_trusted_sender", { email }),
+};

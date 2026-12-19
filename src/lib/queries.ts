@@ -1,0 +1,496 @@
+import { useEffect } from "react";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { api } from "@/lib/ipc";
+import { useUiStore } from "@/store/uiStore";
+import type {
+  AccountUpdateRequest,
+  AppSettings,
+  ContactInput,
+  ProviderCredentialsInput,
+  SearchQuery,
+  SendMailRequest,
+  SyncStatus,
+  ThreadSummary,
+  ZohoConnectRequest,
+} from "@/types/courier";
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: "dark",
+  uiScale: 1,
+  uiFontSize: 14,
+  readingFontSize: 15,
+  density: "default",
+  threadedView: true,
+  blockRemoteImages: true,
+  notificationsMuted: false,
+  closeToTray: true,
+  undoSendSeconds: 5,
+  syncIntervalSecs: 120,
+};
+
+export const queryKeys = {
+  settings: ["settings"] as const,
+  accounts: ["accounts"] as const,
+  folders: (accountId?: string | null) =>
+    ["folders", accountId ?? "all"] as const,
+  threads: (params: {
+    accountId?: string | null;
+    folderId?: string | null;
+    folderRole?: string | null;
+    starredOnly?: boolean;
+  }) => ["threads", params] as const,
+  search: (req: SearchQuery) => ["search", req] as const,
+  threadMessages: (accountId: string, threadId: string) =>
+    ["threadMessages", accountId, threadId] as const,
+  contacts: (query?: string | null) => ["contacts", query ?? ""] as const,
+  trustedSenders: ["trustedSenders"] as const,
+  syncStatus: ["syncStatus"] as const,
+  providerCredentials: ["providerCredentials"] as const,
+};
+
+export function useSettings() {
+  return useQuery({
+    queryKey: queryKeys.settings,
+    queryFn: () => api.getSettings(),
+    staleTime: 60_000,
+  });
+}
+
+export function useUpdateSettings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: AppSettings) => api.updateSettings(settings),
+    onMutate: async (next) => {
+      await qc.cancelQueries({ queryKey: queryKeys.settings });
+      const prev = qc.getQueryData<AppSettings>(queryKeys.settings);
+      qc.setQueryData(queryKeys.settings, next);
+      return { prev };
+    },
+    onError: (_err, _next, ctx) => {
+      if (ctx?.prev) {
+        qc.setQueryData(queryKeys.settings, ctx.prev);
+      }
+    },
+    onSuccess: (saved) => {
+      qc.setQueryData(queryKeys.settings, saved);
+    },
+  });
+}
+
+export function useAccounts() {
+  return useQuery({
+    queryKey: queryKeys.accounts,
+    queryFn: () => api.listAccounts(),
+    staleTime: 30_000,
+  });
+}
+
+export function useUpdateAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: AccountUpdateRequest) => api.updateAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+  });
+}
+
+export function useDeleteAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: string) => api.deleteAccount(accountId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useProviderCredentialsStatus() {
+  return useQuery({
+    queryKey: queryKeys.providerCredentials,
+    queryFn: () => api.getProviderCredentialsStatus(),
+    staleTime: 30_000,
+  });
+}
+
+export function useSaveProviderCredentials() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ProviderCredentialsInput) =>
+      api.saveProviderCredentials(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.providerCredentials });
+    },
+  });
+}
+
+export function useConnectZohoAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: ZohoConnectRequest) => api.connectZohoAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useFolders(accountId?: string | null) {
+  return useQuery({
+    queryKey: queryKeys.folders(accountId),
+    queryFn: () => api.listFolders(accountId),
+    staleTime: 15_000,
+  });
+}
+
+export function useThreads(params: {
+  accountId?: string | null;
+  folderId?: string | null;
+  folderRole?: string | null;
+  starredOnly?: boolean;
+  limit?: number;
+  offset?: number;
+}) {
+  return useQuery({
+    queryKey: queryKeys.threads({
+      accountId: params.accountId ?? null,
+      folderId: params.folderId ?? null,
+      folderRole: params.folderRole ?? null,
+      starredOnly: params.starredOnly ?? false,
+    }),
+    queryFn: () => api.listThreads(params),
+    staleTime: 10_000,
+  });
+}
+
+export function useSearchThreads(req: SearchQuery, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.search(req),
+    queryFn: () => api.searchThreads(req),
+    enabled: enabled && req.query.trim().length > 0,
+    staleTime: 10_000,
+  });
+}
+
+export function useThreadMessages(
+  accountId: string | null,
+  threadId: string | null,
+) {
+  return useQuery({
+    queryKey: queryKeys.threadMessages(accountId ?? "", threadId ?? ""),
+    queryFn: () => api.getThreadMessages(accountId!, threadId!),
+    enabled: Boolean(accountId && threadId),
+    staleTime: 15_000,
+  });
+}
+
+export function useContacts(query?: string | null) {
+  return useQuery({
+    queryKey: queryKeys.contacts(query),
+    queryFn: () => api.listContacts(query),
+    staleTime: 30_000,
+  });
+}
+
+export function useSaveContact() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ContactInput) => api.saveContact(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
+  });
+}
+
+export function useDeleteContact() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (contactId: string) => api.deleteContact(contactId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["contacts"] });
+    },
+  });
+}
+
+export function useTrustedSenders() {
+  return useQuery({
+    queryKey: queryKeys.trustedSenders,
+    queryFn: () => api.listTrustedSenders(),
+    staleTime: 30_000,
+  });
+}
+
+export function useAddTrustedSender() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (email: string) => api.addTrustedSender(email),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.trustedSenders });
+    },
+  });
+}
+
+export function useRemoveTrustedSender() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (email: string) => api.removeTrustedSender(email),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.trustedSenders });
+    },
+  });
+}
+
+export function useSyncStatus() {
+  return useQuery({
+    queryKey: queryKeys.syncStatus,
+    queryFn: () => api.getSyncStatus(),
+    refetchInterval: 30_000,
+  });
+}
+
+export function useTriggerSync() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId?: string | null) => api.triggerSync(accountId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+    },
+  });
+}
+
+function patchThreadLists(
+  qc: ReturnType<typeof useQueryClient>,
+  accountId: string,
+  threadId: string,
+  updater: (t: ThreadSummary) => ThreadSummary | null,
+) {
+  const snapshots: Array<[QueryKey, ThreadSummary[] | undefined]> = [];
+
+  for (const prefix of [["threads"], ["search"]] as const) {
+    const entries = qc.getQueriesData<ThreadSummary[]>({ queryKey: prefix });
+    for (const [key, list] of entries) {
+      if (!list) continue;
+      snapshots.push([key, list]);
+      const next: ThreadSummary[] = [];
+      for (const item of list) {
+        if (item.accountId === accountId && item.threadId === threadId) {
+          const updated = updater(item);
+          if (updated) next.push(updated);
+        } else {
+          next.push(item);
+        }
+      }
+      qc.setQueryData(key, next);
+    }
+  }
+
+  return snapshots;
+}
+
+export function useToggleUnread() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: {
+      accountId: string;
+      threadId: string;
+      unread: boolean;
+    }) => api.setThreadUnread(vars.accountId, vars.threadId, vars.unread),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const snapshots = patchThreadLists(
+        qc,
+        vars.accountId,
+        vars.threadId,
+        (t) => ({ ...t, unread: vars.unread }),
+      );
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+      void qc.invalidateQueries({
+        queryKey: queryKeys.threadMessages(vars.accountId, vars.threadId),
+      });
+    },
+  });
+}
+
+export function useToggleStarred() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: {
+      accountId: string;
+      threadId: string;
+      starred: boolean;
+    }) => api.setThreadStarred(vars.accountId, vars.threadId, vars.starred),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const snapshots = patchThreadLists(
+        qc,
+        vars.accountId,
+        vars.threadId,
+        (t) => ({ ...t, starred: vars.starred }),
+      );
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({
+        queryKey: queryKeys.threadMessages(vars.accountId, vars.threadId),
+      });
+    },
+  });
+}
+
+export function useArchiveThread() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { accountId: string; threadId: string }) =>
+      api.archiveThread(vars.accountId, vars.threadId),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const snapshots = patchThreadLists(
+        qc,
+        vars.accountId,
+        vars.threadId,
+        () => null,
+      );
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useTrashThread() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { accountId: string; threadId: string }) =>
+      api.trashThread(vars.accountId, vars.threadId),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const snapshots = patchThreadLists(
+        qc,
+        vars.accountId,
+        vars.threadId,
+        () => null,
+      );
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useSendMail() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: SendMailRequest) => api.sendMail(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+    },
+  });
+}
+
+export function useTauriSyncEvents() {
+  const qc = useQueryClient();
+
+  useEffect(() => {
+    let active = true;
+    const unlisteners: UnlistenFn[] = [];
+
+    async function subscribe() {
+      try {
+        const u1 = await listen("mail:synced", () => {
+          void qc.invalidateQueries({ queryKey: ["threads"] });
+          void qc.invalidateQueries({ queryKey: ["folders"] });
+          void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+          void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+          void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+        });
+        if (active) unlisteners.push(u1);
+        else u1();
+
+        const u2 = await listen<{
+          accountId?: string;
+          account_id?: string;
+          threadId?: string;
+          thread_id?: string;
+        }>("mail:open-thread", (event) => {
+          const payload = event.payload ?? {};
+          const accountId = payload.accountId ?? payload.account_id;
+          const threadId = payload.threadId ?? payload.thread_id;
+          if (accountId && threadId) {
+            const store = useUiStore.getState();
+            store.setActiveView("mail");
+            store.setSelectedThread({ accountId, threadId });
+          }
+        });
+        if (active) unlisteners.push(u2);
+        else u2();
+
+        const u3 = await listen("ui:compose", () => {
+          useUiStore.getState().openComposer({ mode: "new" });
+        });
+        if (active) unlisteners.push(u3);
+        else u3();
+
+        const u4 = await listen<SyncStatus>("sync:status", (event) => {
+          if (event.payload) {
+            qc.setQueryData(queryKeys.syncStatus, event.payload);
+          } else {
+            void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+          }
+        });
+        if (active) unlisteners.push(u4);
+        else u4();
+      } catch {
+        // Running outside Tauri runtime (e.g. vite dev in browser)
+      }
+    }
+
+    void subscribe();
+
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [qc]);
+}

@@ -1,0 +1,180 @@
+export type ProviderKind =
+  | "zoho"
+  | "google"
+  | "microsoft365"
+  | "exchange_ews"
+  | "imap";
+
+export interface Account {
+  id: string;
+  provider: ProviderKind;
+  email: string;
+  displayName: string;
+  color: string;
+  remoteAccountId: string;
+  dc: string | null;
+  syncWindowDays: number;
+  notificationsEnabled: boolean;
+  signature: string;
+  lastSyncedAt: number | null;
+  createdAt: number;
+}
+
+export interface Folder {
+  id: string;
+  accountId: string;
+  remoteId: string;
+  name: string;
+  role: string;
+  unreadCount: number;
+  totalCount: number;
+  sortOrder: number;
+}
+
+export interface ThreadSummary {
+  threadId: string;
+  accountId: string;
+  accountEmail: string;
+  accountColor: string;
+  folderId: string;
+  subject: string;
+  snippet: string;
+  fromName: string;
+  fromEmail: string;
+  lastMessageAt: number;
+  messageCount: number;
+  unread: boolean;
+  starred: boolean;
+  hasAttachments: boolean;
+  highlight: string | null;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  messageId: string;
+  remoteId: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  isInline: boolean;
+}
+
+export interface MessageDetail {
+  id: string;
+  accountId: string;
+  folderId: string;
+  remoteId: string;
+  remoteFolderId: string;
+  threadId: string;
+  subject: string;
+  fromName: string;
+  fromEmail: string;
+  toAddrs: string;
+  ccAddrs: string;
+  receivedAt: number;
+  unread: boolean;
+  starred: boolean;
+  hasAttachments: boolean;
+  bodyHtml: string | null;
+  bodyText: string | null;
+  snippet: string;
+  attachments: AttachmentMeta[];
+}
+
+export interface Contact {
+  id: string;
+  accountId: string | null;
+  remoteId: string | null;
+  name: string;
+  email: string;
+  phone: string;
+  company: string;
+  notes: string;
+  source: string;
+  updatedAt: number;
+}
+
+export interface ContactInput {
+  id?: string | null;
+  accountId?: string | null;
+  name: string;
+  email: string;
+  phone: string;
+  company: string;
+  notes: string;
+}
+
+export interface OutboundAttachmentInput {
+  filename: string;
+  contentType: string;
+  dataBase64: string;
+}
+
+export interface SendMailRequest {
+  accountId: string;
+  to: string;
+  cc?: string | null;
+  bcc?: string | null;
+  subject: string;
+  bodyHtml: string;
+  bodyText?: string | null;
+  inReplyTo?: string | null;
+  isDraft: boolean;
+  attachments: OutboundAttachmentInput[];
+}
+
+export interface SearchQuery {
+  query: string;
+  accountId?: string | null;
+  folderRole?: string | null;
+  fuzzy: boolean;
+  limit?: number | null;
+}
+
+export interface ProviderCredentialsInput {
+  provider: ProviderKind;
+  clientId: string;
+  clientSecret: string;
+}
+
+export interface ProviderCredentialsStatus {
+  provider: ProviderKind;
+  configured: boolean;
+  clientIdPreview: string | null;
+}
+
+export interface ZohoConnectRequest {
+  dc: string;
+  color?: string | null;
+  selfClientCode?: string | null;
+}
+
+export interface AccountUpdateRequest {
+  accountId: string;
+  displayName?: string | null;
+  color?: string | null;
+  syncWindowDays?: number | null;
+  notificationsEnabled?: boolean | null;
+  signature?: string | null;
+}
+
+export interface AppSettings {
+  theme: "dark" | "light" | "system";
+  uiScale: number;
+  uiFontSize: number;
+  readingFontSize: number;
+  density: "compact" | "default" | "comfortable";
+  threadedView: boolean;
+  blockRemoteImages: boolean;
+  notificationsMuted: boolean;
+  closeToTray: boolean;
+  undoSendSeconds: number;
+  syncIntervalSecs: number;
+}
+
+export interface SyncStatus {
+  syncing: boolean;
+  lastSyncedAt: number | null;
+  lastError: string | null;
+  unreadTotal: number;
+}
