@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -84,35 +84,59 @@ struct ZohoFolder {
     folder_type: Option<String>,
 }
 
+/// Deserializes a JSON string, number, boolean, or null into a String (null/missing -> "").
+fn de_string_or_null<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        Some(other) => other.to_string(),
+    })
+}
+
+/// Deserializes a JSON string, number, or null into Option<String>.
+fn de_opt_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s = de_string_or_null(deserializer)?;
+    if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
+}
+
 #[derive(Debug, Deserialize)]
 struct ZohoMessageSummary {
-    #[serde(rename = "messageId")]
+    #[serde(rename = "messageId", deserialize_with = "de_string_or_null")]
     message_id: String,
-    #[serde(rename = "threadId", default)]
+    #[serde(rename = "threadId", default, deserialize_with = "de_opt_string")]
     thread_id: Option<String>,
-    #[serde(rename = "folderId", default)]
+    #[serde(rename = "folderId", default, deserialize_with = "de_opt_string")]
     folder_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     subject: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     summary: String,
-    #[serde(rename = "sender", default)]
+    #[serde(rename = "sender", default, deserialize_with = "de_string_or_null")]
     sender: String,
-    #[serde(rename = "fromAddress", default)]
+    #[serde(rename = "fromAddress", default, deserialize_with = "de_string_or_null")]
     from_address: String,
-    #[serde(rename = "toAddress", default)]
+    #[serde(rename = "toAddress", default, deserialize_with = "de_string_or_null")]
     to_address: String,
-    #[serde(rename = "ccAddress", default)]
+    #[serde(rename = "ccAddress", default, deserialize_with = "de_string_or_null")]
     cc_address: String,
-    #[serde(rename = "receivedTime", default)]
+    #[serde(rename = "receivedTime", default, deserialize_with = "de_string_or_null")]
     received_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string")]
     status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string")]
     status2: Option<String>,
-    #[serde(rename = "flagid", default)]
+    #[serde(rename = "flagid", default, deserialize_with = "de_opt_string")]
     flag_id: Option<String>,
-    #[serde(rename = "hasAttachment", default)]
+    #[serde(rename = "hasAttachment", default, deserialize_with = "de_opt_string")]
     has_attachment: Option<String>,
 }
 
@@ -434,9 +458,25 @@ impl MailProvider for ZohoProvider {
             let txt = resp.text().await.unwrap_or_default();
             bail!("Zoho list_messages failed ({status}): {txt}");
         }
-        let env: ApiEnvelope<Vec<ZohoMessageSummary>> = resp.json().await?;
-        Ok(env
-            .data
+        let raw_text = resp.text().await.unwrap_or_default();
+        if raw_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let val: serde_json::Value = serde_json::from_str(&raw_text)
+            .with_context(|| format!("failed to parse Zoho list_messages JSON for folder {remote_folder_id}"))?;
+        let data_arr = match val.get("data").and_then(|d| d.as_array()) {
+            Some(arr) => arr,
+            None => return Ok(Vec::new()),
+        };
+        let mut items = Vec::with_capacity(data_arr.len());
+        for entry in data_arr {
+            if let Ok(m) = serde_json::from_value::<ZohoMessageSummary>(entry.clone()) {
+                if !m.message_id.is_empty() {
+                    items.push(m);
+                }
+            }
+        }
+        Ok(items
             .into_iter()
             .map(|m| {
                 let seen = matches!(m.status.as_deref(), Some("1") | Some("read"));

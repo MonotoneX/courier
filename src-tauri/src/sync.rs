@@ -66,79 +66,108 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         account.notifications_enabled && !state.settings.lock().unwrap().notifications_muted;
 
     for (local_folder_id, remote_folder_id, role) in folder_map {
-        // Prioritize primary folders first; fetch up to 50 recent messages per folder per cycle
-        let limit = if role == "inbox" { 50 } else { 30 };
-        let messages = match provider.list_messages(&remote_folder_id, 0, limit).await {
-            Ok(m) => m,
-            Err(err) => {
-                warn!(
-                    "Failed to list messages for account {} folder {}: {err}",
-                    account.email, remote_folder_id
-                );
-                continue;
-            }
-        };
+        // Zoho's messages/view endpoint is 1-indexed (`start=1`).
+        // Paginate in batches of 100 up to 500 for inbox / 200 for other folders.
+        let page_size: usize = 100;
+        let max_messages: usize = if role == "inbox" { 500 } else { 200 };
+        let mut start: usize = 1;
+        let mut fetched: usize = 0;
 
-        for msg in messages {
-            if cutoff_ts > 0 && msg.received_at > 0 && msg.received_at < cutoff_ts {
-                continue;
-            }
+        while fetched < max_messages {
+            let messages = match provider
+                .list_messages(&remote_folder_id, start, page_size)
+                .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!(
+                        "Failed to list messages for account {} folder {} (start={}): {err}",
+                        account.email, remote_folder_id, start
+                    );
+                    break;
+                }
+            };
 
-            let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
-                account_id: account.id.clone(),
-                folder_id: local_folder_id.clone(),
-                remote_id: msg.remote_id.clone(),
-                remote_folder_id: msg.remote_folder_id.clone(),
-                thread_id: msg.thread_id.clone(),
-                subject: msg.subject.clone(),
-                from_name: msg.from_name.clone(),
-                from_email: msg.from_email.clone(),
-                to_addrs: msg.to_addrs.clone(),
-                cc_addrs: msg.cc_addrs.clone(),
-                received_at: msg.received_at,
-                unread: msg.unread,
-                starred: msg.starred,
-                has_attachments: msg.has_attachments,
-                snippet: msg.snippet.clone(),
-                body_html: None,
-                body_text: None,
-            })?;
-
-            // Auto-populate contact book from sender addresses
-            if !msg.from_email.is_empty() && msg.from_email.contains('@') {
-                let _ = state.db.upsert_contact(
-                    &ContactInput {
-                        id: None,
-                        account_id: Some(account.id.clone()),
-                        name: msg.from_name.clone(),
-                        email: msg.from_email.clone(),
-                        phone: String::new(),
-                        company: String::new(),
-                        notes: String::new(),
-                    },
-                    "auto",
-                    None,
-                );
+            if messages.is_empty() {
+                break;
             }
 
-            // Fire actionable D-Bus notification for newly arrived unread inbox mail (not on first sync)
-            if is_new && !is_initial_sync && msg.unread && role == "inbox" && notifications_allowed {
-                let _ = state.db.mark_message_notified(&local_msg_id);
-                send_mail_notification(
-                    app.clone(),
-                    state.db.clone(),
-                    MailNotificationPayload {
-                        account_id: account.id.clone(),
-                        thread_id: msg.thread_id.clone(),
-                        sender: if msg.from_name.is_empty() {
-                            msg.from_email.clone()
-                        } else {
-                            msg.from_name.clone()
+            let batch_len = messages.len();
+            let mut hit_cutoff = false;
+
+            for msg in messages {
+                if cutoff_ts > 0 && msg.received_at > 0 && msg.received_at < cutoff_ts {
+                    hit_cutoff = true;
+                    continue;
+                }
+
+                let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
+                    account_id: account.id.clone(),
+                    folder_id: local_folder_id.clone(),
+                    remote_id: msg.remote_id.clone(),
+                    remote_folder_id: msg.remote_folder_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    subject: msg.subject.clone(),
+                    from_name: msg.from_name.clone(),
+                    from_email: msg.from_email.clone(),
+                    to_addrs: msg.to_addrs.clone(),
+                    cc_addrs: msg.cc_addrs.clone(),
+                    received_at: msg.received_at,
+                    unread: msg.unread,
+                    starred: msg.starred,
+                    has_attachments: msg.has_attachments,
+                    snippet: msg.snippet.clone(),
+                    body_html: None,
+                    body_text: None,
+                })?;
+
+                // Auto-populate contact book from sender addresses
+                if !msg.from_email.is_empty() && msg.from_email.contains('@') {
+                    let _ = state.db.upsert_contact(
+                        &ContactInput {
+                            id: None,
+                            account_id: Some(account.id.clone()),
+                            name: msg.from_name.clone(),
+                            email: msg.from_email.clone(),
+                            phone: String::new(),
+                            company: String::new(),
+                            notes: String::new(),
                         },
-                        subject: msg.subject.clone(),
-                        snippet: msg.snippet.clone(),
-                    },
-                );
+                        "auto",
+                        None,
+                    );
+                }
+
+                // Fire actionable D-Bus notification for newly arrived unread inbox mail (not on first sync)
+                if is_new
+                    && !is_initial_sync
+                    && msg.unread
+                    && role == "inbox"
+                    && notifications_allowed
+                {
+                    let _ = state.db.mark_message_notified(&local_msg_id);
+                    send_mail_notification(
+                        app.clone(),
+                        state.db.clone(),
+                        MailNotificationPayload {
+                            account_id: account.id.clone(),
+                            thread_id: msg.thread_id.clone(),
+                            sender: if msg.from_name.is_empty() {
+                                msg.from_email.clone()
+                            } else {
+                                msg.from_name.clone()
+                            },
+                            subject: msg.subject.clone(),
+                            snippet: msg.snippet.clone(),
+                        },
+                    );
+                }
+            }
+
+            fetched += batch_len;
+            start += batch_len;
+            if batch_len < page_size || hit_cutoff {
+                break;
             }
         }
     }
