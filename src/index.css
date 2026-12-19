@@ -11,10 +11,10 @@
   --color-accent: var(--accent);
   --color-danger: var(--danger);
 
-  --font-sans: "Inter", "Geist", "IBM Plex Sans", "Noto Sans", "Ubuntu",
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "Geist Mono", "Fira Code", ui-monospace,
-    SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Geist Variable", "Geist", "Inter", -apple-system,
+    BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", "JetBrains Mono",
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root {
@@ -30,7 +30,7 @@
 
   --ui-font-size: 16px;
   --ui-scale: 1;
-  --reading-font-size: 16px;
+  --reading-font-size: 18px;
 
   color-scheme: light;
 }
@@ -50,7 +50,7 @@
 }
 
 html {
-  font-size: calc(var(--ui-font-size) * var(--ui-scale));
+  font-size: calc(var(--ui-font-size) * var(--ui-scale) * 1.25);
   font-family: var(--font-sans);
   background-color: var(--bg);
   color: var(--fg);

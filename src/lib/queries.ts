@@ -24,7 +24,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   uiScale: 1,
   uiFontSize: 16,
-  readingFontSize: 16,
+  readingFontSize: 18,
   density: "default",
   threadedView: true,
   blockRemoteImages: true,

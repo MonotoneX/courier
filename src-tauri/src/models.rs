@@ -235,7 +235,7 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             ui_scale: 1.0,
             ui_font_size: 16,
-            reading_font_size: 16,
+            reading_font_size: 18,
             density: "default".to_string(),
             threaded_view: true,
             block_remote_images: true,
@@ -245,6 +245,15 @@ impl Default for AppSettings {
             sync_interval_secs: 60,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPreviewData {
+    pub filename: String,
+    pub content_type: String,
+    pub data_base64: String,
+    pub cached_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
