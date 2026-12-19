@@ -13,6 +13,7 @@ export interface Account {
   color: string;
   remoteAccountId: string;
   dc: string | null;
+  providerConfig: string | null;
   syncWindowDays: number;
   notificationsEnabled: boolean;
   signature: string;
@@ -147,6 +148,49 @@ export interface ZohoConnectRequest {
   dc: string;
   color?: string | null;
   selfClientCode?: string | null;
+}
+
+export interface GoogleConnectRequest {
+  color?: string | null;
+}
+
+export interface MicrosoftConnectRequest {
+  tenant?: string | null;
+  color?: string | null;
+}
+
+export interface ImapProviderConfig {
+  imapHost: string;
+  imapPort: number;
+  imapTls: "implicit" | "starttls" | "none";
+  smtpHost: string;
+  smtpPort: number;
+  smtpTls: "implicit" | "starttls" | "none";
+  username: string;
+  acceptInvalidCerts: boolean;
+  preset?: "yahoo" | "proton_bridge" | "custom" | null;
+}
+
+export interface ImapConnectRequest {
+  email: string;
+  displayName?: string | null;
+  password: string;
+  config: ImapProviderConfig;
+  color?: string | null;
+}
+
+export interface EwsProviderConfig {
+  endpointUrl: string;
+  username: string;
+  acceptInvalidCerts: boolean;
+}
+
+export interface EwsConnectRequest {
+  email: string;
+  displayName?: string | null;
+  password: string;
+  config: EwsProviderConfig;
+  color?: string | null;
 }
 
 export interface AccountUpdateRequest {

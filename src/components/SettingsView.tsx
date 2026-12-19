@@ -4,6 +4,7 @@ import * as Slider from "@radix-ui/react-slider";
 import * as Switch from "@radix-ui/react-switch";
 import {
   Check,
+  Copy,
   KeyRound,
   Keyboard,
   Monitor,
@@ -64,6 +65,61 @@ const SHORTCUTS = [
   { keys: "u", desc: "Toggle read / unread" },
   { keys: "Ctrl + Enter", desc: "Send message in composer" },
 ];
+
+const REDIRECT_URI = "http://127.0.0.1:8765/callback";
+
+const OAUTH_PROVIDERS: Array<{
+  provider: "zoho" | "google" | "microsoft365";
+  label: string;
+  consoleUrl: string;
+  hint: string;
+}> = [
+  {
+    provider: "zoho",
+    label: "Zoho",
+    consoleUrl: "api-console.zoho.com",
+    hint: "Server-based Applications",
+  },
+  {
+    provider: "google",
+    label: "Google",
+    consoleUrl: "console.cloud.google.com",
+    hint: "Enable Gmail API + People API",
+  },
+  {
+    provider: "microsoft365",
+    label: "Microsoft 365",
+    consoleUrl: "portal.azure.com",
+    hint: "Entra ID → App registrations",
+  },
+];
+
+function formatProviderLabel(account: Account): string {
+  switch (account.provider) {
+    case "zoho":
+      return "Zoho";
+    case "google":
+      return "Google";
+    case "microsoft365":
+      return "Microsoft 365";
+    case "exchange_ews":
+      return "Exchange EWS";
+    case "imap": {
+      if (account.providerConfig) {
+        try {
+          const cfg = JSON.parse(account.providerConfig) as {
+            preset?: string | null;
+          };
+          if (cfg.preset === "yahoo") return "Yahoo Mail (IMAP)";
+          if (cfg.preset === "proton_bridge") return "Proton Mail Bridge";
+        } catch {
+          // ignore malformed config JSON
+        }
+      }
+      return "IMAP / SMTP";
+    }
+  }
+}
 
 function SettingSwitch({
   checked,
@@ -138,7 +194,7 @@ function AccountCard({ account }: { account: Account }) {
               {account.displayName || account.email}
             </div>
             <div className="font-mono text-[0.7rem] text-fg-muted">
-              {account.email} · {account.provider.toUpperCase()}
+              {account.email} · {formatProviderLabel(account)}
               {account.dc ? ` (${account.dc})` : ""} · Synced{" "}
               {formatRelativeTime(account.lastSyncedAt)}
             </div>
@@ -285,6 +341,13 @@ export function SettingsView() {
   );
   const [credClientId, setCredClientId] = useState("");
   const [credClientSecret, setCredClientSecret] = useState("");
+  const [copiedUri, setCopiedUri] = useState(false);
+
+  const copyRedirectUri = () => {
+    void navigator.clipboard?.writeText(REDIRECT_URI);
+    setCopiedUri(true);
+    setTimeout(() => setCopiedUri(false), 1800);
+  };
 
   const patchSettings = (patch: Partial<AppSettings>) => {
     updateSettings.mutate({ ...settings, ...patch });
@@ -304,7 +367,13 @@ export function SettingsView() {
       },
       {
         onSuccess: () => {
-          showToast(`Saved ${editingProvider} credentials`, "success");
+          const meta = OAUTH_PROVIDERS.find(
+            (p) => p.provider === editingProvider,
+          );
+          showToast(
+            `Saved ${meta?.label ?? editingProvider} credentials`,
+            "success",
+          );
           setEditingProvider(null);
           setCredClientId("");
           setCredClientSecret("");
@@ -610,7 +679,8 @@ export function SettingsView() {
                     No accounts connected yet
                   </p>
                   <p className="mt-1 text-[0.72rem] text-fg-muted">
-                    Add your Zoho Mail account to start syncing messages.
+                    Add an email account (Zoho, Google, Microsoft 365, Yahoo,
+                    Proton Bridge, IMAP, or Exchange EWS) to start syncing.
                   </p>
                 </div>
               ) : (
@@ -623,93 +693,141 @@ export function SettingsView() {
 
               {/* Provider OAuth Credentials */}
               <div className="space-y-3 border-t border-border pt-5">
-                <div className="flex items-center gap-2">
-                  <KeyRound className="h-3.5 w-3.5 text-fg-muted" />
-                  <h3 className="text-xs font-semibold text-fg">
-                    Provider OAuth Credentials
-                  </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-3.5 w-3.5 text-fg-muted" />
+                    <h3 className="text-xs font-semibold text-fg">
+                      OAuth Provider Credentials
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[0.68rem] text-fg-muted">
+                    <span>Redirect URI:</span>
+                    <code className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
+                      {REDIRECT_URI}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={copyRedirectUri}
+                      className="inline-flex items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-fg-muted hover:text-fg"
+                    >
+                      {copiedUri ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedUri ? "Copied" : "Copy"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-2">
-                  {providerCreds.map((cred) => (
-                    <div
-                      key={cred.provider}
-                      className="flex items-center justify-between rounded-lg border border-border bg-surface px-3.5 py-2.5"
-                    >
-                      <div>
-                        <div className="text-xs font-medium uppercase text-fg">
-                          {cred.provider}
-                        </div>
-                        <div className="font-mono text-[0.7rem] text-fg-muted">
-                          {cred.configured
-                            ? `Configured (${cred.clientIdPreview ?? "saved"})`
-                            : "Not configured"}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingProvider(cred.provider);
-                          setCredClientId("");
-                          setCredClientSecret("");
-                        }}
-                        className="rounded-md border border-border bg-bg px-2.5 py-1 text-xs text-fg-muted hover:border-border-strong hover:text-fg"
+                  {OAUTH_PROVIDERS.map((meta) => {
+                    const cred = providerCreds.find(
+                      (c) => c.provider === meta.provider,
+                    );
+                    const configured = cred?.configured ?? false;
+                    return (
+                      <div
+                        key={meta.provider}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3.5 py-2.5"
                       >
-                        {cred.configured ? "Update" : "Configure"}
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-fg">
+                              {meta.label}
+                            </span>
+                            <span className="font-mono text-[0.68rem] text-fg-muted">
+                              {meta.consoleUrl}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[0.7rem] text-fg-muted">
+                            {configured
+                              ? `Configured (${cred?.clientIdPreview ?? "saved"})`
+                              : `Not configured · ${meta.hint}`}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingProvider(meta.provider);
+                            setCredClientId("");
+                            setCredClientSecret("");
+                          }}
+                          className="rounded-md border border-border bg-bg px-2.5 py-1 text-xs text-fg-muted hover:border-border-strong hover:text-fg"
+                        >
+                          {configured ? "Update" : "Configure"}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
 
-                {editingProvider && (
-                  <form
-                    onSubmit={handleSaveCreds}
-                    className="space-y-3 rounded-lg border border-border-strong bg-surface p-4"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold uppercase text-fg">
-                        Edit {editingProvider} OAuth Credentials
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setEditingProvider(null)}
-                        className="text-fg-muted hover:text-fg"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      value={credClientId}
-                      onChange={(e) => setCredClientId(e.target.value)}
-                      placeholder="Client ID"
-                      className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
-                    />
-                    <input
-                      type="password"
-                      value={credClientSecret}
-                      onChange={(e) => setCredClientSecret(e.target.value)}
-                      placeholder="Client Secret"
-                      className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
-                    />
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setEditingProvider(null)}
-                        className="rounded-md border border-border px-3 py-1.5 text-xs text-fg-muted hover:text-fg"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={saveProviderCreds.isPending}
-                        className="rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg hover:opacity-90"
-                      >
-                        Save Credentials
-                      </button>
-                    </div>
-                  </form>
-                )}
+                {editingProvider && (() => {
+                  const activeOAuthMeta = OAUTH_PROVIDERS.find(
+                    (p) => p.provider === editingProvider,
+                  );
+                  return (
+                    <form
+                      onSubmit={handleSaveCreds}
+                      className="space-y-3 rounded-lg border border-border-strong bg-surface p-4"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="text-xs font-semibold text-fg">
+                            Edit {activeOAuthMeta?.label ?? editingProvider}{" "}
+                            OAuth Credentials
+                          </span>
+                          {activeOAuthMeta && (
+                            <p className="text-[0.7rem] text-fg-muted">
+                              Console:{" "}
+                              <span className="font-mono text-fg">
+                                {activeOAuthMeta.consoleUrl}
+                              </span>{" "}
+                              · {activeOAuthMeta.hint}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setEditingProvider(null)}
+                          className="text-fg-muted hover:text-fg"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={credClientId}
+                        onChange={(e) => setCredClientId(e.target.value)}
+                        placeholder="Client ID"
+                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                      />
+                      <input
+                        type="password"
+                        value={credClientSecret}
+                        onChange={(e) => setCredClientSecret(e.target.value)}
+                        placeholder="Client Secret"
+                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingProvider(null)}
+                          className="rounded-md border border-border px-3 py-1.5 text-xs text-fg-muted hover:text-fg"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={saveProviderCreds.isPending}
+                          className="rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg hover:opacity-90"
+                        >
+                          Save Credentials
+                        </button>
+                      </div>
+                    </form>
+                  );
+                })()}
               </div>
             </Tabs.Content>
 

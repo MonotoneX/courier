@@ -6,8 +6,12 @@ import type {
   AttachmentPreviewData,
   Contact,
   ContactInput,
+  EwsConnectRequest,
   Folder,
+  GoogleConnectRequest,
+  ImapConnectRequest,
   MessageDetail,
+  MicrosoftConnectRequest,
   ProviderCredentialsInput,
   ProviderCredentialsStatus,
   SearchQuery,
@@ -35,6 +39,14 @@ export const api = {
     invoke<ProviderCredentialsStatus>("save_provider_credentials", { input }),
   connectZohoAccount: (req: ZohoConnectRequest) =>
     invoke<Account>("connect_zoho_account", { req }),
+  connectGoogleAccount: (req: GoogleConnectRequest) =>
+    invoke<Account>("connect_google_account", { req }),
+  connectMicrosoftAccount: (req: MicrosoftConnectRequest) =>
+    invoke<Account>("connect_microsoft_account", { req }),
+  connectImapAccount: (req: ImapConnectRequest) =>
+    invoke<Account>("connect_imap_account", { req }),
+  connectEwsAccount: (req: EwsConnectRequest) =>
+    invoke<Account>("connect_ews_account", { req }),
 
   // Sync
   getSyncStatus: () => invoke<SyncStatus>("get_sync_status"),

@@ -12,6 +12,10 @@ import type {
   AccountUpdateRequest,
   AppSettings,
   ContactInput,
+  EwsConnectRequest,
+  GoogleConnectRequest,
+  ImapConnectRequest,
+  MicrosoftConnectRequest,
   ProviderCredentialsInput,
   SearchQuery,
   SendMailRequest,
@@ -138,6 +142,59 @@ export function useConnectZohoAccount() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (req: ZohoConnectRequest) => api.connectZohoAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useConnectGoogleAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: GoogleConnectRequest) => api.connectGoogleAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useConnectMicrosoftAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: MicrosoftConnectRequest) =>
+      api.connectMicrosoftAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useConnectImapAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: ImapConnectRequest) => api.connectImapAccount(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useConnectEwsAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: EwsConnectRequest) => api.connectEwsAccount(req),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.accounts });
       void qc.invalidateQueries({ queryKey: ["folders"] });
