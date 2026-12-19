@@ -86,6 +86,7 @@
 
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
+            zsh
             rustc
             cargo
             rust-analyzer
@@ -100,6 +101,11 @@
           shellHook = ''
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}:$LD_LIBRARY_PATH"
             export WEBKIT_DISABLE_DMABUF_RENDERER=1
+            export SHELL="${pkgs.zsh}/bin/zsh"
+            if [ -t 0 ] && [ -t 1 ] && [ -z "''${BASH_EXECUTION_STRING:-}" ] && [ -z "''${COURIER_IN_ZSH:-}" ]; then
+              export COURIER_IN_ZSH=1
+              exec "${pkgs.zsh}/bin/zsh"
+            fi
           '';
         };
       });
