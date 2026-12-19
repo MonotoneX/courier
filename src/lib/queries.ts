@@ -472,6 +472,22 @@ export function useTrashThread() {
   });
 }
 
+export function useLoadMoreMessages() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      accountId?: string | null;
+      folderId?: string | null;
+      folderRole?: string | null;
+    }) => api.loadMoreMessages(params),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
 export function useSendMail() {
   const qc = useQueryClient();
   return useMutation({

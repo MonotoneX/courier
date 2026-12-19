@@ -60,6 +60,7 @@ pub fn run(start_minimized: bool) {
             commands::trigger_sync,
             commands::list_folders,
             commands::list_threads,
+            commands::load_more_messages,
             commands::search_threads,
             commands::get_thread_messages,
             commands::set_thread_unread,

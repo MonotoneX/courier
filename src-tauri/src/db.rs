@@ -425,6 +425,16 @@ impl Database {
         Ok(folders.into_iter().find(|f| f.role == role))
     }
 
+    pub fn count_folder_messages(&self, account_id: &str, folder_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+            params![account_id, folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     // ---------- Messages & Threads ----------
 
     /// Upserts a message and returns `(message_id, is_newly_inserted)`.

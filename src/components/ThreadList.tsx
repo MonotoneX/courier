@@ -4,6 +4,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import DOMPurify from "dompurify";
 import {
   Archive,
+  Loader2,
   Mail,
   MailOpen,
   Paperclip,
@@ -20,6 +21,7 @@ import {
   useAccounts,
   useArchiveThread,
   useFolders,
+  useLoadMoreMessages,
   useSearchThreads,
   useSettings,
   useThreads,
@@ -77,12 +79,21 @@ export function ThreadList() {
   const queryClient = useQueryClient();
 
   const [searchFocused, setSearchFocused] = useState(false);
+  const [localLimit, setLocalLimit] = useState(100);
+  const [reachedRemoteEnd, setReachedRemoteEnd] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
   const { data: folders = [] } = useFolders(selectedAccountId);
+  const loadMoreMessages = useLoadMoreMessages();
+
+  // Reset pagination when switching folder/account
+  useEffect(() => {
+    setLocalLimit(100);
+    setReachedRemoteEnd(false);
+  }, [selectedAccountId, selectedFolderId, selectedFolderRole, starredOnly]);
 
   const isSearching = searchText.trim().length > 0;
 
@@ -91,7 +102,7 @@ export function ThreadList() {
     folderId: selectedFolderId,
     folderRole: selectedFolderRole,
     starredOnly,
-    limit: 200,
+    limit: localLimit,
     offset: 0,
   });
 
@@ -361,7 +372,37 @@ export function ThreadList() {
       </div>
 
       {/* Virtualized thread rows */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          if (isSearching || starredOnly || loadMoreMessages.isPending) return;
+          const el = e.currentTarget;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          if (distFromBottom > 180) return;
+
+          if (threads.length >= localLimit) {
+            setLocalLimit((prev) => prev + 100);
+          } else if (!reachedRemoteEnd && accounts.length > 0) {
+            loadMoreMessages.mutate(
+              {
+                accountId: selectedAccountId,
+                folderId: selectedFolderId,
+                folderRole: selectedFolderRole,
+              },
+              {
+                onSuccess: (added) => {
+                  if (added === 0) {
+                    setReachedRemoteEnd(true);
+                  } else {
+                    setLocalLimit((prev) => prev + added);
+                  }
+                },
+              },
+            );
+          }
+        }}
+        className="flex-1 overflow-y-auto"
+      >
         {isLoading ? (
           <div className="space-y-2 p-3">
             {Array.from({ length: 6 }).map((_, i) => (
@@ -394,13 +435,14 @@ export function ThreadList() {
             </p>
           </div>
         ) : (
-          <div
-            style={{
-              height: `${virtualizer.getTotalSize()}px`,
-              width: "100%",
-              position: "relative",
-            }}
-          >
+          <>
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative",
+              }}
+            >
             {virtualizer.getVirtualItems().map((vRow) => {
               const thread = threads[vRow.index];
               if (!thread) return null;
@@ -665,7 +707,53 @@ export function ThreadList() {
                 </div>
               );
             })}
-          </div>
+            </div>
+
+            {/* Bottom pagination / load older emails footer */}
+            {!isSearching && !starredOnly && accounts.length > 0 && (
+              <div className="flex items-center justify-center border-t border-border px-3 py-3 text-xs text-fg-muted">
+                {loadMoreMessages.isPending ? (
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                    Loading older emails…
+                  </span>
+                ) : reachedRemoteEnd ? (
+                  <span className="text-[0.75rem] text-fg-muted/70">
+                    End of mailbox
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (threads.length >= localLimit) {
+                        setLocalLimit((prev) => prev + 100);
+                        return;
+                      }
+                      loadMoreMessages.mutate(
+                        {
+                          accountId: selectedAccountId,
+                          folderId: selectedFolderId,
+                          folderRole: selectedFolderRole,
+                        },
+                        {
+                          onSuccess: (added) => {
+                            if (added === 0) {
+                              setReachedRemoteEnd(true);
+                            } else {
+                              setLocalLimit((prev) => prev + added);
+                            }
+                          },
+                        },
+                      );
+                    }}
+                    className="rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+                  >
+                    Load older emails
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </section>

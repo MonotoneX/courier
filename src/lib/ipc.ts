@@ -72,6 +72,16 @@ export const api = {
       limit: params.limit ?? 100,
       offset: params.offset ?? 0,
     }),
+  loadMoreMessages: (params: {
+    accountId?: string | null;
+    folderId?: string | null;
+    folderRole?: string | null;
+  }) =>
+    invoke<number>("load_more_messages", {
+      accountId: params.accountId ?? null,
+      folderId: params.folderId ?? null,
+      folderRole: params.folderRole ?? null,
+    }),
   searchThreads: (req: SearchQuery) =>
     invoke<ThreadSummary[]>("search_threads", { req }),
   getThreadMessages: (accountId: string, threadId: string) =>
