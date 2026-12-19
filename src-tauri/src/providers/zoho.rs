@@ -1,0 +1,829 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
+use crate::providers::{
+    MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
+};
+
+pub const ZOHO_OAUTH_SCOPES: &str =
+    "ZohoMail.accounts.READ,ZohoMail.folders.ALL,ZohoMail.messages.ALL";
+
+#[derive(Debug, Clone)]
+pub struct ZohoProvider {
+    http: Client,
+    dc: String,
+    remote_account_id: String,
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    token: Arc<Mutex<Option<CachedToken>>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedToken {
+    access_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZohoOAuthTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ZohoAccountInfo {
+    #[serde(rename = "accountId")]
+    pub account_id: String,
+    #[serde(rename = "primaryEmailAddress")]
+    pub primary_email_address: Option<String>,
+    #[serde(rename = "mailboxAddress")]
+    pub mailbox_address: Option<String>,
+    #[serde(rename = "displayName")]
+    pub display_name: Option<String>,
+}
+
+impl ZohoAccountInfo {
+    pub fn email(&self) -> Option<&str> {
+        self.primary_email_address
+            .as_deref()
+            .or(self.mailbox_address.as_deref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiEnvelope<T> {
+    data: T,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZohoFolder {
+    #[serde(rename = "folderId")]
+    folder_id: String,
+    #[serde(rename = "folderName")]
+    folder_name: String,
+    #[serde(rename = "folderType")]
+    folder_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZohoMessageSummary {
+    #[serde(rename = "messageId")]
+    message_id: String,
+    #[serde(rename = "threadId", default)]
+    thread_id: Option<String>,
+    #[serde(rename = "folderId", default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(rename = "sender", default)]
+    sender: String,
+    #[serde(rename = "fromAddress", default)]
+    from_address: String,
+    #[serde(rename = "toAddress", default)]
+    to_address: String,
+    #[serde(rename = "ccAddress", default)]
+    cc_address: String,
+    #[serde(rename = "receivedTime", default)]
+    received_time: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    status2: Option<String>,
+    #[serde(rename = "flagid", default)]
+    flag_id: Option<String>,
+    #[serde(rename = "hasAttachment", default)]
+    has_attachment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZohoMessageContent {
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ZohoAttachmentMeta {
+    #[serde(rename = "attachmentId")]
+    attachment_id: String,
+    #[serde(rename = "attachmentName")]
+    attachment_name: String,
+    #[serde(rename = "attachmentSize")]
+    attachment_size: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UploadedAttachment {
+    #[serde(rename = "storeName")]
+    store_name: String,
+    #[serde(rename = "attachmentPath")]
+    attachment_path: String,
+    #[serde(rename = "attachmentName")]
+    attachment_name: String,
+}
+
+pub fn accounts_base_url(dc: &str) -> String {
+    format!("https://accounts.zoho.{dc}")
+}
+
+pub fn mail_base_url(dc: &str) -> String {
+    format!("https://mail.zoho.{dc}")
+}
+
+pub fn authorize_url(dc: &str, client_id: &str, redirect_uri: &str, state: &str) -> String {
+    format!(
+        "{}/oauth/v2/auth?scope={}&client_id={}&response_type=code&access_type=offline&prompt=consent&redirect_uri={}&state={}",
+        accounts_base_url(dc),
+        urlencoding::encode(ZOHO_OAUTH_SCOPES),
+        urlencoding::encode(client_id),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(state),
+    )
+}
+
+pub async fn exchange_code(
+    dc: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: Option<&str>,
+) -> Result<ZohoOAuthTokens> {
+    let http = Client::new();
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+        ("code", code),
+    ];
+    if let Some(uri) = redirect_uri {
+        form.push(("redirect_uri", uri));
+    }
+
+    let url = format!("{}/oauth/v2/token", accounts_base_url(dc));
+    let resp = http
+        .post(&url)
+        .form(&form)
+        .send()
+        .await
+        .context("failed to reach Zoho OAuth token endpoint")?;
+    let status = resp.status();
+    let body: TokenResponse = resp
+        .json()
+        .await
+        .context("failed to parse Zoho OAuth token response")?;
+    if let Some(err) = body.error {
+        bail!("Zoho OAuth error ({status}): {err}");
+    }
+    let access_token = body
+        .access_token
+        .ok_or_else(|| anyhow!("Zoho OAuth response missing access_token"))?;
+    let refresh_token = body
+        .refresh_token
+        .ok_or_else(|| anyhow!("Zoho OAuth response missing refresh_token"))?;
+    Ok(ZohoOAuthTokens {
+        access_token,
+        refresh_token,
+    })
+}
+
+pub async fn fetch_accounts(dc: &str, access_token: &str) -> Result<Vec<ZohoAccountInfo>> {
+    let http = Client::new();
+    let url = format!("{}/api/accounts", mail_base_url(dc));
+    let resp = http
+        .get(&url)
+        .header("Authorization", format!("Zoho-oauthtoken {access_token}"))
+        .send()
+        .await
+        .context("failed to call Zoho /api/accounts")?;
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        bail!("Zoho /api/accounts failed ({status}): {txt}");
+    }
+    let env: ApiEnvelope<Vec<ZohoAccountInfo>> = resp.json().await?;
+    Ok(env.data)
+}
+
+impl ZohoProvider {
+    pub fn new(
+        dc: String,
+        remote_account_id: String,
+        client_id: String,
+        client_secret: String,
+        refresh_token: String,
+    ) -> Self {
+        Self {
+            http: Client::new(),
+            dc,
+            remote_account_id,
+            client_id,
+            client_secret,
+            refresh_token,
+            token: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn access_token(&self) -> Result<String> {
+        let mut guard = self.token.lock().await;
+        if let Some(tok) = guard.as_ref() {
+            if Instant::now() + Duration::from_secs(60) < tok.expires_at {
+                return Ok(tok.access_token.clone());
+            }
+        }
+        let url = format!("{}/oauth/v2/token", accounts_base_url(&self.dc));
+        let resp = self
+            .http
+            .post(&url)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", self.client_secret.as_str()),
+                ("refresh_token", self.refresh_token.as_str()),
+            ])
+            .send()
+            .await
+            .context("failed to refresh Zoho OAuth token")?;
+        let status = resp.status();
+        let body: TokenResponse = resp.json().await?;
+        if let Some(err) = body.error {
+            bail!("Zoho token refresh error ({status}): {err}");
+        }
+        let access_token = body
+            .access_token
+            .ok_or_else(|| anyhow!("Zoho token refresh missing access_token"))?;
+        let expires_in = body.expires_in.unwrap_or(3600);
+        *guard = Some(CachedToken {
+            access_token: access_token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(expires_in),
+        });
+        Ok(access_token)
+    }
+
+    fn auth_header(token: &str) -> String {
+        format!("Zoho-oauthtoken {token}")
+    }
+
+    async fn upload_attachment(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<UploadedAttachment> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/messages/attachments?fileName={}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            urlencoding::encode(filename)
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho attachment upload failed ({status}): {txt}");
+        }
+        let env: ApiEnvelope<UploadedAttachment> = resp.json().await?;
+        Ok(env.data)
+    }
+}
+
+fn classify_zoho_folder(name: &str, folder_type: Option<&str>) -> (&'static str, i64) {
+    let ft = folder_type.unwrap_or("").to_lowercase();
+    let n = name.to_lowercase();
+    if ft == "inbox" || n == "inbox" {
+        ("inbox", 1)
+    } else if ft == "sent" || n == "sent" {
+        ("sent", 2)
+    } else if ft == "drafts" || n == "drafts" {
+        ("drafts", 3)
+    } else if ft == "archive" || n == "archive" || n == "archived" {
+        ("archive", 4)
+    } else if ft == "spam" || n == "spam" || n == "junk" {
+        ("spam", 5)
+    } else if ft == "trash" || n == "trash" || n == "deleted" {
+        ("trash", 6)
+    } else {
+        ("custom", 50)
+    }
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut in_tag = false;
+    let mut in_style_or_script = false;
+    let lower = html.to_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower[i..].starts_with("<style") || lower[i..].starts_with("<script") {
+            in_style_or_script = true;
+        }
+        if in_style_or_script {
+            if lower[i..].starts_with("</style>") {
+                in_style_or_script = false;
+                i += 8;
+                continue;
+            }
+            if lower[i..].starts_with("</script>") {
+                in_style_or_script = false;
+                i += 9;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = html[i..].chars().next().unwrap();
+        if ch == '<' {
+            in_tag = true;
+            out.push(' ');
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[async_trait]
+impl MailProvider for ZohoProvider {
+    async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho list_folders failed ({status}): {txt}");
+        }
+        let env: ApiEnvelope<Vec<ZohoFolder>> = resp.json().await?;
+        Ok(env
+            .data
+            .into_iter()
+            .map(|f| {
+                let (role, sort_order) =
+                    classify_zoho_folder(&f.folder_name, f.folder_type.as_deref());
+                RemoteFolder {
+                    remote_id: f.folder_id,
+                    name: f.folder_name,
+                    role: role.to_string(),
+                    sort_order,
+                }
+            })
+            .collect())
+    }
+
+    async fn list_messages(
+        &self,
+        remote_folder_id: &str,
+        start: usize,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/messages/view?folderId={}&start={}&limit={}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            urlencoding::encode(remote_folder_id),
+            start,
+            limit
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho list_messages failed ({status}): {txt}");
+        }
+        let env: ApiEnvelope<Vec<ZohoMessageSummary>> = resp.json().await?;
+        Ok(env
+            .data
+            .into_iter()
+            .map(|m| {
+                let seen = matches!(m.status.as_deref(), Some("1") | Some("read"));
+                let starred = match m.flag_id.as_deref() {
+                    Some(f) if !f.is_empty() && f != "0" && f != "flag_not_set" => true,
+                    _ => matches!(m.status2.as_deref(), Some("1")),
+                };
+                let ms: i64 = m.received_time.parse().unwrap_or(0);
+                let received_at = if ms > 10_000_000_000 { ms / 1000 } else { ms };
+                let has_attachments = matches!(
+                    m.has_attachment.as_deref(),
+                    Some("1") | Some("true") | Some("yes")
+                );
+                let thread_id = m
+                    .thread_id
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| m.message_id.clone());
+                let from_name = if !m.sender.is_empty() {
+                    m.sender
+                } else {
+                    m.from_address
+                        .split('@')
+                        .next()
+                        .unwrap_or(&m.from_address)
+                        .to_string()
+                };
+                RemoteMessageSummary {
+                    remote_id: m.message_id,
+                    remote_folder_id: m
+                        .folder_id
+                        .unwrap_or_else(|| remote_folder_id.to_string()),
+                    thread_id,
+                    subject: if m.subject.is_empty() {
+                        "(No subject)".to_string()
+                    } else {
+                        m.subject
+                    },
+                    from_name,
+                    from_email: m.from_address,
+                    to_addrs: m.to_address,
+                    cc_addrs: m.cc_address,
+                    received_at,
+                    unread: !seen,
+                    starred,
+                    has_attachments,
+                    snippet: m.summary,
+                }
+            })
+            .collect())
+    }
+
+    async fn fetch_message_body(
+        &self,
+        local_message_id: &str,
+        remote_folder_id: &str,
+        remote_message_id: &str,
+    ) -> Result<RemoteMessageBody> {
+        let token = self.access_token().await?;
+        let content_url = format!(
+            "{}/api/accounts/{}/folders/{}/messages/{}/content",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            remote_folder_id,
+            remote_message_id
+        );
+        let resp = self
+            .http
+            .get(&content_url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho fetch_message_body failed ({status}): {txt}");
+        }
+        let env: ApiEnvelope<ZohoMessageContent> = resp.json().await?;
+        let html = env.data.content.unwrap_or_default();
+        let plain = strip_html_tags(&html);
+
+        // Fetch attachments metadata (best effort)
+        let att_url = format!(
+            "{}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            remote_folder_id,
+            remote_message_id
+        );
+        let attachments = match self
+            .http
+            .get(&att_url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let val: serde_json::Value = r.json().await.unwrap_or_default();
+                let arr = val
+                    .get("data")
+                    .and_then(|d| d.get("attachments"))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Array(vec![]));
+                let parsed: Vec<ZohoAttachmentMeta> =
+                    serde_json::from_value(arr).unwrap_or_default();
+                parsed
+                    .into_iter()
+                    .map(|a| AttachmentMeta {
+                        id: Uuid::new_v4().to_string(),
+                        message_id: local_message_id.to_string(),
+                        remote_id: a.attachment_id,
+                        filename: a.attachment_name,
+                        content_type: "application/octet-stream".to_string(),
+                        size_bytes: a.attachment_size.unwrap_or(0),
+                        is_inline: false,
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        Ok(RemoteMessageBody {
+            body_html: Some(html),
+            body_text: Some(plain),
+            attachments,
+        })
+    }
+
+    async fn download_attachment(
+        &self,
+        remote_folder_id: &str,
+        remote_message_id: &str,
+        remote_attachment_id: &str,
+    ) -> Result<Vec<u8>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders/{}/messages/{}/attachments/{}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            remote_folder_id,
+            remote_message_id,
+            remote_attachment_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho download_attachment failed ({status}): {txt}");
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    async fn set_unread(&self, remote_message_id: &str, unread: bool) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/updatemessage",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+        let mode = if unread {
+            "markAsUnread"
+        } else {
+            "markAsRead"
+        };
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&serde_json::json!({
+                "mode": mode,
+                "messageId": [remote_message_id],
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho set_unread failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
+    async fn set_starred(&self, remote_message_id: &str, starred: bool) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/updatemessage",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+        let flag = if starred { "important" } else { "flag_not_set" };
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&serde_json::json!({
+                "mode": "setFlag",
+                "flag": flag,
+                "messageId": [remote_message_id],
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho set_starred failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
+    async fn move_message(
+        &self,
+        remote_message_id: &str,
+        dest_remote_folder_id: &str,
+    ) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/updatemessage",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&serde_json::json!({
+                "mode": "moveMessage",
+                "destfolderId": dest_remote_folder_id,
+                "messageId": [remote_message_id],
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho move_message failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
+    async fn delete_message(&self, remote_folder_id: &str, remote_message_id: &str) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders/{}/messages/{}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            remote_folder_id,
+            remote_message_id
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho delete_message failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
+    async fn send_mail(&self, from_address: &str, req: &SendMailRequest) -> Result<()> {
+        let mut uploaded = Vec::with_capacity(req.attachments.len());
+        for att in &req.attachments {
+            let bytes = STANDARD
+                .decode(&att.data_base64)
+                .with_context(|| format!("invalid base64 for attachment {}", att.filename))?;
+            uploaded.push(self.upload_attachment(&att.filename, bytes).await?);
+        }
+
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/messages",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+
+        let mut payload = serde_json::json!({
+            "fromAddress": from_address,
+            "toAddress": req.to,
+            "subject": req.subject,
+            "content": req.body_html,
+            "mailFormat": "html",
+        });
+        let obj = payload.as_object_mut().unwrap();
+        if let Some(cc) = &req.cc {
+            if !cc.trim().is_empty() {
+                obj.insert("ccAddress".into(), serde_json::json!(cc));
+            }
+        }
+        if let Some(bcc) = &req.bcc {
+            if !bcc.trim().is_empty() {
+                obj.insert("bccAddress".into(), serde_json::json!(bcc));
+            }
+        }
+        if req.is_draft {
+            obj.insert("mode".into(), serde_json::json!("saveDraft"));
+        }
+        if !uploaded.is_empty() {
+            obj.insert("attachments".into(), serde_json::to_value(&uploaded)?);
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&payload)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho send_mail failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
+    async fn list_contacts(&self) -> Result<Vec<RemoteContact>> {
+        // Best-effort fetch from Zoho Contacts API if available on the token;
+        // gracefully returns empty Vec if the token only has Mail scopes.
+        let token = self.access_token().await?;
+        let url = format!("https://contacts.zoho.{}/api/v1/contacts", self.dc);
+        let resp = match self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => return Ok(Vec::new()),
+        };
+        let val: serde_json::Value = resp.json().await.unwrap_or_default();
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                let email = item
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if email.is_empty() {
+                    continue;
+                }
+                let name = item
+                    .get("fullName")
+                    .or_else(|| item.get("firstName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let phone = item
+                    .get("mobile")
+                    .or_else(|| item.get("phone"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let company = item
+                    .get("company")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let remote_id = item
+                    .get("zuid")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&email)
+                    .to_string();
+                out.push(RemoteContact {
+                    remote_id,
+                    input: ContactInput {
+                        id: None,
+                        account_id: None,
+                        name,
+                        email,
+                        phone,
+                        company,
+                        notes: String::new(),
+                    },
+                });
+            }
+        }
+        Ok(out)
+    }
+}
