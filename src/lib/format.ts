@@ -80,6 +80,32 @@ export function formatBytes(bytes: number): string {
   return `${value >= 10 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`;
 }
 
+export function decodeHtmlEntities(input: string): string {
+  if (!input || !input.includes("&")) return input;
+  return input
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&amp;/gi, "&");
+}
+
+export function cleanAddressHeader(raw?: string | null): string {
+  if (!raw) return "";
+  const decoded = decodeHtmlEntities(raw).trim();
+  if (!decoded || decoded.toLowerCase() === "not provided") return "";
+  return decoded;
+}
+
 export function getInitials(
   name?: string | null,
   email?: string | null,

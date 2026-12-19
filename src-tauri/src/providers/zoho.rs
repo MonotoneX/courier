@@ -336,6 +336,57 @@ impl ZohoProvider {
     }
 }
 
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '&' {
+            if let Some(semi_rel) = input[i..].find(';') {
+                let entity = &input[i + 1..i + semi_rel];
+                let decoded: Option<char> = match entity {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                    }
+                    s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(c) = decoded {
+                    out.push(c);
+                    // advance past ';'
+                    let target_end = i + semi_rel;
+                    while let Some(&(idx, _)) = chars.peek() {
+                        chars.next();
+                        if idx >= target_end {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn clean_zoho_addr(raw: &str) -> String {
+    let decoded = decode_html_entities(raw).trim().to_string();
+    if decoded.eq_ignore_ascii_case("not provided") {
+        String::new()
+    } else {
+        decoded
+    }
+}
+
 fn classify_zoho_folder(name: &str, folder_type: Option<&str>) -> (&'static str, i64) {
     let ft = folder_type.unwrap_or("").to_lowercase();
     let n = name.to_lowercase();
@@ -494,35 +545,38 @@ impl MailProvider for ZohoProvider {
                     .thread_id
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| m.message_id.clone());
-                let from_name = if !m.sender.is_empty() {
-                    m.sender
+                let from_email = clean_zoho_addr(&m.from_address);
+                let from_name_raw = decode_html_entities(&m.sender).trim().to_string();
+                let from_name = if !from_name_raw.is_empty() {
+                    from_name_raw
                 } else {
-                    m.from_address
+                    from_email
                         .split('@')
                         .next()
-                        .unwrap_or(&m.from_address)
+                        .unwrap_or(&from_email)
                         .to_string()
                 };
+                let subject_clean = decode_html_entities(&m.subject).trim().to_string();
                 RemoteMessageSummary {
                     remote_id: m.message_id,
                     remote_folder_id: m
                         .folder_id
                         .unwrap_or_else(|| remote_folder_id.to_string()),
                     thread_id,
-                    subject: if m.subject.is_empty() {
+                    subject: if subject_clean.is_empty() {
                         "(No subject)".to_string()
                     } else {
-                        m.subject
+                        subject_clean
                     },
                     from_name,
-                    from_email: m.from_address,
-                    to_addrs: m.to_address,
-                    cc_addrs: m.cc_address,
+                    from_email,
+                    to_addrs: clean_zoho_addr(&m.to_address),
+                    cc_addrs: clean_zoho_addr(&m.cc_address),
                     received_at,
                     unread: !seen,
                     starred,
                     has_attachments,
-                    snippet: m.summary,
+                    snippet: decode_html_entities(&m.summary).trim().to_string(),
                 }
             })
             .collect())
