@@ -99,7 +99,7 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
     }
 }
 
-pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<()> {
+pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<usize> {
     let provider = state.provider_for(account)?;
     let is_initial_sync = account.last_synced_at.is_none();
 
@@ -125,13 +125,21 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     let notifications_allowed =
         account.notifications_enabled && !state.settings.lock().unwrap().notifications_muted;
 
+    let mut total_new_for_account: usize = 0;
+
     for (local_folder_id, remote_folder_id, role) in folder_map {
-        // Zoho's messages/view endpoint is 1-indexed (`start=1`).
-        // Paginate in batches of 100 up to 500 for inbox / 200 for other folders.
-        let page_size: usize = 100;
-        let max_messages: usize = if role == "inbox" { 500 } else { 200 };
+        // On initial sync, backfill up to 300 inbox / 100 other messages within sync window.
+        // On incremental background polls, only inspect the newest 50 messages per folder
+        // and stop paginating as soon as a page has no new messages.
+        let page_size: usize = if is_initial_sync { 100 } else { 50 };
+        let max_messages: usize = if is_initial_sync {
+            if role == "inbox" { 300 } else { 100 }
+        } else {
+            50
+        };
         let mut start: usize = 1;
         let mut fetched: usize = 0;
+        let mut new_in_folder: usize = 0;
 
         while fetched < max_messages {
             let messages = match provider
@@ -154,6 +162,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
 
             let batch_len = messages.len();
             let mut hit_cutoff = false;
+            let mut new_in_batch: usize = 0;
 
             for msg in messages {
                 if cutoff_ts > 0 && msg.received_at > 0 && msg.received_at < cutoff_ts {
@@ -180,6 +189,12 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                     body_html: None,
                     body_text: None,
                 })?;
+
+                if is_new {
+                    new_in_batch += 1;
+                    new_in_folder += 1;
+                    total_new_for_account += 1;
+                }
 
                 // Auto-populate contact book from sender addresses
                 if !msg.from_email.is_empty() && msg.from_email.contains('@') {
@@ -226,14 +241,14 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
 
             fetched += batch_len;
             start += batch_len;
-            if batch_len < page_size || hit_cutoff {
+            if batch_len < page_size || hit_cutoff || (!is_initial_sync && new_in_batch == 0) {
                 break;
             }
         }
-        if fetched > 0 {
+        if new_in_folder > 0 {
             info!(
-                "Synced {} messages for {} (folder {})",
-                fetched, account.email, remote_folder_id
+                "Synced {} new messages for {} (folder {})",
+                new_in_folder, account.email, remote_folder_id
             );
         }
     }
@@ -292,7 +307,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         }
     }
 
-    Ok(())
+    Ok(total_new_for_account)
 }
 
 pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
@@ -315,11 +330,14 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
     };
 
     let mut last_error: Option<String> = None;
+    let mut total_new = 0usize;
     for account in &accounts {
-        info!("Syncing account {}", account.email);
-        if let Err(err) = sync_account(&app, &state, account).await {
-            error!("Sync failed for {}: {err}", account.email);
-            last_error = Some(format!("{}: {err}", account.email));
+        match sync_account(&app, &state, account).await {
+            Ok(added) => total_new += added,
+            Err(err) => {
+                error!("Sync failed for {}: {err}", account.email);
+                last_error = Some(format!("{}: {err}", account.email));
+            }
         }
     }
 
@@ -334,7 +352,9 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
     };
     *state.sync_status.lock().unwrap() = final_status.clone();
     let _ = app.emit("sync:status", final_status);
-    let _ = app.emit("mail:synced", ());
+    if total_new > 0 {
+        let _ = app.emit("mail:synced", ());
+    }
 }
 
 pub fn spawn_background_sync_loop(app: AppHandle, state: Arc<AppState>) {
