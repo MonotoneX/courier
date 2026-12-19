@@ -42,6 +42,7 @@ pub struct Account {
     pub color: String,
     pub remote_account_id: String,
     pub dc: Option<String>,
+    pub provider_config: Option<String>,
     pub sync_window_days: i64,
     pub notifications_enabled: bool,
     pub signature: String,
@@ -200,6 +201,61 @@ pub struct ZohoConnectRequest {
     pub dc: String,
     pub color: Option<String>,
     pub self_client_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleConnectRequest {
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicrosoftConnectRequest {
+    pub tenant: Option<String>, // default "common"
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapProviderConfig {
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: String, // "implicit" | "starttls" | "none"
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: String, // "implicit" | "starttls" | "none"
+    pub username: String,
+    pub accept_invalid_certs: bool,
+    pub preset: Option<String>, // "yahoo" | "proton_bridge" | "custom"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapConnectRequest {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub password: String,
+    pub config: ImapProviderConfig,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EwsProviderConfig {
+    pub endpoint_url: String,
+    pub username: String,
+    pub accept_invalid_certs: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EwsConnectRequest {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub password: String,
+    pub config: EwsProviderConfig,
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -39,3 +39,7 @@ pub fn provider_client_secret_key(provider: &str) -> String {
 pub fn account_refresh_token_key(account_id: &str) -> String {
     format!("account:{account_id}:refresh_token")
 }
+
+pub fn account_password_key(account_id: &str) -> String {
+    format!("account:{account_id}:password")
+}

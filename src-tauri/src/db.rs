@@ -84,6 +84,7 @@ impl Database {
                 color TEXT NOT NULL,
                 remote_account_id TEXT NOT NULL,
                 dc TEXT,
+                provider_config TEXT,
                 sync_window_days INTEGER NOT NULL DEFAULT 90,
                 notifications_enabled INTEGER NOT NULL DEFAULT 1,
                 signature TEXT NOT NULL DEFAULT '',
@@ -206,6 +207,8 @@ impl Database {
             END;
             "#,
         )?;
+        // Safe migration for existing databases created before M2/M3
+        let _ = conn.execute("ALTER TABLE accounts ADD COLUMN provider_config TEXT", []);
         Ok(())
     }
 
@@ -225,7 +228,7 @@ impl Database {
             conn.execute(
                 r#"
                 UPDATE accounts
-                SET provider = ?2, display_name = ?3, color = ?4, remote_account_id = ?5, dc = ?6
+                SET provider = ?2, display_name = ?3, color = ?4, remote_account_id = ?5, dc = ?6, provider_config = ?7
                 WHERE id = ?1
                 "#,
                 params![
@@ -235,6 +238,7 @@ impl Database {
                     account.color,
                     account.remote_account_id,
                     account.dc,
+                    account.provider_config,
                 ],
             )?;
             drop(conn);
@@ -246,9 +250,9 @@ impl Database {
         conn.execute(
             r#"
             INSERT INTO accounts (
-                id, provider, email, display_name, color, remote_account_id, dc,
+                id, provider, email, display_name, color, remote_account_id, dc, provider_config,
                 sync_window_days, notifications_enabled, signature, last_synced_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             "#,
             params![
                 account.id,
@@ -258,6 +262,7 @@ impl Database {
                 account.color,
                 account.remote_account_id,
                 account.dc,
+                account.provider_config,
                 account.sync_window_days,
                 account.notifications_enabled as i64,
                 account.signature,
@@ -272,7 +277,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, provider, email, display_name, color, remote_account_id, dc,
+            SELECT id, provider, email, display_name, color, remote_account_id, dc, provider_config,
                    sync_window_days, notifications_enabled, signature, last_synced_at, created_at
             FROM accounts
             ORDER BY created_at ASC
@@ -290,7 +295,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             r#"
-            SELECT id, provider, email, display_name, color, remote_account_id, dc,
+            SELECT id, provider, email, display_name, color, remote_account_id, dc, provider_config,
                    sync_window_days, notifications_enabled, signature, last_synced_at, created_at
             FROM accounts WHERE id = ?1
             "#,
@@ -1110,11 +1115,12 @@ fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         color: r.get(4)?,
         remote_account_id: r.get(5)?,
         dc: r.get(6)?,
-        sync_window_days: r.get(7)?,
-        notifications_enabled: r.get::<_, i64>(8)? != 0,
-        signature: r.get(9)?,
-        last_synced_at: r.get(10)?,
-        created_at: r.get(11)?,
+        provider_config: r.get(7)?,
+        sync_window_days: r.get(8)?,
+        notifications_enabled: r.get::<_, i64>(9)? != 0,
+        signature: r.get(10)?,
+        last_synced_at: r.get(11)?,
+        created_at: r.get(12)?,
     })
 }
 
@@ -1246,6 +1252,7 @@ mod tests {
                 color: "#0070f3".into(),
                 remote_account_id: "123".into(),
                 dc: Some("com".into()),
+                provider_config: None,
                 sync_window_days: 90,
                 notifications_enabled: true,
                 signature: String::new(),
