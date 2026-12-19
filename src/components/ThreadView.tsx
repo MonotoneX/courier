@@ -9,11 +9,13 @@ import {
   ImageOff,
   Mail,
   MailOpen,
+  Moon,
   Paperclip,
   Reply,
   ReplyAll,
   ShieldCheck,
   Star,
+  Sun,
   Trash2,
 } from "lucide-react";
 import { api } from "@/lib/ipc";
@@ -30,6 +32,8 @@ import {
   useTrustedSenders,
 } from "@/lib/queries";
 import {
+  cleanAddressHeader,
+  decodeHtmlEntities,
   escapeHtml,
   formatBytes,
   formatFullDate,
@@ -101,15 +105,25 @@ function sanitizeEmailHtml(
   return { html: doc.body.innerHTML, blockedRemote };
 }
 
+/**
+ * Detects newsletters and styled HTML emails that assume a light background
+ * (tables, explicit backgrounds/bgcolor, style blocks, or inline color styling).
+ */
+function isRichStyledHtml(html: string): boolean {
+  return /(<table\b|<style\b|background-color\s*:|bgcolor\s*=|background\s*:)/i.test(
+    html,
+  );
+}
+
 function buildIframeSrcDoc(
   sanitizedHtml: string,
-  isDark: boolean,
+  renderDark: boolean,
   readingFontSize: number,
 ): string {
-  const bg = isDark ? "#000000" : "#ffffff";
-  const fg = isDark ? "#ededed" : "#171717";
-  const muted = isDark ? "#888888" : "#666666";
-  const border = isDark ? "#262626" : "#eaeaea";
+  const bg = renderDark ? "#0a0a0a" : "#ffffff";
+  const fg = renderDark ? "#f4f4f5" : "#18181b";
+  const muted = renderDark ? "#a1a1aa" : "#52525b";
+  const border = renderDark ? "#27272a" : "#e4e4e7";
 
   return `<!doctype html>
 <html>
@@ -117,22 +131,28 @@ function buildIframeSrcDoc(
 <meta charset="utf-8" />
 <base target="_blank" />
 <style>
+  *, *::before, *::after { box-sizing: border-box; }
   html, body {
     margin: 0;
-    padding: 0;
+    padding: 18px 20px;
     background: ${bg};
     color: ${fg};
-    font-family: "Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: "Inter", "Geist", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: ${readingFontSize}px;
-    line-height: 1.6;
+    font-weight: 400;
+    line-height: 1.65;
+    max-width: 100%;
+    overflow-x: auto;
     word-wrap: break-word;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
+    color-scheme: ${renderDark ? "dark" : "light"};
   }
   a { color: #0070f3; }
   img { max-width: 100%; height: auto; }
   pre, code {
     font-family: "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
     font-size: 0.9em;
+    white-space: pre-wrap;
   }
   blockquote {
     margin: 0.75em 0;
@@ -140,7 +160,7 @@ function buildIframeSrcDoc(
     border-left: 2px solid ${border};
     color: ${muted};
   }
-  table { max-width: 100%; }
+  table { max-width: 100% !important; }
   hr { border: none; border-top: 1px solid ${border}; }
 </style>
 </head>
@@ -184,6 +204,7 @@ export function ThreadView() {
   const [allowedOnceMap, setAllowedOnceMap] = useState<Record<string, boolean>>(
     {},
   );
+  const [forceDarkMap, setForceDarkMap] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const autoMarkedRef = useRef<string | null>(null);
 
@@ -336,8 +357,8 @@ export function ThreadView() {
       {/* Top action bar */}
       <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-sm font-semibold tracking-tight text-fg">
-            {threadSubject}
+          <h1 className="truncate text-[1.05rem] font-semibold tracking-tight text-fg">
+            {decodeHtmlEntities(threadSubject)}
           </h1>
           {messages.length > 1 && (
             <span className="shrink-0 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[0.68rem] text-fg-muted">
@@ -472,20 +493,35 @@ export function ThreadView() {
                 ? sanitizeEmailHtml(msg.bodyHtml, shouldBlockImages)
                 : null;
 
+            const richHtml = sanitized ? isRichStyledHtml(sanitized.html) : false;
+            const defaultDarkForMsg = isDarkTheme && !richHtml;
+            const renderDark =
+              forceDarkMap[msg.id] !== undefined
+                ? forceDarkMap[msg.id]
+                : defaultDarkForMsg;
+
             const iframeSrcDoc = sanitized
               ? buildIframeSrcDoc(
                   sanitized.html,
-                  isDarkTheme,
+                  renderDark,
                   settings.readingFontSize,
                 )
               : null;
+
+            const cleanTo = cleanAddressHeader(msg.toAddrs);
+            const cleanCc = cleanAddressHeader(msg.ccAddrs);
+            const cleanSenderName = decodeHtmlEntities(
+              formatSenderLabel(msg.fromName, msg.fromEmail),
+            );
+            const cleanSenderEmail = cleanAddressHeader(msg.fromEmail);
+            const cleanSnippet = decodeHtmlEntities(msg.snippet);
 
             const visibleAttachments = msg.attachments.filter((a) => !a.isInline);
 
             return (
               <article
                 key={msg.id}
-                className="overflow-hidden rounded-lg border border-border bg-surface/40"
+                className="overflow-hidden rounded-lg border border-border bg-surface/50"
               >
                 {/* Message header */}
                 <div
@@ -506,39 +542,41 @@ export function ThreadView() {
                       }));
                     }
                   }}
-                  className="flex cursor-pointer items-start justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface"
+                  className="flex cursor-pointer items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-surface"
                 >
                   <div className="flex min-w-0 items-start gap-3">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-xs font-medium text-fg">
-                      {getInitials(msg.fromName, msg.fromEmail)}
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-xs font-semibold text-fg">
+                      {getInitials(cleanSenderName, cleanSenderEmail)}
                     </div>
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-baseline gap-1.5">
-                        <span className="text-xs font-semibold text-fg">
-                          {formatSenderLabel(msg.fromName, msg.fromEmail)}
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="text-[0.92rem] font-semibold text-fg">
+                          {cleanSenderName}
                         </span>
-                        <span className="truncate font-mono text-[0.7rem] text-fg-muted">
-                          &lt;{msg.fromEmail}&gt;
-                        </span>
+                        {cleanSenderEmail && (
+                          <span className="truncate font-mono text-[0.78rem] text-fg-muted">
+                            &lt;{cleanSenderEmail}&gt;
+                          </span>
+                        )}
                       </div>
                       {isExpanded ? (
-                        <div className="mt-0.5 space-y-0.5 text-[0.72rem] text-fg-muted">
-                          {msg.toAddrs && (
+                        <div className="mt-1 space-y-0.5 text-[0.8rem] text-fg-muted">
+                          {cleanTo && (
                             <div className="truncate">
-                              <span className="text-fg-muted/70">To: </span>
-                              {msg.toAddrs}
+                              <span className="text-fg-muted/75">To: </span>
+                              {cleanTo}
                             </div>
                           )}
-                          {msg.ccAddrs && (
+                          {cleanCc && (
                             <div className="truncate">
-                              <span className="text-fg-muted/70">Cc: </span>
-                              {msg.ccAddrs}
+                              <span className="text-fg-muted/75">Cc: </span>
+                              {cleanCc}
                             </div>
                           )}
                         </div>
                       ) : (
-                        <p className="mt-0.5 truncate text-xs text-fg-muted">
-                          {msg.snippet}
+                        <p className="mt-0.5 truncate text-[0.82rem] text-fg-muted">
+                          {cleanSnippet}
                         </p>
                       )}
                     </div>
@@ -546,13 +584,37 @@ export function ThreadView() {
 
                   <div className="flex shrink-0 items-center gap-2">
                     <span
-                      className="font-mono text-[0.7rem] text-fg-muted"
+                      className="font-mono text-[0.76rem] tabular-nums text-fg-muted"
                       title={formatFullDate(msg.receivedAt)}
                     >
                       {isExpanded
                         ? formatFullDate(msg.receivedAt)
                         : formatShortDate(msg.receivedAt)}
                     </span>
+                    {isExpanded && iframeSrcDoc && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setForceDarkMap((prev) => ({
+                            ...prev,
+                            [msg.id]: !renderDark,
+                          }));
+                        }}
+                        title={
+                          renderDark
+                            ? "Switch email to light background"
+                            : "Switch email to dark background"
+                        }
+                        className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                      >
+                        {renderDark ? (
+                          <Sun className="h-3.5 w-3.5" />
+                        ) : (
+                          <Moon className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    )}
                     {isExpanded && (
                       <button
                         type="button"
@@ -618,20 +680,26 @@ export function ThreadView() {
                     )}
 
                     {/* Body */}
-                    <div className="p-4">
+                    <div className={renderDark ? "p-0" : "p-3 bg-surface/40"}>
                       {iframeSrcDoc ? (
                         <iframe
                           title={`Message ${msg.id}`}
                           sandbox="allow-popups allow-popups-to-escape-sandbox"
                           srcDoc={iframeSrcDoc}
-                          className="w-full min-h-[26rem] h-[56vh] border-0 bg-bg"
+                          className={`w-full min-h-[28rem] h-[58vh] border-0 ${
+                            renderDark
+                              ? "bg-[#0a0a0a]"
+                              : "rounded-md bg-white shadow-sm ring-1 ring-black/10"
+                          }`}
                         />
                       ) : (
                         <pre
-                          className="whitespace-pre-wrap font-sans leading-relaxed text-fg"
+                          className="p-4 whitespace-pre-wrap font-sans leading-relaxed text-fg"
                           style={{ fontSize: `${settings.readingFontSize}px` }}
                         >
-                          {msg.bodyText || msg.snippet || "(Empty message)"}
+                          {decodeHtmlEntities(
+                            msg.bodyText || msg.snippet || "(Empty message)",
+                          )}
                         </pre>
                       )}
                     </div>
