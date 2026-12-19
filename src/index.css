@@ -21,16 +21,16 @@
   --bg: #ffffff;
   --surface: #fafafa;
   --surface-2: #f4f4f5;
-  --border: #eaeaea;
+  --border: #e4e4e7;
   --border-strong: #d4d4d8;
-  --fg: #171717;
-  --fg-muted: #666666;
+  --fg: #111111;
+  --fg-muted: #52525b;
   --accent: #0070f3;
   --danger: #dc2626;
 
-  --ui-font-size: 14px;
+  --ui-font-size: 16px;
   --ui-scale: 1;
-  --reading-font-size: 15px;
+  --reading-font-size: 16px;
 
   color-scheme: light;
 }
@@ -38,11 +38,11 @@
 :root.dark {
   --bg: #000000;
   --surface: #0a0a0a;
-  --surface-2: #111111;
-  --border: #1f1f1f;
-  --border-strong: #262626;
-  --fg: #ededed;
-  --fg-muted: #888888;
+  --surface-2: #141414;
+  --border: #242424;
+  --border-strong: #333333;
+  --fg: #f5f5f5;
+  --fg-muted: #a1a1aa;
   --accent: #0070f3;
   --danger: #e5484d;
 
@@ -54,6 +54,7 @@ html {
   font-family: var(--font-sans);
   background-color: var(--bg);
   color: var(--fg);
+  text-rendering: optimizeLegibility;
 }
 
 body {
@@ -62,10 +63,10 @@ body {
   background-color: var(--bg);
   color: var(--fg);
   font-size: 1rem;
+  font-weight: 450;
   line-height: 1.5;
   overflow: hidden;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: auto;
 }
 
 #root {

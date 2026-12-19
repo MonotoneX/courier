@@ -234,8 +234,8 @@ impl Default for AppSettings {
         Self {
             theme: "dark".to_string(),
             ui_scale: 1.0,
-            ui_font_size: 14,
-            reading_font_size: 15,
+            ui_font_size: 16,
+            reading_font_size: 16,
             density: "default".to_string(),
             threaded_view: true,
             block_remote_images: true,

@@ -450,8 +450,8 @@ export function SettingsView() {
                   </div>
                   <Slider.Root
                     value={[settings.uiFontSize]}
-                    min={12}
-                    max={20}
+                    min={13}
+                    max={22}
                     step={1}
                     onValueChange={([v]) => patchSettings({ uiFontSize: v })}
                     className="relative flex h-5 w-full touch-none items-center select-none"

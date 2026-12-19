@@ -23,15 +23,15 @@ import type {
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   uiScale: 1,
-  uiFontSize: 14,
-  readingFontSize: 15,
+  uiFontSize: 16,
+  readingFontSize: 16,
   density: "default",
   threadedView: true,
   blockRemoteImages: true,
   notificationsMuted: false,
   closeToTray: true,
   undoSendSeconds: 5,
-  syncIntervalSecs: 120,
+  syncIntervalSecs: 60,
 };
 
 export const queryKeys = {
