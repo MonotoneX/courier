@@ -37,11 +37,18 @@ pub fn run(start_minimized: bool) {
     let state_for_setup = state.clone();
     let state_for_run = state.clone();
 
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = show_or_create_main_window(app);
-        }))
+        }));
+
+    #[cfg(debug_assertions)]
+    {
+        builder = builder.plugin(tauri_plugin_mcp_bridge::init());
+    }
+
+    let app = builder
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
