@@ -1,0 +1,1296 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use strsim::levenshtein;
+use uuid::Uuid;
+
+use crate::models::{
+    Account, AccountUpdateRequest, AttachmentMeta, Contact, ContactInput, Folder, MessageDetail,
+    ProviderKind, SearchQuery, ThreadSummary,
+};
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertFolder {
+    pub account_id: String,
+    pub remote_id: String,
+    pub name: String,
+    pub role: String,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertMessage {
+    pub account_id: String,
+    pub folder_id: String,
+    pub remote_id: String,
+    pub remote_folder_id: String,
+    pub thread_id: String,
+    pub subject: String,
+    pub from_name: String,
+    pub from_email: String,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub received_at: i64,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub snippet: String,
+    pub body_html: Option<String>,
+    pub body_text: Option<String>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                remote_account_id TEXT NOT NULL,
+                dc TEXT,
+                sync_window_days INTEGER NOT NULL DEFAULT 90,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                signature TEXT NOT NULL DEFAULT '',
+                last_synced_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'custom',
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                UNIQUE(account_id, remote_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL,
+                remote_folder_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                from_name TEXT NOT NULL DEFAULT '',
+                from_email TEXT NOT NULL DEFAULT '',
+                to_addrs TEXT NOT NULL DEFAULT '',
+                cc_addrs TEXT NOT NULL DEFAULT '',
+                received_at INTEGER NOT NULL,
+                unread INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                snippet TEXT NOT NULL DEFAULT '',
+                body_html TEXT,
+                body_text TEXT,
+                notified INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(account_id, remote_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_account_folder_time
+                ON messages(account_id, folder_id, received_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_thread
+                ON messages(account_id, thread_id, received_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_messages_unread
+                ON messages(unread, received_at DESC);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                is_inline INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(message_id, remote_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+                remote_id TEXT,
+                name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                company TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'local',
+                updated_at INTEGER NOT NULL,
+                UNIQUE(email, source)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);
+            CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
+
+            CREATE TABLE IF NOT EXISTS trusted_senders (
+                email TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                subject,
+                from_name,
+                from_email,
+                to_addrs,
+                body_plain,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_vocab
+                USING fts5vocab(messages_fts, row);
+
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, subject, from_name, from_email, to_addrs, body_plain)
+                VALUES (
+                    new.rowid,
+                    new.subject,
+                    new.from_name,
+                    new.from_email,
+                    new.to_addrs,
+                    COALESCE(new.body_text, new.snippet, '')
+                );
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                DELETE FROM messages_fts WHERE rowid = old.rowid;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF subject, from_name, from_email, to_addrs, body_text, snippet ON messages BEGIN
+                DELETE FROM messages_fts WHERE rowid = old.rowid;
+                INSERT INTO messages_fts(rowid, subject, from_name, from_email, to_addrs, body_plain)
+                VALUES (
+                    new.rowid,
+                    new.subject,
+                    new.from_name,
+                    new.from_email,
+                    new.to_addrs,
+                    COALESCE(new.body_text, new.snippet, '')
+                );
+            END;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    // ---------- Accounts ----------
+
+    pub fn upsert_account(&self, account: &Account) -> Result<Account> {
+        let conn = self.conn.lock().unwrap();
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE email = ?1",
+                params![account.email],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing_id {
+            conn.execute(
+                r#"
+                UPDATE accounts
+                SET provider = ?2, display_name = ?3, color = ?4, remote_account_id = ?5, dc = ?6
+                WHERE id = ?1
+                "#,
+                params![
+                    id,
+                    account.provider.as_str(),
+                    account.display_name,
+                    account.color,
+                    account.remote_account_id,
+                    account.dc,
+                ],
+            )?;
+            drop(conn);
+            return self
+                .get_account(&id)?
+                .context("updated account missing");
+        }
+
+        conn.execute(
+            r#"
+            INSERT INTO accounts (
+                id, provider, email, display_name, color, remote_account_id, dc,
+                sync_window_days, notifications_enabled, signature, last_synced_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+            params![
+                account.id,
+                account.provider.as_str(),
+                account.email,
+                account.display_name,
+                account.color,
+                account.remote_account_id,
+                account.dc,
+                account.sync_window_days,
+                account.notifications_enabled as i64,
+                account.signature,
+                account.last_synced_at,
+                account.created_at,
+            ],
+        )?;
+        Ok(account.clone())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, provider, email, display_name, color, remote_account_id, dc,
+                   sync_window_days, notifications_enabled, signature, last_synced_at, created_at
+            FROM accounts
+            ORDER BY created_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], map_account)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_account(&self, account_id: &str) -> Result<Option<Account>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT id, provider, email, display_name, color, remote_account_id, dc,
+                   sync_window_days, notifications_enabled, signature, last_synced_at, created_at
+            FROM accounts WHERE id = ?1
+            "#,
+            params![account_id],
+            map_account,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_account(&self, req: &AccountUpdateRequest) -> Result<Account> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(v) = &req.display_name {
+            conn.execute(
+                "UPDATE accounts SET display_name = ?2 WHERE id = ?1",
+                params![req.account_id, v],
+            )?;
+        }
+        if let Some(v) = &req.color {
+            conn.execute(
+                "UPDATE accounts SET color = ?2 WHERE id = ?1",
+                params![req.account_id, v],
+            )?;
+        }
+        if let Some(v) = req.sync_window_days {
+            conn.execute(
+                "UPDATE accounts SET sync_window_days = ?2 WHERE id = ?1",
+                params![req.account_id, v],
+            )?;
+        }
+        if let Some(v) = req.notifications_enabled {
+            conn.execute(
+                "UPDATE accounts SET notifications_enabled = ?2 WHERE id = ?1",
+                params![req.account_id, v as i64],
+            )?;
+        }
+        if let Some(v) = &req.signature {
+            conn.execute(
+                "UPDATE accounts SET signature = ?2 WHERE id = ?1",
+                params![req.account_id, v],
+            )?;
+        }
+        drop(conn);
+        self.get_account(&req.account_id)?
+            .context("account not found")
+    }
+
+    pub fn set_account_last_synced(&self, account_id: &str, ts: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE accounts SET last_synced_at = ?2 WHERE id = ?1",
+            params![account_id, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        Ok(())
+    }
+
+    // ---------- Folders ----------
+
+    pub fn upsert_folder(&self, f: &UpsertFolder) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND remote_id = ?2",
+                params![f.account_id, f.remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE folders SET name = ?2, role = ?3, sort_order = ?4 WHERE id = ?1",
+                params![id, f.name, f.role, f.sort_order],
+            )?;
+            return Ok(id);
+        }
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            r#"
+            INSERT INTO folders (id, account_id, remote_id, name, role, sort_order)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![id, f.account_id, f.remote_id, f.name, f.role, f.sort_order],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_folders(&self, account_id: Option<&str>) -> Result<Vec<Folder>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = r#"
+            SELECT
+                f.id, f.account_id, f.remote_id, f.name, f.role, f.sort_order,
+                COALESCE(SUM(CASE WHEN m.unread = 1 THEN 1 ELSE 0 END), 0) AS unread_count,
+                COUNT(m.id) AS total_count
+            FROM folders f
+            LEFT JOIN messages m ON m.folder_id = f.id
+            WHERE (?1 IS NULL OR f.account_id = ?1)
+            GROUP BY f.id
+            ORDER BY f.account_id ASC, f.sort_order ASC, f.name ASC
+        "#;
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                remote_id: r.get(2)?,
+                name: r.get(3)?,
+                role: r.get(4)?,
+                sort_order: r.get(5)?,
+                unread_count: r.get(6)?,
+                total_count: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_folder_by_role(&self, account_id: &str, role: &str) -> Result<Option<Folder>> {
+        let folders = self.list_folders(Some(account_id))?;
+        Ok(folders.into_iter().find(|f| f.role == role))
+    }
+
+    // ---------- Messages & Threads ----------
+
+    /// Upserts a message and returns `(message_id, is_newly_inserted)`.
+    pub fn upsert_message(&self, m: &UpsertMessage) -> Result<(String, bool)> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                params![m.account_id, m.remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing {
+            conn.execute(
+                r#"
+                UPDATE messages
+                SET folder_id = ?2,
+                    remote_folder_id = ?3,
+                    subject = ?4,
+                    from_name = ?5,
+                    from_email = ?6,
+                    to_addrs = ?7,
+                    cc_addrs = ?8,
+                    received_at = ?9,
+                    unread = ?10,
+                    starred = ?11,
+                    has_attachments = ?12,
+                    snippet = CASE WHEN ?13 != '' THEN ?13 ELSE snippet END,
+                    body_html = COALESCE(?14, body_html),
+                    body_text = COALESCE(?15, body_text)
+                WHERE id = ?1
+                "#,
+                params![
+                    id,
+                    m.folder_id,
+                    m.remote_folder_id,
+                    m.subject,
+                    m.from_name,
+                    m.from_email,
+                    m.to_addrs,
+                    m.cc_addrs,
+                    m.received_at,
+                    m.unread as i64,
+                    m.starred as i64,
+                    m.has_attachments as i64,
+                    m.snippet,
+                    m.body_html,
+                    m.body_text,
+                ],
+            )?;
+            return Ok((id, false));
+        }
+
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            r#"
+            INSERT INTO messages (
+                id, account_id, folder_id, remote_id, remote_folder_id, thread_id,
+                subject, from_name, from_email, to_addrs, cc_addrs, received_at,
+                unread, starred, has_attachments, snippet, body_html, body_text
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "#,
+            params![
+                id,
+                m.account_id,
+                m.folder_id,
+                m.remote_id,
+                m.remote_folder_id,
+                m.thread_id,
+                m.subject,
+                m.from_name,
+                m.from_email,
+                m.to_addrs,
+                m.cc_addrs,
+                m.received_at,
+                m.unread as i64,
+                m.starred as i64,
+                m.has_attachments as i64,
+                m.snippet,
+                m.body_html,
+                m.body_text,
+            ],
+        )?;
+        Ok((id, true))
+    }
+
+    pub fn update_message_body(
+        &self,
+        message_id: &str,
+        body_html: Option<&str>,
+        body_text: Option<&str>,
+        snippet: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            UPDATE messages
+            SET body_html = COALESCE(?2, body_html),
+                body_text = COALESCE(?3, body_text),
+                snippet = CASE WHEN ?4 != '' THEN ?4 ELSE snippet END
+            WHERE id = ?1
+            "#,
+            params![message_id, body_html, body_text, snippet],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_message_attachments(
+        &self,
+        message_id: &str,
+        attachments: &[AttachmentMeta],
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM attachments WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        for att in attachments {
+            conn.execute(
+                r#"
+                INSERT OR REPLACE INTO attachments (
+                    id, message_id, remote_id, filename, content_type, size_bytes, is_inline
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    att.id,
+                    message_id,
+                    att.remote_id,
+                    att.filename,
+                    att.content_type,
+                    att.size_bytes,
+                    att.is_inline as i64,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_threads(
+        &self,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        starred_only: bool,
+        threaded: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ThreadSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let group_expr = if threaded {
+            "m.account_id, m.thread_id"
+        } else {
+            "m.id"
+        };
+        let sql = format!(
+            r#"
+            WITH filtered AS (
+                SELECT
+                    m.*,
+                    a.email AS account_email,
+                    a.color AS account_color,
+                    f.role AS folder_role
+                FROM messages m
+                JOIN accounts a ON a.id = m.account_id
+                JOIN folders f ON f.id = m.folder_id
+                WHERE (?1 IS NULL OR m.account_id = ?1)
+                  AND (?2 IS NULL OR m.folder_id = ?2)
+                  AND (?3 IS NULL OR f.role = ?3)
+                  AND (?4 = 0 OR m.starred = 1)
+            ),
+            grouped AS (
+                SELECT
+                    thread_id,
+                    account_id,
+                    account_email,
+                    account_color,
+                    folder_id,
+                    subject,
+                    snippet,
+                    from_name,
+                    from_email,
+                    MAX(received_at) AS last_message_at,
+                    COUNT(*) AS message_count,
+                    MAX(unread) AS unread,
+                    MAX(starred) AS starred,
+                    MAX(has_attachments) AS has_attachments
+                FROM filtered
+                GROUP BY {group_expr}
+            )
+            SELECT
+                thread_id, account_id, account_email, account_color, folder_id,
+                subject, snippet, from_name, from_email, last_message_at,
+                message_count, unread, starred, has_attachments
+            FROM grouped
+            ORDER BY last_message_at DESC
+            LIMIT ?5 OFFSET ?6
+            "#
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                account_id,
+                folder_id,
+                folder_role,
+                starred_only as i64,
+                limit,
+                offset,
+            ],
+            |r| {
+                Ok(ThreadSummary {
+                    thread_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    account_email: r.get(2)?,
+                    account_color: r.get(3)?,
+                    folder_id: r.get(4)?,
+                    subject: r.get(5)?,
+                    snippet: r.get(6)?,
+                    from_name: r.get(7)?,
+                    from_email: r.get(8)?,
+                    last_message_at: r.get(9)?,
+                    message_count: r.get(10)?,
+                    unread: r.get::<_, i64>(11)? != 0,
+                    starred: r.get::<_, i64>(12)? != 0,
+                    has_attachments: r.get::<_, i64>(13)? != 0,
+                    highlight: None,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread_messages(&self, account_id: &str, thread_id: &str) -> Result<Vec<MessageDetail>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, account_id, folder_id, remote_id, remote_folder_id, thread_id,
+                subject, from_name, from_email, to_addrs, cc_addrs, received_at,
+                unread, starred, has_attachments, body_html, body_text, snippet
+            FROM messages
+            WHERE account_id = ?1 AND thread_id = ?2
+            ORDER BY received_at ASC
+            "#,
+        )?;
+        let mut messages: Vec<MessageDetail> = stmt
+            .query_map(params![account_id, thread_id], |r| {
+                Ok(MessageDetail {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    remote_id: r.get(3)?,
+                    remote_folder_id: r.get(4)?,
+                    thread_id: r.get(5)?,
+                    subject: r.get(6)?,
+                    from_name: r.get(7)?,
+                    from_email: r.get(8)?,
+                    to_addrs: r.get(9)?,
+                    cc_addrs: r.get(10)?,
+                    received_at: r.get(11)?,
+                    unread: r.get::<_, i64>(12)? != 0,
+                    starred: r.get::<_, i64>(13)? != 0,
+                    has_attachments: r.get::<_, i64>(14)? != 0,
+                    body_html: r.get(15)?,
+                    body_text: r.get(16)?,
+                    snippet: r.get(17)?,
+                    attachments: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut att_stmt = conn.prepare(
+            r#"
+            SELECT id, message_id, remote_id, filename, content_type, size_bytes, is_inline
+            FROM attachments
+            WHERE message_id = ?1
+            "#,
+        )?;
+        for msg in &mut messages {
+            msg.attachments = att_stmt
+                .query_map(params![msg.id], |r| {
+                    Ok(AttachmentMeta {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        remote_id: r.get(2)?,
+                        filename: r.get(3)?,
+                        content_type: r.get(4)?,
+                        size_bytes: r.get(5)?,
+                        is_inline: r.get::<_, i64>(6)? != 0,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+        }
+        Ok(messages)
+    }
+
+    pub fn set_thread_unread(&self, account_id: &str, thread_id: &str, unread: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET unread = ?3 WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id, unread as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_starred(&self, account_id: &str, thread_id: &str, starred: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET starred = ?3 WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id, starred as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn move_thread_to_folder(
+        &self,
+        account_id: &str,
+        thread_id: &str,
+        dest_folder_id: &str,
+        dest_remote_folder_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            UPDATE messages
+            SET folder_id = ?3, remote_folder_id = ?4
+            WHERE account_id = ?1 AND thread_id = ?2
+            "#,
+            params![account_id, thread_id, dest_folder_id, dest_remote_folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_thread_local(&self, account_id: &str, thread_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM messages WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn total_unread_inbox(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            r#"
+            SELECT COUNT(*)
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.unread = 1 AND f.role = 'inbox'
+            "#,
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn mark_message_notified(&self, message_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET notified = 1 WHERE id = ?1",
+            params![message_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------- SQLite FTS5 + strsim Fuzzy Search ----------
+
+    pub fn search_threads(&self, req: &SearchQuery) -> Result<Vec<ThreadSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let parsed = parse_search_query(&req.query);
+        let limit = req.limit.unwrap_or(100);
+
+        let fts_match = build_fts_match(&conn, &parsed, req.fuzzy)?;
+
+        let mut where_clauses = vec!["1 = 1".to_string()];
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(acc) = &req.account_id {
+            sql_params.push(acc.clone().into());
+            where_clauses.push(format!("m.account_id = ?{}", sql_params.len()));
+        }
+        if let Some(role) = req.folder_role.as_ref().or(parsed.in_folder.as_ref()) {
+            sql_params.push(role.to_lowercase().into());
+            where_clauses.push(format!(
+                "(LOWER(f.role) = ?{idx} OR LOWER(f.name) = ?{idx})",
+                idx = sql_params.len()
+            ));
+        }
+        if let Some(unread) = parsed.is_unread {
+            where_clauses.push(format!("m.unread = {}", unread as i64));
+        }
+        if let Some(starred) = parsed.is_starred {
+            where_clauses.push(format!("m.starred = {}", starred as i64));
+        }
+        if parsed.has_attachment {
+            where_clauses.push("m.has_attachments = 1".to_string());
+        }
+        if let Some(from_q) = &parsed.from {
+            sql_params.push(format!("%{}%", from_q.to_lowercase()).into());
+            where_clauses.push(format!(
+                "(LOWER(m.from_email) LIKE ?{idx} OR LOWER(m.from_name) LIKE ?{idx})",
+                idx = sql_params.len()
+            ));
+        }
+        if let Some(to_q) = &parsed.to {
+            sql_params.push(format!("%{}%", to_q.to_lowercase()).into());
+            where_clauses.push(format!("LOWER(m.to_addrs) LIKE ?{}", sql_params.len()));
+        }
+        if let Some(subj_q) = &parsed.subject {
+            sql_params.push(format!("%{}%", subj_q.to_lowercase()).into());
+            where_clauses.push(format!("LOWER(m.subject) LIKE ?{}", sql_params.len()));
+        }
+
+        let (join_fts, highlight_select, rank_select, order_expr) =
+            if let Some(match_expr) = fts_match {
+                sql_params.push(match_expr.into());
+                let idx = sql_params.len();
+                where_clauses.push(format!("messages_fts MATCH ?{idx}"));
+                (
+                    "JOIN messages_fts ON messages_fts.rowid = m.rowid",
+                    "snippet(messages_fts, 4, '<mark>', '</mark>', '…', 18)",
+                    "bm25(messages_fts)",
+                    "MIN(fts_rank) ASC, last_message_at DESC",
+                )
+            } else {
+                ("", "NULL", "0.0", "last_message_at DESC")
+            };
+
+        sql_params.push(limit.into());
+        let limit_idx = sql_params.len();
+
+        let sql = format!(
+            r#"
+            WITH matched AS MATERIALIZED (
+                SELECT
+                    m.thread_id,
+                    m.account_id,
+                    a.email AS account_email,
+                    a.color AS account_color,
+                    m.folder_id,
+                    m.subject,
+                    m.snippet,
+                    m.from_name,
+                    m.from_email,
+                    m.received_at,
+                    m.unread,
+                    m.starred,
+                    m.has_attachments,
+                    {highlight_select} AS highlight,
+                    {rank_select} AS fts_rank
+                FROM messages m
+                {join_fts}
+                JOIN accounts a ON a.id = m.account_id
+                JOIN folders f ON f.id = m.folder_id
+                WHERE {where_sql}
+            )
+            SELECT
+                thread_id,
+                account_id,
+                account_email,
+                account_color,
+                folder_id,
+                subject,
+                snippet,
+                from_name,
+                from_email,
+                MAX(received_at) AS last_message_at,
+                COUNT(*) AS message_count,
+                MAX(unread) AS unread,
+                MAX(starred) AS starred,
+                MAX(has_attachments) AS has_attachments,
+                MAX(highlight) AS highlight
+            FROM matched
+            GROUP BY account_id, thread_id
+            ORDER BY {order_expr}
+            LIMIT ?{limit_idx}
+            "#,
+            where_sql = where_clauses.join(" AND ")
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
+            Ok(ThreadSummary {
+                thread_id: r.get(0)?,
+                account_id: r.get(1)?,
+                account_email: r.get(2)?,
+                account_color: r.get(3)?,
+                folder_id: r.get(4)?,
+                subject: r.get(5)?,
+                snippet: r.get(6)?,
+                from_name: r.get(7)?,
+                from_email: r.get(8)?,
+                last_message_at: r.get(9)?,
+                message_count: r.get(10)?,
+                unread: r.get::<_, i64>(11)? != 0,
+                starred: r.get::<_, i64>(12)? != 0,
+                has_attachments: r.get::<_, i64>(13)? != 0,
+                highlight: r.get(14)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- Contacts ----------
+
+    pub fn upsert_contact(&self, c: &ContactInput, source: &str, remote_id: Option<&str>) -> Result<Contact> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        if let Some(id) = &c.id {
+            conn.execute(
+                r#"
+                UPDATE contacts
+                SET name = ?2, email = ?3, phone = ?4, company = ?5, notes = ?6, updated_at = ?7
+                WHERE id = ?1
+                "#,
+                params![id, c.name, c.email.trim(), c.phone, c.company, c.notes, now],
+            )?;
+            drop(conn);
+            return self.get_contact(id)?.context("contact not found");
+        }
+
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM contacts WHERE LOWER(email) = LOWER(?1) AND source = ?2",
+                params![c.email.trim(), source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                r#"
+                UPDATE contacts
+                SET name = CASE WHEN ?2 != '' THEN ?2 ELSE name END,
+                    phone = CASE WHEN ?3 != '' THEN ?3 ELSE phone END,
+                    company = CASE WHEN ?4 != '' THEN ?4 ELSE company END,
+                    notes = CASE WHEN ?5 != '' THEN ?5 ELSE notes END,
+                    remote_id = COALESCE(?6, remote_id),
+                    updated_at = ?7
+                WHERE id = ?1
+                "#,
+                params![id, c.name, c.phone, c.company, c.notes, remote_id, now],
+            )?;
+            drop(conn);
+            return self.get_contact(&id)?.context("contact not found");
+        }
+
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            r#"
+            INSERT INTO contacts (id, account_id, remote_id, name, email, phone, company, notes, source, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            params![
+                id,
+                c.account_id,
+                remote_id,
+                c.name,
+                c.email.trim(),
+                c.phone,
+                c.company,
+                c.notes,
+                source,
+                now
+            ],
+        )?;
+        drop(conn);
+        self.get_contact(&id)?.context("inserted contact missing")
+    }
+
+    pub fn get_contact(&self, id: &str) -> Result<Option<Contact>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT id, account_id, remote_id, name, email, phone, company, notes, source, updated_at
+            FROM contacts WHERE id = ?1
+            "#,
+            params![id],
+            map_contact,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_contacts(&self, query: Option<&str>) -> Result<Vec<Contact>> {
+        let conn = self.conn.lock().unwrap();
+        let q = query.map(|s| format!("%{}%", s.trim().to_lowercase()));
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, account_id, remote_id, name, email, phone, company, notes, source, updated_at
+            FROM contacts
+            WHERE (?1 IS NULL OR LOWER(name) LIKE ?1 OR LOWER(email) LIKE ?1 OR LOWER(company) LIKE ?1)
+            ORDER BY CASE WHEN name = '' THEN 1 ELSE 0 END, LOWER(name) ASC, LOWER(email) ASC
+            LIMIT 500
+            "#,
+        )?;
+        let rows = stmt.query_map(params![q], map_contact)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- Trusted Senders (Remote Images) ----------
+
+    pub fn list_trusted_senders(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT email FROM trusted_senders ORDER BY email ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_trusted_sender(&self, email: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO trusted_senders (email, created_at) VALUES (?1, ?2)",
+            params![email.trim().to_lowercase(), Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_trusted_sender(&self, email: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM trusted_senders WHERE email = ?1",
+            params![email.trim().to_lowercase()],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    let prov: String = r.get(1)?;
+    Ok(Account {
+        id: r.get(0)?,
+        provider: ProviderKind::from_str(&prov),
+        email: r.get(2)?,
+        display_name: r.get(3)?,
+        color: r.get(4)?,
+        remote_account_id: r.get(5)?,
+        dc: r.get(6)?,
+        sync_window_days: r.get(7)?,
+        notifications_enabled: r.get::<_, i64>(8)? != 0,
+        signature: r.get(9)?,
+        last_synced_at: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
+fn map_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        remote_id: r.get(2)?,
+        name: r.get(3)?,
+        email: r.get(4)?,
+        phone: r.get(5)?,
+        company: r.get(6)?,
+        notes: r.get(7)?,
+        source: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+#[derive(Default)]
+struct ParsedSearch {
+    terms: Vec<String>,
+    from: Option<String>,
+    to: Option<String>,
+    subject: Option<String>,
+    in_folder: Option<String>,
+    is_unread: Option<bool>,
+    is_starred: Option<bool>,
+    has_attachment: bool,
+}
+
+fn parse_search_query(raw: &str) -> ParsedSearch {
+    let mut parsed = ParsedSearch::default();
+    for token in raw.split_whitespace() {
+        if let Some(v) = token.strip_prefix("from:") {
+            if !v.is_empty() {
+                parsed.from = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("to:") {
+            if !v.is_empty() {
+                parsed.to = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("subject:") {
+            if !v.is_empty() {
+                parsed.subject = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("in:") {
+            if !v.is_empty() {
+                parsed.in_folder = Some(v.to_string());
+            }
+        } else if token.eq_ignore_ascii_case("is:unread") {
+            parsed.is_unread = Some(true);
+        } else if token.eq_ignore_ascii_case("is:read") {
+            parsed.is_unread = Some(false);
+        } else if token.eq_ignore_ascii_case("is:starred") {
+            parsed.is_starred = Some(true);
+        } else if token.eq_ignore_ascii_case("has:attachment") {
+            parsed.has_attachment = true;
+        } else {
+            let clean: String = token
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '@' || *c == '.' || *c == '-' || *c == '_')
+                .collect();
+            if !clean.is_empty() {
+                parsed.terms.push(clean.to_lowercase());
+            }
+        }
+    }
+    parsed
+}
+
+fn build_fts_match(conn: &Connection, parsed: &ParsedSearch, fuzzy: bool) -> Result<Option<String>> {
+    if parsed.terms.is_empty() {
+        return Ok(None);
+    }
+
+    let vocab: Vec<String> = if fuzzy {
+        let mut stmt = conn.prepare("SELECT term FROM messages_fts_vocab LIMIT 50000")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut clauses = Vec::new();
+    for term in &parsed.terms {
+        let escaped = term.replace('"', "");
+        if !fuzzy || escaped.len() < 3 {
+            clauses.push(format!("\"{escaped}\"*"));
+            continue;
+        }
+
+        let max_dist = if escaped.len() >= 6 { 2 } else { 1 };
+        let mut matches: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(escaped.clone());
+        matches.push(format!("\"{escaped}\"*"));
+
+        for cand in &vocab {
+            if matches.len() >= 12 {
+                break;
+            }
+            if cand.len().abs_diff(escaped.len()) > max_dist {
+                continue;
+            }
+            if levenshtein(&escaped, cand) <= max_dist && seen.insert(cand.clone()) {
+                matches.push(format!("\"{}\"", cand.replace('"', "")));
+            }
+        }
+        clauses.push(format!("({})", matches.join(" OR ")));
+    }
+
+    Ok(Some(clauses.join(" AND ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts5_exact_structured_and_fuzzy_search() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-1".into(),
+                provider: ProviderKind::Zoho,
+                email: "me@zoho.com".into(),
+                display_name: "Me".into(),
+                color: "#0070f3".into(),
+                remote_account_id: "123".into(),
+                dc: Some("com".into()),
+                sync_window_days: 90,
+                notifications_enabled: true,
+                signature: String::new(),
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+        let folder_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "f-inbox".into(),
+                name: "Inbox".into(),
+                role: "inbox".into(),
+                sort_order: 1,
+            })
+            .unwrap();
+
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: folder_id.clone(),
+            remote_id: "m-1".into(),
+            remote_folder_id: "f-inbox".into(),
+            thread_id: "t-1".into(),
+            subject: "Vercel Invoice Receipt".into(),
+            from_name: "Vercel Billing".into(),
+            from_email: "billing@vercel.com".into(),
+            to_addrs: "me@zoho.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_700_000_000,
+            unread: true,
+            starred: false,
+            has_attachments: true,
+            snippet: "Your monthly receipt is attached".into(),
+            body_html: Some("<p>Your monthly receipt is attached</p>".into()),
+            body_text: Some("Your monthly receipt is attached".into()),
+        })
+        .unwrap();
+
+        // Exact structured search
+        let exact = db
+            .search_threads(&SearchQuery {
+                query: "from:vercel has:attachment is:unread receipt".into(),
+                account_id: None,
+                folder_role: None,
+                fuzzy: false,
+                limit: Some(20),
+            })
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].subject, "Vercel Invoice Receipt");
+
+        // Typo without fuzzy returns 0
+        let typo_strict = db
+            .search_threads(&SearchQuery {
+                query: "reciept".into(),
+                account_id: None,
+                folder_role: None,
+                fuzzy: false,
+                limit: Some(20),
+            })
+            .unwrap();
+        assert_eq!(typo_strict.len(), 0);
+
+        // Typo WITH fuzzy ("reciept" -> "receipt") finds the message!
+        let typo_fuzzy = db
+            .search_threads(&SearchQuery {
+                query: "reciept".into(),
+                account_id: None,
+                folder_role: None,
+                fuzzy: true,
+                limit: Some(20),
+            })
+            .unwrap();
+        assert_eq!(typo_fuzzy.len(), 1);
+        assert_eq!(typo_fuzzy[0].thread_id, "t-1");
+    }
+}
