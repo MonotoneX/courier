@@ -198,6 +198,19 @@ pub fn guess_mime_from_filename(filename: &str) -> &'static str {
     }
 }
 
+/// Extracts a query parameter value from a URL string (e.g. `cid` or `f`).
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(urlencoding::decode(v).unwrap_or_default().into_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts quoted `src="..."` or `src='...'` URLs from HTML.
 fn extract_img_srcs(html: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -665,7 +678,7 @@ impl MailProvider for ZohoProvider {
             self.remote_account_id, remote_folder_id, remote_message_id
         );
         let att_url = format!(
-            "{base}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo",
+            "{base}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo?includeInline=true",
             self.remote_account_id, remote_folder_id, remote_message_id
         );
 
@@ -698,48 +711,66 @@ impl MailProvider for ZohoProvider {
             _ => Vec::new(),
         };
 
-        // Resolve inline/signature images that Zoho serves via authenticated relative URLs,
-        // Zoho ImageDisplay URLs, or `cid:` references.
+        // Resolve inline/signature images via Zoho's official OAuth `/inline` REST endpoint:
+        // GET /api/accounts/{accountId}/folders/{folderId}/messages/{messageId}/inline?contentId={cid}&fileName={f}
+        // (Zoho's `/mail/ImageDisplay` and `/zm/ImageDisplay` URLs require web cookies and fail with OAuth tokens.)
         let srcs = extract_img_srcs(&html);
         let mut inline_att_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for raw_src in srcs {
             let decoded_src = decode_html_entities(&raw_src);
-            if let Some(cid_ref) = decoded_src.strip_prefix("cid:") {
-                let cid_clean = cid_ref.trim().trim_matches(|c| c == '<' || c == '>');
-                if let Some(att) = parsed_atts.iter().find(|a| {
+
+            // Determine contentId + optional fileName from either `cid:...` or `ImageDisplay?...&cid=...&f=...`
+            let (cid_opt, file_opt) = if let Some(cid_ref) = decoded_src.strip_prefix("cid:") {
+                (
+                    Some(cid_ref.trim().trim_matches(|c| c == '<' || c == '>').to_string()),
+                    None,
+                )
+            } else if decoded_src.contains("ImageDisplay") {
+                (
+                    extract_query_param(&decoded_src, "cid")
+                        .or_else(|| extract_query_param(&decoded_src, "contentId")),
+                    extract_query_param(&decoded_src, "f")
+                        .or_else(|| extract_query_param(&decoded_src, "fileName")),
+                )
+            } else {
+                (None, None)
+            };
+
+            if let Some(cid_clean) = cid_opt {
+                // Mark matching attachment as inline so it isn't duplicated in the attachments bar
+                let matched_att = parsed_atts.iter().find(|a| {
                     a.cid
                         .as_deref()
-                        .map(|c| c.trim_matches(|ch| ch == '<' || ch == '>').eq_ignore_ascii_case(cid_clean))
+                        .map(|c| {
+                            c.trim_matches(|ch| ch == '<' || ch == '>')
+                                .eq_ignore_ascii_case(&cid_clean)
+                        })
                         .unwrap_or(false)
-                        || a.attachment_name.eq_ignore_ascii_case(cid_clean)
-                }) {
+                        || file_opt
+                            .as_deref()
+                            .is_some_and(|f| a.attachment_name.eq_ignore_ascii_case(f))
+                });
+                if let Some(att) = matched_att {
                     inline_att_ids.insert(att.attachment_id.clone());
-                    if let Ok(bytes) = self
-                        .download_attachment(remote_folder_id, remote_message_id, &att.attachment_id)
-                        .await
-                    {
-                        let mime = guess_mime_from_filename(&att.attachment_name);
-                        let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
-                        html = html.replace(&raw_src, &data_uri);
-                    }
                 }
-                continue;
-            }
 
-            let is_zoho_internal = decoded_src.starts_with('/')
-                || decoded_src.starts_with(&base)
-                || decoded_src.contains("/mail/ImageDisplay")
-                || decoded_src.contains("/api/accounts/");
+                // 1) Try Zoho's official `/inline?contentId=...` OAuth endpoint
+                let mut inline_url = format!(
+                    "{base}/api/accounts/{}/folders/{}/messages/{}/inline?contentId={}",
+                    self.remote_account_id,
+                    remote_folder_id,
+                    remote_message_id,
+                    urlencoding::encode(&cid_clean),
+                );
+                if let Some(ref fname) = file_opt {
+                    inline_url.push_str("&fileName=");
+                    inline_url.push_str(&urlencoding::encode(fname));
+                }
 
-            if is_zoho_internal {
-                let full_url = if decoded_src.starts_with('/') {
-                    format!("{base}{decoded_src}")
-                } else {
-                    decoded_src.clone()
-                };
+                let mut resolved_bytes: Option<(String, Vec<u8>)> = None;
                 if let Ok(img_resp) = self
                     .http
-                    .get(&full_url)
+                    .get(&inline_url)
                     .header("Authorization", &auth)
                     .send()
                     .await
@@ -749,19 +780,52 @@ impl MailProvider for ZohoProvider {
                             .headers()
                             .get(reqwest::header::CONTENT_TYPE)
                             .and_then(|v| v.to_str().ok())
-                            .unwrap_or("image/png")
+                            .unwrap_or("")
                             .split(';')
                             .next()
-                            .unwrap_or("image/png")
+                            .unwrap_or("")
                             .to_string();
-                        if let Ok(bytes) = img_resp.bytes().await {
-                            if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
-                                let data_uri =
-                                    format!("data:{ct};base64,{}", STANDARD.encode(&bytes));
-                                html = html.replace(&raw_src, &data_uri);
+                        if !ct.starts_with("text/html") && !ct.starts_with("application/json") {
+                            if let Ok(bytes) = img_resp.bytes().await {
+                                if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
+                                    let mime = if ct.starts_with("image/") {
+                                        ct
+                                    } else {
+                                        file_opt
+                                            .as_deref()
+                                            .map(guess_mime_from_filename)
+                                            .unwrap_or("image/png")
+                                            .to_string()
+                                    };
+                                    resolved_bytes = Some((mime, bytes.to_vec()));
+                                }
                             }
                         }
                     }
+                }
+
+                // 2) Fallback: if `/inline` missed, download via attachmentId if matched
+                if resolved_bytes.is_none() {
+                    if let Some(att) = matched_att {
+                        if let Ok(bytes) = self
+                            .download_attachment(
+                                remote_folder_id,
+                                remote_message_id,
+                                &att.attachment_id,
+                            )
+                            .await
+                        {
+                            if !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024 {
+                                let mime = guess_mime_from_filename(&att.attachment_name).to_string();
+                                resolved_bytes = Some((mime, bytes));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((mime, bytes)) = resolved_bytes {
+                    let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+                    html = html.replace(&raw_src, &data_uri);
                 }
             }
         }

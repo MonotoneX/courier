@@ -555,6 +555,92 @@ pub fn list_threads(
 }
 
 #[tauri::command]
+pub async fn load_more_messages(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    folder_role: Option<String>,
+) -> AppResult<usize> {
+    let folders = state.db.list_folders(account_id.as_deref())?;
+    let targets: Vec<Folder> = folders
+        .into_iter()
+        .filter(|f| {
+            if let Some(ref fid) = folder_id {
+                &f.id == fid
+            } else if let Some(ref role) = folder_role {
+                f.role.eq_ignore_ascii_case(role)
+            } else {
+                f.role == "inbox"
+            }
+        })
+        .collect();
+
+    let mut total_added = 0usize;
+    for folder in targets {
+        let Some(account) = state.db.get_account(&folder.account_id)? else {
+            continue;
+        };
+        let Ok(provider) = build_provider(&account) else {
+            continue;
+        };
+
+        let existing = state
+            .db
+            .count_folder_messages(&account.id, &folder.id)
+            .unwrap_or(0);
+        let start = existing + 1; // 1-indexed
+        let page_size = 100usize;
+
+        match provider
+            .list_messages(&folder.remote_id, start, page_size)
+            .await
+        {
+            Ok(batch) => {
+                for msg in batch {
+                    if let Ok((_, is_new)) = state.db.upsert_message(&crate::db::UpsertMessage {
+                        account_id: account.id.clone(),
+                        folder_id: folder.id.clone(),
+                        remote_id: msg.remote_id,
+                        remote_folder_id: msg.remote_folder_id,
+                        thread_id: msg.thread_id,
+                        subject: msg.subject,
+                        from_name: msg.from_name,
+                        from_email: msg.from_email,
+                        to_addrs: msg.to_addrs,
+                        cc_addrs: msg.cc_addrs,
+                        received_at: msg.received_at,
+                        unread: msg.unread,
+                        starred: msg.starred,
+                        has_attachments: msg.has_attachments,
+                        snippet: msg.snippet,
+                        body_html: None,
+                        body_text: None,
+                    }) {
+                        if is_new {
+                            total_added += 1;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    "load_more_messages failed for {} folder {} (start={}): {err}",
+                    account.email, folder.name, start
+                );
+            }
+        }
+    }
+
+    if total_added > 0 {
+        let unread = state.db.total_unread_inbox().unwrap_or(0);
+        update_tray_unread(&app, unread);
+        let _ = app.emit("mail:synced", ());
+    }
+    Ok(total_added)
+}
+
+#[tauri::command]
 pub fn search_threads(
     state: State<'_, Arc<AppState>>,
     req: SearchQuery,
@@ -572,7 +658,12 @@ pub async fn get_thread_messages(
     let missing_indices: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.body_html.is_none())
+        .filter(|(_, m)| {
+            m.body_html.is_none()
+                || m.body_html
+                    .as_deref()
+                    .is_some_and(|h| h.contains("ImageDisplay"))
+        })
         .map(|(i, _)| i)
         .collect();
 
