@@ -170,6 +170,12 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                 break;
             }
         }
+        if fetched > 0 {
+            info!(
+                "Synced {} messages for {} (folder {})",
+                fetched, account.email, remote_folder_id
+            );
+        }
     }
 
     // Best-effort remote contacts sync

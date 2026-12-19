@@ -571,9 +571,9 @@ impl Database {
     ) -> Result<Vec<ThreadSummary>> {
         let conn = self.conn.lock().unwrap();
         let group_expr = if threaded {
-            "m.account_id, m.thread_id"
+            "account_id, thread_id"
         } else {
-            "m.id"
+            "id"
         };
         let sql = format!(
             r#"
@@ -1254,6 +1254,18 @@ mod tests {
             body_text: Some("Your monthly receipt is attached".into()),
         })
         .unwrap();
+
+        // Verify list_threads works both threaded and unthreaded (unified & per-folder)
+        let listed_threaded = db
+            .list_threads(None, None, Some("inbox"), false, true, 50, 0)
+            .unwrap();
+        assert_eq!(listed_threaded.len(), 1);
+        assert_eq!(listed_threaded[0].thread_id, "t-1");
+
+        let listed_flat = db
+            .list_threads(Some(&acc.id), Some(&folder_id), None, false, false, 50, 0)
+            .unwrap();
+        assert_eq!(listed_flat.len(), 1);
 
         // Exact structured search
         let exact = db
