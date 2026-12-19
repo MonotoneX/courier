@@ -13,16 +13,21 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, Contact, ContactInput,
-    Folder, MessageDetail, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
+    EwsConnectRequest, Folder, GoogleConnectRequest, ImapConnectRequest, MessageDetail,
+    MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
     SearchQuery, SendMailRequest, SyncStatus, ThreadSummary, ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
+use crate::providers::ews::EwsProvider;
+use crate::providers::google as google_provider;
+use crate::providers::imap::ImapProvider;
+use crate::providers::microsoft as ms_provider;
 use crate::providers::zoho::{
     authorize_url, exchange_code, fetch_accounts, guess_mime_from_filename,
 };
 use crate::secrets::{
-    account_refresh_token_key, delete_secret, get_secret, provider_client_id_key,
-    provider_client_secret_key, set_secret,
+    account_password_key, account_refresh_token_key, delete_secret, get_secret,
+    provider_client_id_key, provider_client_secret_key, set_secret,
 };
 use crate::settings::{AppPaths, save_settings};
 use crate::sync::{build_provider, sync_account, sync_all_accounts};
@@ -103,6 +108,7 @@ pub fn delete_account(
     account_id: String,
 ) -> AppResult<()> {
     let _ = delete_secret(&account_refresh_token_key(&account_id));
+    let _ = delete_secret(&account_password_key(&account_id));
     state.db.delete_account(&account_id)?;
     let unread = state.db.total_unread_inbox().unwrap_or(0);
     update_tray_unread(&app, unread);
@@ -234,6 +240,7 @@ pub async fn connect_zoho_account(
         color,
         remote_account_id: primary.account_id,
         dc: Some(dc),
+        provider_config: None,
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
@@ -246,19 +253,243 @@ pub async fn connect_zoho_account(
         &tokens.refresh_token,
     )?;
 
-    // Kick off background sync immediately for the newly connected account
-    let app_clone = app.clone();
-    let st = state.inner().clone();
-    let acc_clone = account.clone();
+    spawn_initial_sync(app, state.inner().clone(), account.clone());
+    Ok(account)
+}
+
+fn next_account_color(state: &Arc<AppState>, requested: Option<String>) -> String {
+    let palette = [
+        "#0070f3", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4",
+    ];
+    let existing_count = state.db.list_accounts().map(|v| v.len()).unwrap_or(0);
+    requested
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| palette[existing_count % palette.len()].to_string())
+}
+
+fn spawn_initial_sync(app: AppHandle, st: Arc<AppState>, account: Account) {
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = sync_account(&app_clone, &st, &acc_clone).await {
-            warn!("Initial sync failed for {}: {err}", acc_clone.email);
+        if let Err(err) = sync_account(&app, &st, &account).await {
+            warn!("Initial sync failed for {}: {err}", account.email);
         }
         let unread = st.db.total_unread_inbox().unwrap_or(0);
-        update_tray_unread(&app_clone, unread);
-        let _ = app_clone.emit("mail:synced", ());
+        update_tray_unread(&app, unread);
+        let _ = app.emit("mail:synced", ());
     });
+}
 
+#[tauri::command]
+pub async fn connect_google_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: GoogleConnectRequest,
+) -> AppResult<Account> {
+    let client_id = get_secret(&provider_client_id_key("google"))?
+        .ok_or_else(|| AppError::Message("Save your Google Client ID & Secret first".into()))?;
+    let client_secret = get_secret(&provider_client_secret_key("google"))?
+        .ok_or_else(|| AppError::Message("Save your Google Client ID & Secret first".into()))?;
+
+    let pkce = PkcePair::generate();
+    let auth_url =
+        google_provider::authorize_url(&client_id, OAUTH_REDIRECT_URI, &pkce.state, &pkce.challenge);
+    let code = run_browser_oauth_flow(&auth_url, &pkce.state).await?;
+    let tokens = google_provider::exchange_code(
+        &client_id,
+        &client_secret,
+        &code,
+        OAUTH_REDIRECT_URI,
+        &pkce.verifier,
+    )
+    .await?;
+
+    let profile = google_provider::fetch_profile(&tokens.access_token).await?;
+    let color = next_account_color(state.inner(), req.color);
+
+    let account = state.db.upsert_account(&Account {
+        id: Uuid::new_v4().to_string(),
+        provider: ProviderKind::Google,
+        email: profile.email.clone(),
+        display_name: if profile.display_name.trim().is_empty() {
+            profile.email.clone()
+        } else {
+            profile.display_name
+        },
+        color,
+        remote_account_id: profile.email,
+        dc: None,
+        provider_config: None,
+        sync_window_days: 90,
+        notifications_enabled: true,
+        signature: String::new(),
+        last_synced_at: None,
+        created_at: Utc::now().timestamp(),
+    })?;
+
+    set_secret(
+        &account_refresh_token_key(&account.id),
+        &tokens.refresh_token,
+    )?;
+
+    spawn_initial_sync(app, state.inner().clone(), account.clone());
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn connect_microsoft_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: MicrosoftConnectRequest,
+) -> AppResult<Account> {
+    let client_id = get_secret(&provider_client_id_key("microsoft365"))?.ok_or_else(|| {
+        AppError::Message("Save your Microsoft 365 Client ID & Secret first".into())
+    })?;
+    let client_secret =
+        get_secret(&provider_client_secret_key("microsoft365"))?.ok_or_else(|| {
+            AppError::Message("Save your Microsoft 365 Client ID & Secret first".into())
+        })?;
+
+    let tenant = req
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("common")
+        .to_string();
+
+    let pkce = PkcePair::generate();
+    let auth_url = ms_provider::authorize_url(
+        &tenant,
+        &client_id,
+        OAUTH_REDIRECT_URI,
+        &pkce.state,
+        &pkce.challenge,
+    );
+    let code = run_browser_oauth_flow(&auth_url, &pkce.state).await?;
+    let tokens = ms_provider::exchange_code(
+        &tenant,
+        &client_id,
+        &client_secret,
+        &code,
+        OAUTH_REDIRECT_URI,
+        &pkce.verifier,
+    )
+    .await?;
+
+    let profile = ms_provider::fetch_profile(&tokens.access_token).await?;
+    let color = next_account_color(state.inner(), req.color);
+
+    let account = state.db.upsert_account(&Account {
+        id: Uuid::new_v4().to_string(),
+        provider: ProviderKind::Microsoft365,
+        email: profile.email.clone(),
+        display_name: if profile.display_name.trim().is_empty() {
+            profile.email.clone()
+        } else {
+            profile.display_name
+        },
+        color,
+        remote_account_id: profile.id,
+        dc: Some(tenant),
+        provider_config: None,
+        sync_window_days: 90,
+        notifications_enabled: true,
+        signature: String::new(),
+        last_synced_at: None,
+        created_at: Utc::now().timestamp(),
+    })?;
+
+    set_secret(
+        &account_refresh_token_key(&account.id),
+        &tokens.refresh_token,
+    )?;
+
+    spawn_initial_sync(app, state.inner().clone(), account.clone());
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn connect_imap_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: ImapConnectRequest,
+) -> AppResult<Account> {
+    let email = req.email.trim().to_string();
+    if email.is_empty() || req.password.is_empty() {
+        return Err(AppError::Message("Email and password are required".into()));
+    }
+
+    let provider = ImapProvider::new(req.config.clone(), req.password.clone());
+    provider.test_connection().await?;
+
+    let cfg_json = serde_json::to_string(&req.config)?;
+    let color = next_account_color(state.inner(), req.color);
+    let display_name = req
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| email.clone());
+
+    let account = state.db.upsert_account(&Account {
+        id: Uuid::new_v4().to_string(),
+        provider: ProviderKind::Imap,
+        email: email.clone(),
+        display_name,
+        color,
+        remote_account_id: email,
+        dc: req.config.preset.clone(),
+        provider_config: Some(cfg_json),
+        sync_window_days: 90,
+        notifications_enabled: true,
+        signature: String::new(),
+        last_synced_at: None,
+        created_at: Utc::now().timestamp(),
+    })?;
+
+    set_secret(&account_password_key(&account.id), &req.password)?;
+    spawn_initial_sync(app, state.inner().clone(), account.clone());
+    Ok(account)
+}
+
+#[tauri::command]
+pub async fn connect_ews_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: EwsConnectRequest,
+) -> AppResult<Account> {
+    let email = req.email.trim().to_string();
+    if email.is_empty() || req.password.is_empty() || req.config.endpoint_url.trim().is_empty() {
+        return Err(AppError::Message(
+            "EWS Endpoint URL, email, and password are required".into(),
+        ));
+    }
+
+    let provider = EwsProvider::new(req.config.clone(), req.password.clone())?;
+    provider.test_connection().await?;
+
+    let cfg_json = serde_json::to_string(&req.config)?;
+    let color = next_account_color(state.inner(), req.color);
+    let display_name = req
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| email.clone());
+
+    let account = state.db.upsert_account(&Account {
+        id: Uuid::new_v4().to_string(),
+        provider: ProviderKind::ExchangeEws,
+        email: email.clone(),
+        display_name,
+        color,
+        remote_account_id: email,
+        dc: None,
+        provider_config: Some(cfg_json),
+        sync_window_days: 90,
+        notifications_enabled: true,
+        signature: String::new(),
+        last_synced_at: None,
+        created_at: Utc::now().timestamp(),
+    })?;
+
+    set_secret(&account_password_key(&account.id), &req.password)?;
+    spawn_initial_sync(app, state.inner().clone(), account.clone());
     Ok(account)
 }
 

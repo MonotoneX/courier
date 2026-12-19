@@ -1,3 +1,7 @@
+pub mod ews;
+pub mod google;
+pub mod imap;
+pub mod microsoft;
 pub mod zoho;
 
 use anyhow::Result;

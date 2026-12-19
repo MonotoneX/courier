@@ -1,19 +1,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use tauri::{AppHandle, Emitter};
 use tracing::{error, info, warn};
 
 use crate::commands::AppState;
 use crate::db::{UpsertFolder, UpsertMessage};
-use crate::models::{Account, ContactInput, ProviderKind, SyncStatus};
+use crate::models::{
+    Account, ContactInput, EwsProviderConfig, ImapProviderConfig, ProviderKind, SyncStatus,
+};
 use crate::notifications::{MailNotificationPayload, send_mail_notification};
 use crate::providers::MailProvider;
+use crate::providers::ews::EwsProvider;
+use crate::providers::google::GoogleProvider;
+use crate::providers::imap::ImapProvider;
+use crate::providers::microsoft::MicrosoftProvider;
 use crate::providers::zoho::ZohoProvider;
 use crate::secrets::{
-    account_refresh_token_key, get_secret, provider_client_id_key, provider_client_secret_key,
+    account_password_key, account_refresh_token_key, get_secret, provider_client_id_key,
+    provider_client_secret_key,
 };
 use crate::tray::update_tray_unread;
 
@@ -35,7 +42,60 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
                 refresh_token,
             )))
         }
-        other => bail!("Provider {:?} is scheduled for a later milestone", other),
+        ProviderKind::Google => {
+            let client_id = get_secret(&provider_client_id_key("google"))?
+                .context("Google OAuth Client ID not found in OS keyring")?;
+            let client_secret = get_secret(&provider_client_secret_key("google"))?
+                .context("Google OAuth Client Secret not found in OS keyring")?;
+            let refresh_token = get_secret(&account_refresh_token_key(&account.id))?
+                .context("Google refresh token not found in OS keyring")?;
+            Ok(Box::new(GoogleProvider::new(
+                client_id,
+                client_secret,
+                refresh_token,
+            )))
+        }
+        ProviderKind::Microsoft365 => {
+            let client_id = get_secret(&provider_client_id_key("microsoft365"))?
+                .context("Microsoft 365 OAuth Client ID not found in OS keyring")?;
+            let client_secret = get_secret(&provider_client_secret_key("microsoft365"))?
+                .context("Microsoft 365 OAuth Client Secret not found in OS keyring")?;
+            let refresh_token = get_secret(&account_refresh_token_key(&account.id))?
+                .context("Microsoft 365 refresh token not found in OS keyring")?;
+            let tenant = account
+                .dc
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "common".to_string());
+            Ok(Box::new(MicrosoftProvider::new(
+                tenant,
+                client_id,
+                client_secret,
+                refresh_token,
+            )))
+        }
+        ProviderKind::Imap => {
+            let cfg_json = account
+                .provider_config
+                .as_deref()
+                .context("IMAP account missing provider_config")?;
+            let cfg: ImapProviderConfig =
+                serde_json::from_str(cfg_json).context("invalid IMAP provider_config JSON")?;
+            let password = get_secret(&account_password_key(&account.id))?
+                .context("IMAP password not found in OS keyring")?;
+            Ok(Box::new(ImapProvider::new(cfg, password)))
+        }
+        ProviderKind::ExchangeEws => {
+            let cfg_json = account
+                .provider_config
+                .as_deref()
+                .context("Exchange EWS account missing provider_config")?;
+            let cfg: EwsProviderConfig =
+                serde_json::from_str(cfg_json).context("invalid EWS provider_config JSON")?;
+            let password = get_secret(&account_password_key(&account.id))?
+                .context("Exchange EWS password not found in OS keyring")?;
+            Ok(Box::new(EwsProvider::new(cfg, password)?))
+        }
     }
 }
 
