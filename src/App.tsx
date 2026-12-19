@@ -6,7 +6,7 @@ import { ThreadList } from "@/components/ThreadList";
 import { ThreadView } from "@/components/ThreadView";
 import { ContactsView } from "@/components/ContactsView";
 import { SettingsView } from "@/components/SettingsView";
-import { ComposerModal } from "@/components/ComposerModal";
+import { ComposerTab } from "@/components/ComposerModal";
 import { AccountWizard } from "@/components/AccountWizard";
 import { CommandPalette } from "@/components/CommandPalette";
 import {
@@ -220,12 +220,27 @@ export function App() {
 
           {activeTab?.kind === "contacts" && <ContactsView />}
           {activeTab?.kind === "settings" && <SettingsView />}
+
+          {/* Keep all open Compose tabs mounted so drafts & editor state are preserved across tab switches */}
+          {tabs
+            .filter((t): t is Extract<typeof t, { kind: "compose" }> => t.kind === "compose")
+            .map((composeTab) => (
+              <div
+                key={composeTab.id}
+                className={
+                  activeTabId === composeTab.id
+                    ? "flex min-h-0 min-w-0 flex-1"
+                    : "hidden"
+                }
+              >
+                <ComposerTab tabId={composeTab.id} initial={composeTab.initial} />
+              </div>
+            ))}
         </div>
       </div>
 
       {/* Modals */}
       <CommandPalette />
-      <ComposerModal />
       <AccountWizard />
 
       {/* Bottom-right notification stack */}

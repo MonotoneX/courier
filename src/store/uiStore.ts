@@ -18,6 +18,12 @@ export type OpenTab =
     }
   | {
       id: string;
+      kind: "compose";
+      title: string;
+      initial: Omit<ComposerState, "open">;
+    }
+  | {
+      id: string;
       kind: "contacts";
       title: string;
     }
@@ -90,6 +96,7 @@ interface UiState {
     threadId: string;
     title: string;
   }) => void;
+  updateTabTitle: (tabId: string, title: string) => void;
   setActiveTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   cycleTab: () => void;
@@ -176,6 +183,11 @@ export const useUiStore = create<UiState>((set) => ({
         activeView: "mail",
       };
     }),
+
+  updateTabTitle: (tabId, title) =>
+    set((state) => ({
+      tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, title } : t)),
+    })),
 
   setActiveTab: (tabId) =>
     set((state) => {
@@ -269,15 +281,45 @@ export const useUiStore = create<UiState>((set) => ({
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
 
   openComposer: (partial) =>
-    set({
-      composerState: {
-        ...initialComposerState,
-        ...partial,
-        open: true,
-      },
+    set((state) => {
+      const initial: Omit<ComposerState, "open"> = {
+        mode: partial?.mode ?? "new",
+        accountId: partial?.accountId ?? null,
+        to: partial?.to ?? "",
+        cc: partial?.cc ?? "",
+        bcc: partial?.bcc ?? "",
+        subject: partial?.subject ?? "",
+        inReplyTo: partial?.inReplyTo ?? null,
+        quotedHtml: partial?.quotedHtml ?? "",
+      };
+      const id = `compose:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const title =
+        initial.subject.trim() ||
+        (initial.mode === "reply" || initial.mode === "replyAll"
+          ? "Reply"
+          : initial.mode === "forward"
+            ? "Forward"
+            : "New Email");
+      return {
+        tabs: [...state.tabs, { id, kind: "compose", title, initial }],
+        activeTabId: id,
+        activeView: "mail",
+      };
     }),
 
-  closeComposer: () => set({ composerState: initialComposerState }),
+  closeComposer: () =>
+    set((state) => {
+      if (state.activeTabId.startsWith("compose:")) {
+        const nextTabs = state.tabs.filter((t) => t.id !== state.activeTabId);
+        return {
+          tabs: nextTabs,
+          activeTabId: "mail",
+          activeView: "mail",
+          composerState: initialComposerState,
+        };
+      }
+      return { composerState: initialComposerState };
+    }),
 
   setAccountWizardOpen: (accountWizardOpen) => set({ accountWizardOpen }),
 

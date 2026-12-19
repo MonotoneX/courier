@@ -1,4 +1,4 @@
-import { Inbox, Mail, Settings, Users, X } from "lucide-react";
+import { Inbox, Mail, PenLine, Plus, Settings, Users, X } from "lucide-react";
 import { useUiStore } from "@/store/uiStore";
 
 export function TabBar() {
@@ -6,15 +6,15 @@ export function TabBar() {
   const activeTabId = useUiStore((s) => s.activeTabId);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const closeTab = useUiStore((s) => s.closeTab);
+  const openComposer = useUiStore((s) => s.openComposer);
 
-  // Only show the tab strip when there are extra tabs open (or always show for fast switching)
   return (
-    <div className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-surface px-2">
-      {/* Pinned primary Mail tab */}
+    <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-surface px-2">
+      {/* Pinned primary Mail tab (Zoho Mail style) */}
       <button
         type="button"
         onClick={() => setActiveTab("mail")}
-        className={`flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+        className={`flex h-7.5 shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
           activeTabId === "mail"
             ? "bg-bg text-fg shadow-xs ring-1 ring-border-strong"
             : "text-fg-muted hover:bg-surface-2 hover:text-fg"
@@ -38,7 +38,7 @@ export function TabBar() {
                 closeTab(tab.id);
               }
             }}
-            className={`group flex h-7 max-w-[14rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors ${
+            className={`group flex h-7.5 max-w-[15rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors ${
               isActive
                 ? "bg-bg font-medium text-fg shadow-xs ring-1 ring-border-strong"
                 : "text-fg-muted hover:bg-surface-2 hover:text-fg"
@@ -48,6 +48,8 @@ export function TabBar() {
               <Users className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
             ) : tab.kind === "settings" ? (
               <Settings className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+            ) : tab.kind === "compose" ? (
+              <PenLine className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
             ) : (
               <Mail className="h-3.5 w-3.5 shrink-0 text-accent" />
             )}
@@ -66,6 +68,17 @@ export function TabBar() {
           </div>
         );
       })}
+
+      {/* Quick "+" New Compose Tab button (Zoho Mail style) */}
+      <button
+        type="button"
+        onClick={() => openComposer({ mode: "new" })}
+        title="New email tab (C)"
+        aria-label="New email tab"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+      >
+        <Plus className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }

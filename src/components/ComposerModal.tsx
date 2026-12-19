@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import * as Dialog from "@radix-ui/react-dialog";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Link from "@tiptap/extension-link";
@@ -26,7 +25,7 @@ import {
   useSettings,
 } from "@/lib/queries";
 import { escapeHtml, formatBytes } from "@/lib/format";
-import { useUiStore } from "@/store/uiStore";
+import { useUiStore, type ComposerState } from "@/store/uiStore";
 import type { Contact, OutboundAttachmentInput, SendMailRequest } from "@/types/courier";
 
 interface AttachedFile extends OutboundAttachmentInput {
@@ -130,9 +129,15 @@ function RecipientInput({
   );
 }
 
-export function ComposerModal() {
-  const composerState = useUiStore((s) => s.composerState);
-  const closeComposer = useUiStore((s) => s.closeComposer);
+export function ComposerTab({
+  tabId,
+  initial,
+}: {
+  tabId: string;
+  initial: Omit<ComposerState, "open">;
+}) {
+  const closeTab = useUiStore((s) => s.closeTab);
+  const updateTabTitle = useUiStore((s) => s.updateTabTitle);
   const showToast = useUiStore((s) => s.showToast);
   const pendingUndoSend = useUiStore((s) => s.pendingUndoSend);
   const setPendingUndoSend = useUiStore((s) => s.setPendingUndoSend);
@@ -142,14 +147,17 @@ export function ComposerModal() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const sendMail = useSendMail();
 
-  const [accountId, setAccountId] = useState<string>("");
-  const [to, setTo] = useState("");
-  const [cc, setCc] = useState("");
-  const [bcc, setBcc] = useState("");
-  const [showCcBcc, setShowCcBcc] = useState(false);
-  const [subject, setSubject] = useState("");
+  const [accountId, setAccountId] = useState<string>(
+    initial.accountId || accounts[0]?.id || "",
+  );
+  const [to, setTo] = useState(initial.to);
+  const [cc, setCc] = useState(initial.cc);
+  const [bcc, setBcc] = useState(initial.bcc);
+  const [showCcBcc, setShowCcBcc] = useState(Boolean(initial.cc || initial.bcc));
+  const [subject, setSubject] = useState(initial.subject);
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const initializedRef = useRef(false);
 
   const editor = useEditor({
     extensions: [
@@ -164,27 +172,38 @@ export function ComposerModal() {
     content: "",
   });
 
-  // Sync form state whenever composer opens
+  // Initialize account and signature/quoted HTML once
   useEffect(() => {
-    if (!composerState.open) return;
+    if (!editor || initializedRef.current) return;
+    if (accounts.length === 0 && !initial.accountId) return;
+    initializedRef.current = true;
 
-    const chosenAccountId =
-      composerState.accountId || accounts[0]?.id || "";
+    const chosenAccountId = initial.accountId || accounts[0]?.id || "";
     setAccountId(chosenAccountId);
-    setTo(composerState.to);
-    setCc(composerState.cc);
-    setBcc(composerState.bcc);
-    setShowCcBcc(Boolean(composerState.cc || composerState.bcc));
-    setSubject(composerState.subject);
-    setAttachments([]);
 
     const acc = accounts.find((a) => a.id === chosenAccountId);
     const sigHtml = acc?.signature?.trim()
       ? `<p></p><p>--<br/>${escapeHtml(acc.signature).replaceAll("\n", "<br/>")}</p>`
       : "";
-    const initialContent = `${sigHtml}${composerState.quotedHtml || ""}`;
-    editor?.commands.setContent(initialContent || "");
-  }, [composerState, accounts, editor]);
+    const initialContent = `${sigHtml}${initial.quotedHtml || ""}`;
+    if (initialContent) {
+      editor.commands.setContent(initialContent);
+    }
+  }, [editor, accounts, initial]);
+
+  // Keep tab title synced with Subject (Zoho Mail style)
+  useEffect(() => {
+    const trimmed = subject.trim();
+    const fallback =
+      initial.mode === "reply" || initial.mode === "replyAll"
+        ? "Reply"
+        : initial.mode === "forward"
+          ? "Forward"
+          : "New Email";
+    updateTabTitle(tabId, trimmed || fallback);
+  }, [subject, initial.mode, tabId, updateTabTitle]);
+
+  const closeThisTab = () => closeTab(tabId);
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -226,7 +245,7 @@ export function ComposerModal() {
       subject: subject.trim() || "(No subject)",
       bodyHtml: editor?.getHTML() ?? "",
       bodyText: editor?.getText() ?? "",
-      inReplyTo: composerState.inReplyTo,
+      inReplyTo: initial.inReplyTo,
       isDraft,
       attachments: attachments.map(({ filename, contentType, dataBase64 }) => ({
         filename,
@@ -242,7 +261,7 @@ export function ComposerModal() {
     sendMail.mutate(req, {
       onSuccess: () => {
         showToast("Draft saved", "success");
-        closeComposer();
+        closeThisTab();
       },
       onError: (err) =>
         showToast(
@@ -288,14 +307,14 @@ export function ComposerModal() {
         totalSeconds: delaySecs,
         timerId,
       });
-      closeComposer();
+      closeThisTab();
       return;
     }
 
     sendMail.mutate(req, {
       onSuccess: () => {
         showToast("Message sent", "success");
-        closeComposer();
+        closeThisTab();
       },
       onError: (err) =>
         showToast(
@@ -323,41 +342,38 @@ export function ComposerModal() {
   };
 
   const titleLabel =
-    composerState.mode === "reply"
+    initial.mode === "reply"
       ? "Reply"
-      : composerState.mode === "replyAll"
+      : initial.mode === "replyAll"
         ? "Reply All"
-        : composerState.mode === "forward"
+        : initial.mode === "forward"
           ? "Forward"
           : "New Message";
 
   return (
-    <Dialog.Root
-      open={composerState.open}
-      onOpenChange={(open) => {
-        if (!open) closeComposer();
+    <div
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          handleSend();
+        }
       }}
+      className="flex h-full min-h-0 flex-1 flex-col bg-bg focus:outline-none"
     >
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px]" />
-        <Dialog.Content
-          onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-              e.preventDefault();
-              handleSend();
-            }
-          }}
-          className="fixed left-1/2 top-1/2 z-50 flex max-h-[86vh] w-[min(46rem,92vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none"
+      {/* Header */}
+      <div className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
+        <span className="text-xs font-semibold tracking-tight text-fg">
+          {titleLabel}
+        </span>
+        <button
+          type="button"
+          onClick={closeThisTab}
+          title="Discard / close tab (Ctrl+W)"
+          className="rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
         >
-          {/* Header */}
-          <div className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
-            <Dialog.Title className="text-xs font-semibold tracking-tight text-fg">
-              {titleLabel}
-            </Dialog.Title>
-            <Dialog.Close className="rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg">
-              <X className="h-3.5 w-3.5" />
-            </Dialog.Close>
-          </div>
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
 
           {/* From row */}
           <div className="flex items-center justify-between border-b border-border px-4 py-2">
@@ -399,7 +415,7 @@ export function ComposerModal() {
             onChange={setTo}
             contacts={contacts}
             placeholder="recipient@example.com"
-            autoFocus={composerState.mode === "new" || composerState.mode === "forward"}
+            autoFocus={initial.mode === "new" || initial.mode === "forward"}
           />
 
           {showCcBcc && (
@@ -586,8 +602,6 @@ export function ComposerModal() {
               </button>
             </div>
           </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    </div>
   );
 }
