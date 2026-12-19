@@ -100,7 +100,7 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
 }
 
 pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<()> {
-    let provider = build_provider(account)?;
+    let provider = state.provider_for(account)?;
     let is_initial_sync = account.last_synced_at.is_none();
 
     let remote_folders = provider.list_folders().await?;
@@ -258,39 +258,36 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     if let Ok(uncached) = state.db.list_uncached_inbox_messages(&account.id, 25) {
         if !uncached.is_empty() {
             let db_clone = state.db.clone();
-            let acc_clone = account.clone();
+            let prov = provider.clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(prov) = build_provider(&acc_clone) {
-                    let prov: Arc<dyn MailProvider> = Arc::from(prov);
-                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                    let mut set = tokio::task::JoinSet::new();
-                    for (local_id, remote_folder_id, remote_id) in uncached {
-                        let p = prov.clone();
-                        let db = db_clone.clone();
-                        let s = sem.clone();
-                        set.spawn(async move {
-                            let _permit = s.acquire().await;
-                            if let Ok(body) = p
-                                .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
-                                .await
-                            {
-                                let snippet = body
-                                    .body_text
-                                    .as_deref()
-                                    .map(|t| t.chars().take(180).collect::<String>())
-                                    .unwrap_or_default();
-                                let _ = db.update_message_body(
-                                    &local_id,
-                                    body.body_html.as_deref(),
-                                    body.body_text.as_deref(),
-                                    &snippet,
-                                );
-                                let _ = db.replace_message_attachments(&local_id, &body.attachments);
-                            }
-                        });
-                    }
-                    while set.join_next().await.is_some() {}
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let mut set = tokio::task::JoinSet::new();
+                for (local_id, remote_folder_id, remote_id) in uncached {
+                    let p = prov.clone();
+                    let db = db_clone.clone();
+                    let s = sem.clone();
+                    set.spawn(async move {
+                        let _permit = s.acquire().await;
+                        if let Ok(body) = p
+                            .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
+                            .await
+                        {
+                            let snippet = body
+                                .body_text
+                                .as_deref()
+                                .map(|t| t.chars().take(180).collect::<String>())
+                                .unwrap_or_default();
+                            let _ = db.update_message_body(
+                                &local_id,
+                                body.body_html.as_deref(),
+                                body.body_text.as_deref(),
+                                &snippet,
+                            );
+                            let _ = db.replace_message_attachments(&local_id, &body.attachments);
+                        }
+                    });
                 }
+                while set.join_next().await.is_some() {}
             });
         }
     }

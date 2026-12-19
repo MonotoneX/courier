@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,7 @@ pub struct AppState {
     pub paths: AppPaths,
     pub settings: Mutex<AppSettings>,
     pub sync_status: Mutex<SyncStatus>,
+    providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
     exit_allowed: AtomicBool,
 }
 
@@ -54,8 +56,31 @@ impl AppState {
                 last_error: None,
                 unread_total,
             }),
+            providers: Mutex::new(HashMap::new()),
             exit_allowed: AtomicBool::new(false),
         }
+    }
+
+    /// Returns a cached `Arc<dyn MailProvider>` per account so OAuth access tokens
+    /// stay cached in memory (~1 hour) instead of hitting provider token refresh rate limits.
+    pub fn provider_for(
+        &self,
+        account: &Account,
+    ) -> anyhow::Result<Arc<dyn crate::providers::MailProvider>> {
+        if let Some(existing) = self.providers.lock().unwrap().get(&account.id).cloned() {
+            return Ok(existing);
+        }
+        let built: Arc<dyn crate::providers::MailProvider> = Arc::from(build_provider(account)?);
+        let mut map = self.providers.lock().unwrap();
+        Ok(map.entry(account.id.clone()).or_insert(built).clone())
+    }
+
+    pub fn evict_provider(&self, account_id: &str) {
+        self.providers.lock().unwrap().remove(account_id);
+    }
+
+    pub fn evict_all_providers(&self) {
+        self.providers.lock().unwrap().clear();
     }
 
     pub fn allow_exit(&self) {
@@ -107,6 +132,7 @@ pub fn delete_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> AppResult<()> {
+    state.evict_provider(&account_id);
     let _ = delete_secret(&account_refresh_token_key(&account_id));
     let _ = delete_secret(&account_password_key(&account_id));
     state.db.delete_account(&account_id)?;
@@ -147,6 +173,7 @@ pub fn get_provider_credentials_status() -> AppResult<Vec<ProviderCredentialsSta
 
 #[tauri::command]
 pub fn save_provider_credentials(
+    state: State<'_, Arc<AppState>>,
     input: ProviderCredentialsInput,
 ) -> AppResult<ProviderCredentialsStatus> {
     let cid = input.client_id.trim();
@@ -158,6 +185,7 @@ pub fn save_provider_credentials(
     }
     set_secret(&provider_client_id_key(input.provider.as_str()), cid)?;
     set_secret(&provider_client_secret_key(input.provider.as_str()), csec)?;
+    state.evict_all_providers();
     let preview = if cid.len() > 10 {
         format!("{}…{}", &cid[..6], &cid[cid.len() - 4..])
     } else {
@@ -268,6 +296,7 @@ fn next_account_color(state: &Arc<AppState>, requested: Option<String>) -> Strin
 }
 
 fn spawn_initial_sync(app: AppHandle, st: Arc<AppState>, account: Account) {
+    st.evict_provider(&account.id);
     tauri::async_runtime::spawn(async move {
         if let Err(err) = sync_account(&app, &st, &account).await {
             warn!("Initial sync failed for {}: {err}", account.email);
@@ -581,7 +610,7 @@ pub async fn load_more_messages(
         let Some(account) = state.db.get_account(&folder.account_id)? else {
             continue;
         };
-        let Ok(provider) = build_provider(&account) else {
+        let Ok(provider) = state.provider_for(&account) else {
             continue;
         };
 
@@ -669,8 +698,7 @@ pub async fn get_thread_messages(
 
     if !missing_indices.is_empty() {
         if let Some(account) = state.db.get_account(&account_id)? {
-            if let Ok(provider) = build_provider(&account) {
-                let provider: Arc<dyn crate::providers::MailProvider> = Arc::from(provider);
+            if let Ok(provider) = state.provider_for(&account) {
                 let mut join_set = tokio::task::JoinSet::new();
 
                 for idx in missing_indices {
@@ -727,7 +755,7 @@ pub async fn set_thread_unread(
     update_tray_unread(&app, unread_total);
 
     if let Some(account) = state.db.get_account(&account_id)? {
-        if let Ok(provider) = build_provider(&account) {
+        if let Ok(provider) = state.provider_for(&account) {
             for m in msgs {
                 if let Err(err) = provider.set_unread(&m.remote_id, unread).await {
                     warn!("Remote set_unread failed for {}: {err}", m.remote_id);
@@ -753,7 +781,7 @@ pub async fn set_thread_starred(
         .set_thread_starred(&account_id, &thread_id, starred)?;
 
     if let Some(account) = state.db.get_account(&account_id)? {
-        if let Ok(provider) = build_provider(&account) {
+        if let Ok(provider) = state.provider_for(&account) {
             for m in msgs {
                 if let Err(err) = provider.set_starred(&m.remote_id, starred).await {
                     warn!("Remote set_starred failed for {}: {err}", m.remote_id);
@@ -785,7 +813,7 @@ pub async fn archive_thread(
     update_tray_unread(&app, unread_total);
 
     if let Some(account) = state.db.get_account(&account_id)? {
-        if let Ok(provider) = build_provider(&account) {
+        if let Ok(provider) = state.provider_for(&account) {
             for m in msgs {
                 if let Err(err) = provider.move_message(&m.remote_id, &archive.remote_id).await {
                     warn!("Remote archive failed for {}: {err}", m.remote_id);
@@ -815,7 +843,7 @@ pub async fn trash_thread(
             &trash_folder.remote_id,
         )?;
         if let Some(account) = state.db.get_account(&account_id)? {
-            if let Ok(provider) = build_provider(&account) {
+            if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
                     let _ = provider
                         .move_message(&m.remote_id, &trash_folder.remote_id)
@@ -826,7 +854,7 @@ pub async fn trash_thread(
     } else {
         state.db.delete_thread_local(&account_id, &thread_id)?;
         if let Some(account) = state.db.get_account(&account_id)? {
-            if let Ok(provider) = build_provider(&account) {
+            if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
                     let _ = provider
                         .delete_message(&m.remote_folder_id, &m.remote_id)
@@ -852,7 +880,7 @@ pub async fn send_mail(
         .db
         .get_account(&req.account_id)?
         .ok_or_else(|| AppError::Message("Selected account not found".into()))?;
-    let provider = build_provider(&account)?;
+    let provider = state.provider_for(&account)?;
     provider.send_mail(&account.email, &req).await?;
 
     // Auto-add recipients to contacts
@@ -899,7 +927,7 @@ pub async fn download_attachment(
             .db
             .get_account(&account_id)?
             .ok_or_else(|| AppError::Message("Account not found".into()))?;
-        let provider = build_provider(&account)?;
+        let provider = state.provider_for(&account)?;
         let bytes = provider
             .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
             .await?;
@@ -927,7 +955,7 @@ pub async fn get_attachment_preview(
             .db
             .get_account(&account_id)?
             .ok_or_else(|| AppError::Message("Account not found".into()))?;
-        let provider = build_provider(&account)?;
+        let provider = state.provider_for(&account)?;
         let downloaded = provider
             .download_attachment(&remote_folder_id, &remote_message_id, &remote_attachment_id)
             .await?;
