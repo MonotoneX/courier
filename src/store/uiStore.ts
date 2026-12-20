@@ -164,6 +164,7 @@ interface UiState {
   commandPaletteOpen: boolean;
   composerState: ComposerState;
   accountWizardOpen: boolean;
+  mobileSidebarOpen: boolean;
   toastMessage: ToastMessage | null;
   pendingUndoSend: PendingUndoSend | null;
   pendingUndoActions: PendingUndoAction[];
@@ -210,6 +211,8 @@ interface UiState {
   openComposer: (partial?: Partial<Omit<ComposerState, "open">>) => void;
   closeComposer: () => void;
   setAccountWizardOpen: (open: boolean) => void;
+  setMobileSidebarOpen: (open: boolean) => void;
+  toggleMobileSidebar: () => void;
   showToast: (text: string, tone?: "default" | "success" | "error") => void;
   clearToast: () => void;
   setPendingUndoSend: (pending: PendingUndoSend | null) => void;
@@ -242,6 +245,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   commandPaletteOpen: false,
   composerState: initialComposerState,
   accountWizardOpen: false,
+  mobileSidebarOpen: false,
   toastMessage: null,
   pendingUndoSend: null,
   pendingUndoActions: [],
@@ -261,6 +265,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeView: "mail",
           activeTabId: "mail",
+          mobileSidebarOpen: false,
         };
       }
       const tabId = activeView;
@@ -280,6 +285,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         activeView,
         tabs: nextTabs,
         activeTabId: tabId,
+        mobileSidebarOpen: false,
       };
     }),
 
@@ -443,6 +449,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeView: "mail",
           activeTabId: "mail",
+          mobileSidebarOpen: false,
         };
       }
 
@@ -467,6 +474,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           searchText: existing.searchText,
           activeView: "mail",
           activeTabId: existing.id,
+          mobileSidebarOpen: false,
         };
       }
 
@@ -502,6 +510,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         searchText: newTab.searchText,
         activeView: "mail",
         activeTabId: newTab.id,
+        mobileSidebarOpen: false,
       };
     }),
 
@@ -528,6 +537,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           searchText: existing.searchText,
           activeView: "mail",
           activeTabId: existing.id,
+          mobileSidebarOpen: false,
         };
       }
 
@@ -556,6 +566,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         searchText: newTab.searchText,
         activeView: "mail",
         activeTabId: newTab.id,
+        mobileSidebarOpen: false,
       };
     }),
 
@@ -744,6 +755,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         tabs: [...snapped.tabs, { id, kind: "compose", title, initial }],
         activeTabId: id,
         activeView: "mail",
+        mobileSidebarOpen: false,
       };
     }),
 
@@ -762,7 +774,11 @@ export const useUiStore = create<UiState>((set, get) => ({
       return { composerState: initialComposerState };
     }),
 
-  setAccountWizardOpen: (accountWizardOpen) => set({ accountWizardOpen }),
+  setAccountWizardOpen: (accountWizardOpen) =>
+    set({ accountWizardOpen, mobileSidebarOpen: false }),
+  setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
+  toggleMobileSidebar: () =>
+    set((s) => ({ mobileSidebarOpen: !s.mobileSidebarOpen })),
 
   showToast: (text, tone = "default") => {
     if (toastTimer !== null) {

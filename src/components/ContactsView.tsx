@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  ArrowLeft,
   Building2,
   Mail,
   Phone,
@@ -133,7 +134,12 @@ export function ContactsView() {
   return (
     <div className="flex h-full flex-1 min-w-0 bg-bg">
       {/* Left list */}
-      <section className="flex h-full w-80 shrink-0 flex-col border-r border-border bg-bg">
+      <section
+        aria-label="Contacts list"
+        className={`${
+          showEditor ? "hidden md:flex" : "flex"
+        } h-full w-full shrink-0 flex-col bg-bg md:w-72 md:border-r md:border-border lg:w-80`}
+      >
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
           <h2 className="text-sm font-semibold tracking-tight text-fg">
             Contacts
@@ -143,16 +149,17 @@ export function ContactsView() {
             onClick={startNewContact}
             className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg transition-opacity hover:opacity-90"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             New
           </button>
         </div>
 
         <div className="shrink-0 border-b border-border p-2.5">
-          <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 focus-within:border-accent">
-            <Search className="h-3.5 w-3.5 text-fg-muted" />
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 transition-colors focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/30">
+            <Search className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             <input
-              type="text"
+              type="search"
+              aria-label="Search contacts"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search contacts..."
@@ -173,9 +180,9 @@ export function ContactsView() {
             </div>
           ) : contacts.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-              <Users className="mb-2 h-6 w-6 text-fg-muted/50" />
-              <p className="text-xs font-medium text-fg">No contacts yet</p>
-              <p className="mt-1 text-[0.75rem] text-fg-muted">
+              <Users className="mb-2 h-6 w-6 text-fg-muted/60" aria-hidden="true" />
+              <p className="text-sm font-medium text-fg">No contacts yet</p>
+              <p className="mt-1 max-w-xs text-xs leading-relaxed text-fg-muted">
                 Create a contact or sync an account to populate your directory.
               </p>
             </div>
@@ -186,24 +193,28 @@ export function ContactsView() {
                 <button
                   key={c.id}
                   type="button"
+                  aria-current={isSelected ? "true" : undefined}
                   onClick={() => selectContact(c)}
                   className={`flex w-full items-center gap-3 border-b border-border px-3 py-2.5 text-left transition-colors ${
                     isSelected ? "bg-surface-2" : "hover:bg-surface"
                   }`}
                 >
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface font-mono text-xs font-medium text-fg">
+                  <div
+                    aria-hidden="true"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface font-mono text-xs font-medium text-fg"
+                  >
                     {getInitials(c.name, c.email)}
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-xs font-medium text-fg">
                       {c.name || c.email}
                     </div>
-                    <div className="truncate font-mono text-[0.7rem] text-fg-muted">
+                    <div className="truncate font-mono text-xs text-fg-muted">
                       {c.email}
                     </div>
                   </div>
                   {c.company && (
-                    <span className="hidden max-w-[5rem] truncate rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-fg-muted sm:inline">
+                    <span className="hidden max-w-[6rem] truncate rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-fg-muted sm:inline">
                       {c.company}
                     </span>
                   )}
@@ -215,34 +226,56 @@ export function ContactsView() {
       </section>
 
       {/* Right detail / edit panel */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main
+        className={`${
+          showEditor ? "flex" : "hidden md:flex"
+        } flex-1 flex-col overflow-y-auto p-4 sm:p-6`}
+      >
         {!showEditor ? (
           <div className="flex h-full flex-col items-center justify-center text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-fg-muted">
+            <div
+              aria-hidden="true"
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-fg-muted"
+            >
               <User className="h-5 w-5" />
             </div>
-            <h3 className="mt-4 text-sm font-medium text-fg">
+            <h2 className="mt-4 text-sm font-medium text-fg">
               Select a contact
-            </h3>
-            <p className="mt-1 text-xs text-fg-muted">
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-fg-muted">
               View or edit details, or create a new contact.
             </p>
           </div>
         ) : (
-          <form onSubmit={handleSave} className="mx-auto max-w-xl space-y-5">
-            <div className="flex items-center justify-between border-b border-border pb-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-sm font-semibold text-fg">
+          <form onSubmit={handleSave} className="mx-auto w-full max-w-xl space-y-5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedId(null);
+                setCreating(false);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg md:hidden"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Back to contacts
+            </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <div
+                  aria-hidden="true"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-sm font-semibold text-fg"
+                >
                   {getInitials(form.name, form.email)}
                 </div>
-                <div>
-                  <h1 className="text-base font-semibold tracking-tight text-fg">
+                <div className="min-w-0">
+                  <h1 className="truncate text-base font-semibold tracking-tight text-fg">
                     {creating
                       ? "New Contact"
                       : form.name || form.email || "Edit Contact"}
                   </h1>
                   {form.email && !creating && (
-                    <p className="font-mono text-xs text-fg-muted">
+                    <p className="truncate font-mono text-xs text-fg-muted">
                       {form.email}
                     </p>
                   )}
@@ -260,9 +293,9 @@ export function ContactsView() {
                         : form.email,
                     })
                   }
-                  className="flex items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-90"
+                  className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg transition-opacity hover:opacity-90"
                 >
-                  <Mail className="h-3.5 w-3.5" />
+                  <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                   Send Email
                 </button>
               )}
@@ -271,7 +304,7 @@ export function ContactsView() {
             <div className="grid gap-4 sm:grid-cols-2">
               <label className="space-y-1.5">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
-                  <User className="h-3.5 w-3.5" />
+                  <User className="h-3.5 w-3.5" aria-hidden="true" />
                   Full Name
                 </span>
                 <input
@@ -279,13 +312,13 @@ export function ContactsView() {
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   placeholder="Jane Doe"
-                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                 />
               </label>
 
               <label className="space-y-1.5">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
-                  <Mail className="h-3.5 w-3.5" />
+                  <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                   Email Address *
                 </span>
                 <input
@@ -294,13 +327,13 @@ export function ContactsView() {
                   value={form.email}
                   onChange={(e) => setForm({ ...form, email: e.target.value })}
                   placeholder="jane@company.com"
-                  className="w-full rounded-md border border-border bg-surface px-3 py-2 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                 />
               </label>
 
               <label className="space-y-1.5">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
-                  <Phone className="h-3.5 w-3.5" />
+                  <Phone className="h-3.5 w-3.5" aria-hidden="true" />
                   Phone
                 </span>
                 <input
@@ -308,13 +341,13 @@ export function ContactsView() {
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
                   placeholder="+1 (555) 123-4567"
-                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                 />
               </label>
 
               <label className="space-y-1.5">
                 <span className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
-                  <Building2 className="h-3.5 w-3.5" />
+                  <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
                   Company
                 </span>
                 <input
@@ -324,7 +357,7 @@ export function ContactsView() {
                     setForm({ ...form, company: e.target.value })
                   }
                   placeholder="Acme Inc."
-                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                  className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                 />
               </label>
             </div>
@@ -336,11 +369,11 @@ export function ContactsView() {
                 value={form.notes}
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
                 placeholder="Additional context, role, or notes..."
-                className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                className="w-full rounded-md border border-border bg-surface px-3 py-2 text-xs leading-relaxed text-fg placeholder:text-fg-muted/80 focus:border-accent"
               />
             </label>
 
-            <div className="flex items-center justify-between pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               {form.id ? (
                 <button
                   type="button"
@@ -348,7 +381,7 @@ export function ContactsView() {
                   disabled={deleteContact.isPending}
                   className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs text-danger transition-colors hover:border-danger/50 hover:bg-danger/10 disabled:opacity-50"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   Delete Contact
                 </button>
               ) : (

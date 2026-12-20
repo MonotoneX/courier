@@ -124,23 +124,28 @@ function ColorPicker({
 }) {
   return (
     <div className="space-y-1">
-      <span className="block text-[0.72rem] text-fg-muted">
+      <span className="block text-xs text-fg-muted">
         Account Indicator Color
       </span>
-      <div className="flex items-center gap-2 pt-1">
-        {COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            onClick={() => onChange(c)}
-            className={`h-5 w-5 rounded-full transition-transform ${
-              value === c
-                ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
-                : "hover:scale-105"
-            }`}
-            style={{ backgroundColor: c }}
-          />
-        ))}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        {COLORS.map((c) => {
+          const isSelected = value === c;
+          return (
+            <button
+              key={c}
+              type="button"
+              onClick={() => onChange(c)}
+              aria-label={`Select account color ${c}`}
+              aria-pressed={isSelected}
+              className={`h-6 w-6 rounded-full transition-transform ${
+                isSelected
+                  ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
+                  : "hover:scale-105"
+              }`}
+              style={{ backgroundColor: c }}
+            />
+          );
+        })}
       </div>
     </div>
   );
@@ -161,11 +166,12 @@ function CertSwitch({
     <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-bg px-3 py-2">
       <div className="min-w-0">
         <div className="text-xs font-medium text-fg">{label}</div>
-        {hint && <div className="text-[0.7rem] text-fg-muted">{hint}</div>}
+        {hint && <div className="text-xs leading-relaxed text-fg-muted">{hint}</div>}
       </div>
       <Switch.Root
         checked={checked}
         onCheckedChange={onCheckedChange}
+        aria-label={label}
         className="relative h-5 w-9 shrink-0 cursor-pointer rounded-full border border-border-strong bg-surface-2 transition-colors data-[state=checked]:border-accent data-[state=checked]:bg-accent"
       >
         <Switch.Thumb className="block h-3.5 w-3.5 translate-x-0.5 rounded-full bg-fg transition-transform data-[state=checked]:translate-x-[1.15rem] data-[state=checked]:bg-white" />
@@ -183,18 +189,18 @@ function RedirectUriPill({
 }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <code className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[0.68rem] text-fg">
+      <code className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-xs text-fg">
         {REDIRECT_URI}
       </code>
       <button
         type="button"
         onClick={onCopy}
-        className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[0.68rem] text-fg-muted hover:text-fg"
+        className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-xs text-fg-muted hover:text-fg"
       >
         {copied ? (
-          <Check className="h-3 w-3 text-emerald-500" />
+          <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
         ) : (
-          <Copy className="h-3 w-3" />
+          <Copy className="h-3 w-3" aria-hidden="true" />
         )}
         {copied ? "Copied" : "Copy"}
       </button>
@@ -576,25 +582,34 @@ export function AccountWizard() {
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px]" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[min(52rem,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none">
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-1/2 z-50 flex max-h-[90dvh] w-[min(52rem,96vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none"
+        >
           {/* Header */}
-          <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface px-5">
+          <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface px-4 sm:px-5">
             <div className="flex items-center gap-2">
-              <Mail className="h-4 w-4 text-fg" />
+              <Mail className="h-4 w-4 text-fg" aria-hidden="true" />
               <Dialog.Title className="text-sm font-semibold tracking-tight text-fg">
                 Add Email Account
               </Dialog.Title>
             </div>
-            <Dialog.Close className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg">
-              <X className="h-4 w-4" />
+            <Dialog.Close
+              aria-label="Close add account dialog"
+              className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
             </Dialog.Close>
           </div>
 
           {/* Body: Provider selector sidebar + Active setup panel */}
           <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
             {/* Provider List */}
-            <aside className="shrink-0 border-b border-border bg-surface/50 p-2.5 sm:w-52 sm:overflow-y-auto sm:border-b-0 sm:border-r">
-              <div className="mb-1.5 hidden px-2 text-[0.68rem] font-medium uppercase tracking-wider text-fg-muted sm:block">
+            <aside
+              aria-label="Email providers"
+              className="shrink-0 border-b border-border bg-surface/50 p-2.5 sm:w-52 sm:overflow-y-auto sm:border-b-0 sm:border-r"
+            >
+              <div className="mb-1.5 hidden px-2 text-xs font-medium uppercase tracking-wider text-fg-muted sm:block">
                 Providers
               </div>
               <div className="flex gap-1.5 overflow-x-auto sm:flex-col sm:gap-1">
@@ -604,6 +619,7 @@ export function AccountWizard() {
                     <button
                       key={p.id}
                       type="button"
+                      aria-current={active ? "true" : undefined}
                       onClick={() => selectProvider(p.id)}
                       className={`flex shrink-0 items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors sm:w-full ${
                         active
@@ -612,7 +628,8 @@ export function AccountWizard() {
                       }`}
                     >
                       <span
-                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-mono text-[0.7rem] font-bold ${
+                        aria-hidden="true"
+                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border font-mono text-xs font-bold ${
                           active
                             ? "border-border-strong bg-bg text-fg"
                             : "border-border bg-bg/60 text-fg-muted"
@@ -624,7 +641,7 @@ export function AccountWizard() {
                         <div className="truncate text-xs font-medium leading-tight">
                           {p.name}
                         </div>
-                        <div className="hidden truncate text-[0.65rem] text-fg-muted sm:block">
+                        <div className="hidden truncate text-xs text-fg-muted sm:block">
                           {p.protocol}
                         </div>
                       </div>
@@ -635,24 +652,27 @@ export function AccountWizard() {
             </aside>
 
             {/* Setup Panel */}
-            <div className="flex-1 overflow-y-auto p-5">
+            <div className="flex-1 overflow-y-auto p-3.5 sm:p-5">
               <div className="rounded-lg border border-border-strong bg-surface p-4 space-y-4">
                 {/* Panel Header */}
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-bg font-mono text-xs font-bold text-fg">
+                    <div
+                      aria-hidden="true"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-bg font-mono text-xs font-bold text-fg"
+                    >
                       {activeMeta.badge}
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
-                        <h2 className="text-xs font-semibold text-fg">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-semibold text-fg">
                           {activeMeta.name}
                         </h2>
-                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[0.65rem] text-emerald-600 dark:text-emerald-400">
+                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-xs text-emerald-600 dark:text-emerald-400">
                           {activeMeta.protocol}
                         </span>
                       </div>
-                      <p className="text-[0.72rem] text-fg-muted">
+                      <p className="text-xs text-fg-muted">
                         {activeMeta.subtitle}
                       </p>
                     </div>
@@ -664,7 +684,7 @@ export function AccountWizard() {
                       <button
                         type="button"
                         onClick={() => setEditingOAuthFor("zoho")}
-                        className="text-[0.72rem] text-fg-muted underline underline-offset-2 hover:text-fg"
+                        className="text-xs text-fg-muted underline underline-offset-2 hover:text-fg"
                       >
                         Edit OAuth keys
                       </button>
@@ -676,7 +696,7 @@ export function AccountWizard() {
                       <button
                         type="button"
                         onClick={() => setEditingOAuthFor("google")}
-                        className="text-[0.72rem] text-fg-muted underline underline-offset-2 hover:text-fg"
+                        className="text-xs text-fg-muted underline underline-offset-2 hover:text-fg"
                       >
                         Edit OAuth keys
                       </button>
@@ -688,7 +708,7 @@ export function AccountWizard() {
                       <button
                         type="button"
                         onClick={() => setEditingOAuthFor("microsoft365")}
-                        className="text-[0.72rem] text-fg-muted underline underline-offset-2 hover:text-fg"
+                        className="text-xs text-fg-muted underline underline-offset-2 hover:text-fg"
                       >
                         Edit OAuth keys
                       </button>
@@ -709,7 +729,7 @@ export function AccountWizard() {
                           <KeyRound className="h-3.5 w-3.5 text-accent" />
                           Step 1: One-time Zoho API Console setup
                         </div>
-                        <ol className="list-decimal space-y-1.5 pl-4 text-[0.72rem] text-fg-muted">
+                        <ol className="list-decimal space-y-1.5 pl-4 text-xs text-fg-muted">
                           <li>
                             Open{" "}
                             <span className="font-mono text-fg">
@@ -737,17 +757,19 @@ export function AccountWizard() {
                         <div className="grid gap-2.5 pt-1 sm:grid-cols-2">
                           <input
                             type="text"
+                            aria-label="Zoho Client ID"
                             value={clientId}
                             onChange={(e) => setClientId(e.target.value)}
                             placeholder="Zoho Client ID (1000.XXXX...)"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                           <input
                             type="password"
+                            aria-label="Zoho Client Secret"
                             value={clientSecret}
                             onChange={(e) => setClientSecret(e.target.value)}
                             placeholder="Zoho Client Secret"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                         </div>
 
@@ -788,7 +810,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="flex items-center gap-1 text-[0.72rem] text-fg-muted">
+                        <span className="flex items-center gap-1 text-xs text-fg-muted">
                           <Globe className="h-3 w-3" />
                           Zoho Data Center
                         </span>
@@ -809,11 +831,11 @@ export function AccountWizard() {
                     </div>
 
                     <details className="rounded-md border border-border bg-bg px-3 py-2">
-                      <summary className="cursor-pointer text-[0.72rem] text-fg-muted hover:text-fg">
+                      <summary className="cursor-pointer text-xs text-fg-muted hover:text-fg">
                         Advanced: Self Client grant code (optional fallback)
                       </summary>
                       <div className="mt-2 space-y-1.5">
-                        <p className="text-[0.7rem] text-fg-muted">
+                        <p className="text-xs text-fg-muted">
                           If you generated a one-time grant token in Zoho Self
                           Client, paste it here instead of launching the browser
                           OAuth flow.
@@ -867,7 +889,7 @@ export function AccountWizard() {
                           <KeyRound className="h-3.5 w-3.5 text-accent" />
                           Step 1: One-time Google Cloud OAuth setup
                         </div>
-                        <ol className="list-decimal space-y-1.5 pl-4 text-[0.72rem] text-fg-muted">
+                        <ol className="list-decimal space-y-1.5 pl-4 text-xs text-fg-muted">
                           <li>
                             Open{" "}
                             <span className="font-mono text-fg">
@@ -901,17 +923,19 @@ export function AccountWizard() {
                         <div className="grid gap-2.5 pt-1 sm:grid-cols-2">
                           <input
                             type="text"
+                            aria-label="Google Client ID"
                             value={clientId}
                             onChange={(e) => setClientId(e.target.value)}
                             placeholder="Google Client ID (....apps.googleusercontent.com)"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                           <input
                             type="password"
+                            aria-label="Google Client Secret"
                             value={clientSecret}
                             onChange={(e) => setClientSecret(e.target.value)}
                             placeholder="Google Client Secret"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                         </div>
 
@@ -995,7 +1019,7 @@ export function AccountWizard() {
                           <KeyRound className="h-3.5 w-3.5 text-accent" />
                           Step 1: One-time Entra ID (Azure AD) App setup
                         </div>
-                        <ol className="list-decimal space-y-1.5 pl-4 text-[0.72rem] text-fg-muted">
+                        <ol className="list-decimal space-y-1.5 pl-4 text-xs text-fg-muted">
                           <li>
                             Open{" "}
                             <span className="font-mono text-fg">
@@ -1028,17 +1052,19 @@ export function AccountWizard() {
                         <div className="grid gap-2.5 pt-1 sm:grid-cols-2">
                           <input
                             type="text"
+                            aria-label="Microsoft Application Client ID"
                             value={clientId}
                             onChange={(e) => setClientId(e.target.value)}
                             placeholder="Application (Client) ID"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                           <input
                             type="password"
+                            aria-label="Microsoft Client Secret"
                             value={clientSecret}
                             onChange={(e) => setClientSecret(e.target.value)}
                             placeholder="Client Secret Value"
-                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                           />
                         </div>
 
@@ -1079,7 +1105,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="flex items-center gap-1 text-[0.72rem] text-fg-muted">
+                        <span className="flex items-center gap-1 text-xs text-fg-muted">
                           <Building2 className="h-3 w-3" />
                           Tenant (optional)
                         </span>
@@ -1090,7 +1116,7 @@ export function AccountWizard() {
                           placeholder="common"
                           className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
                         />
-                        <span className="block text-[0.68rem] text-fg-muted">
+                        <span className="block text-xs text-fg-muted">
                           Use <code className="font-mono text-fg">common</code>{" "}
                           for personal & org accounts, or enter a tenant ID.
                         </span>
@@ -1127,7 +1153,7 @@ export function AccountWizard() {
                 {/* ── YAHOO MAIL ── */}
                 {selectedProvider === "yahoo" && (
                   <form onSubmit={handleConnectYahoo} className="space-y-4">
-                    <div className="rounded-md border border-border bg-bg px-3 py-2 text-[0.72rem] text-fg-muted">
+                    <div className="rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-muted">
                       Generate a one-time App Password in{" "}
                       <span className="font-mono text-fg">
                         Yahoo Account Security → Generate app password
@@ -1137,7 +1163,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Yahoo Email
                         </span>
                         <input
@@ -1150,7 +1176,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Yahoo App Password
                         </span>
                         <input
@@ -1166,7 +1192,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Display Name (optional)
                         </span>
                         <input
@@ -1181,7 +1207,7 @@ export function AccountWizard() {
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                      <span className="font-mono text-[0.68rem] text-fg-muted">
+                      <span className="font-mono text-xs text-fg-muted">
                         imap.mail.yahoo.com:993 · smtp.mail.yahoo.com:465 (TLS)
                       </span>
                       <button
@@ -1205,7 +1231,7 @@ export function AccountWizard() {
                 {/* ── PROTON MAIL BRIDGE ── */}
                 {selectedProvider === "proton_bridge" && (
                   <form onSubmit={handleConnectProton} className="space-y-4">
-                    <div className="flex items-start gap-2 rounded-md border border-border bg-bg px-3 py-2 text-[0.72rem] text-fg-muted">
+                    <div className="flex items-start gap-2 rounded-md border border-border bg-bg px-3 py-2 text-xs text-fg-muted">
                       <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
                       <span>
                         Make sure <strong className="text-fg">Proton Mail Bridge</strong>{" "}
@@ -1217,7 +1243,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Proton Email
                         </span>
                         <input
@@ -1230,7 +1256,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Bridge Password
                         </span>
                         <input
@@ -1246,7 +1272,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-3">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Bridge Host
                         </span>
                         <input
@@ -1257,7 +1283,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           IMAP Port (STARTTLS)
                         </span>
                         <input
@@ -1268,7 +1294,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           SMTP Port (STARTTLS)
                         </span>
                         <input
@@ -1282,7 +1308,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Display Name (optional)
                         </span>
                         <input
@@ -1323,7 +1349,7 @@ export function AccountWizard() {
                   >
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Email Address
                         </span>
                         <input
@@ -1336,7 +1362,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Display Name (optional)
                         </span>
                         <input
@@ -1351,7 +1377,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Username (defaults to email)
                         </span>
                         <input
@@ -1363,7 +1389,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Password
                         </span>
                         <input
@@ -1379,7 +1405,7 @@ export function AccountWizard() {
 
                     {/* IMAP Server */}
                     <div className="space-y-2 rounded-md border border-border bg-bg p-3">
-                      <div className="flex items-center gap-1.5 text-[0.72rem] font-medium text-fg">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-fg">
                         <Server className="h-3 w-3 text-fg-muted" />
                         Incoming (IMAP)
                       </div>
@@ -1387,25 +1413,28 @@ export function AccountWizard() {
                         <input
                           type="text"
                           required
+                          aria-label="IMAP host"
                           value={imapHost}
                           onChange={(e) => setImapHost(e.target.value)}
                           placeholder="imap.example.com"
-                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                         />
                         <input
                           type="number"
                           required
+                          aria-label="IMAP port"
                           value={imapPort}
                           onChange={(e) => setImapPort(e.target.value)}
                           placeholder="993"
-                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent"
                         />
                         <select
+                          aria-label="IMAP TLS mode"
                           value={imapTls}
                           onChange={(e) =>
                             setImapTls(e.target.value as TlsMode)
                           }
-                          className="rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-fg focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-fg focus:border-accent"
                         >
                           <option value="implicit">Implicit TLS</option>
                           <option value="starttls">STARTTLS</option>
@@ -1416,33 +1445,36 @@ export function AccountWizard() {
 
                     {/* SMTP Server */}
                     <div className="space-y-2 rounded-md border border-border bg-bg p-3">
-                      <div className="flex items-center gap-1.5 text-[0.72rem] font-medium text-fg">
-                        <Server className="h-3 w-3 text-fg-muted" />
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-fg">
+                        <Server className="h-3 w-3 text-fg-muted" aria-hidden="true" />
                         Outgoing (SMTP)
                       </div>
                       <div className="grid gap-2.5 sm:grid-cols-[1fr_5.5rem_7.5rem]">
                         <input
                           type="text"
                           required
+                          aria-label="SMTP host"
                           value={smtpHost}
                           onChange={(e) => setSmtpHost(e.target.value)}
                           placeholder="smtp.example.com"
-                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/80 focus:border-accent"
                         />
                         <input
                           type="number"
                           required
+                          aria-label="SMTP port"
                           value={smtpPort}
                           onChange={(e) => setSmtpPort(e.target.value)}
                           placeholder="465"
-                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent"
                         />
                         <select
+                          aria-label="SMTP TLS mode"
                           value={smtpTls}
                           onChange={(e) =>
                             setSmtpTls(e.target.value as TlsMode)
                           }
-                          className="rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-fg focus:border-accent focus:outline-none"
+                          className="rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-fg focus:border-accent"
                         >
                           <option value="implicit">Implicit TLS</option>
                           <option value="starttls">STARTTLS</option>
@@ -1483,7 +1515,7 @@ export function AccountWizard() {
                 {selectedProvider === "exchange_ews" && (
                   <form onSubmit={handleConnectEws} className="space-y-4">
                     <label className="block space-y-1">
-                      <span className="text-[0.72rem] text-fg-muted">
+                      <span className="text-xs text-fg-muted">
                         EWS Endpoint URL
                       </span>
                       <input
@@ -1498,7 +1530,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Email Address
                         </span>
                         <input
@@ -1511,7 +1543,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Display Name (optional)
                         </span>
                         <input
@@ -1526,7 +1558,7 @@ export function AccountWizard() {
 
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Username (DOMAIN\user or email)
                         </span>
                         <input
@@ -1538,7 +1570,7 @@ export function AccountWizard() {
                         />
                       </label>
                       <label className="space-y-1">
-                        <span className="text-[0.72rem] text-fg-muted">
+                        <span className="text-xs text-fg-muted">
                           Password
                         </span>
                         <input

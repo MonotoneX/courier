@@ -71,10 +71,14 @@ function UndoSendBanner() {
   };
 
   return (
-    <div className="flex min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3.5 text-sm shadow-2xl">
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex w-full sm:w-auto sm:min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3 text-sm shadow-2xl"
+    >
       <span className="text-fg">
         Sending message in{" "}
-        <span className="font-mono font-semibold text-accent">
+        <span className="font-mono font-semibold tabular-nums text-accent">
           {secondsLeft}s
         </span>
         ...
@@ -82,9 +86,9 @@ function UndoSendBanner() {
       <button
         type="button"
         onClick={handleUndo}
-        className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg hover:opacity-90"
+        className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg transition-opacity hover:opacity-90"
       >
-        <RotateCcw className="h-3.5 w-3.5" />
+        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
         Undo
       </button>
     </div>
@@ -114,20 +118,22 @@ function UndoActionBanners() {
         return (
           <div
             key={action.id}
-            className="flex min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3.5 text-sm shadow-2xl"
+            role="status"
+            aria-live="polite"
+            className="flex w-full sm:w-auto sm:min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3 text-sm shadow-2xl"
           >
             <div className="flex items-center gap-2 text-fg">
               <span>{action.label}</span>
-              <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold text-accent">
+              <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-accent">
                 {remaining}s
               </span>
             </div>
             <button
               type="button"
               onClick={() => cancelUndoAction(action.id)}
-              className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg hover:opacity-90"
+              className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg transition-opacity hover:opacity-90"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               Undo
             </button>
           </div>
@@ -195,6 +201,12 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const store = useUiStore.getState();
 
+      if (e.key === "Escape" && store.mobileSidebarOpen) {
+        e.preventDefault();
+        store.setMobileSidebarOpen(false);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         store.setCommandPaletteOpen(!store.commandPaletteOpen);
@@ -241,13 +253,20 @@ export function App() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-bg text-fg">
+    <div className="flex h-dvh w-dvw overflow-hidden bg-bg text-fg">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[60] focus:rounded-md focus:bg-fg focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-bg focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
+
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TabBar />
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div id="main-content" className="flex min-h-0 flex-1 overflow-hidden">
           {(activeTabId === "mail" || activeTab?.kind === "mailbox") && (
             <>
               <ThreadList />
@@ -290,29 +309,34 @@ export function App() {
       <AccountWizard />
 
       {/* Bottom-right notification stack */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-2.5">
-        <UndoSendBanner />
-        <UndoActionBanners />
-        {toastMessage && (
-          <div
-            className={`flex min-w-[18rem] max-w-md items-center justify-between gap-4 rounded-xl border px-4 py-3.5 text-sm font-medium shadow-2xl ${
-              toastMessage.tone === "error"
-                ? "border-danger/60 bg-surface text-danger"
-                : toastMessage.tone === "success"
-                  ? "border-emerald-500/50 bg-surface text-fg"
-                  : "border-border-strong bg-surface text-fg"
-            }`}
-          >
-            <span>{toastMessage.text}</span>
-            <button
-              type="button"
-              onClick={clearToast}
-              className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+      <div className="pointer-events-none fixed bottom-3 left-3 right-3 z-50 flex flex-col items-end gap-2.5 sm:bottom-5 sm:left-auto sm:right-5">
+        <div className="pointer-events-auto flex w-full flex-col items-end gap-2.5 sm:w-auto">
+          <UndoSendBanner />
+          <UndoActionBanners />
+          {toastMessage && (
+            <div
+              role={toastMessage.tone === "error" ? "alert" : "status"}
+              aria-live={toastMessage.tone === "error" ? "assertive" : "polite"}
+              className={`flex w-full sm:w-auto sm:min-w-[18rem] max-w-md items-center justify-between gap-4 rounded-xl border px-4 py-3 text-sm font-medium shadow-2xl ${
+                toastMessage.tone === "error"
+                  ? "border-danger/60 bg-surface text-danger"
+                  : toastMessage.tone === "success"
+                    ? "border-emerald-500/50 bg-surface text-fg"
+                    : "border-border-strong bg-surface text-fg"
+              }`}
             >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        )}
+              <span>{toastMessage.text}</span>
+              <button
+                type="button"
+                onClick={clearToast}
+                aria-label="Dismiss notification"
+                className="shrink-0 rounded-md p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

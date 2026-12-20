@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import * as Tooltip from "@radix-ui/react-tooltip";
 import DOMPurify from "dompurify";
 import {
   Archive,
@@ -13,8 +12,6 @@ import {
   Mail,
   MailOpen,
   Paperclip,
-  Search,
-  Sparkles,
   Star,
   Trash2,
   X,
@@ -42,63 +39,6 @@ import {
 } from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
 import type { ThreadSummary } from "@/types/courier";
-
-const SEARCH_OPERATORS: Array<{
-  op: string;
-  desc: string;
-  example: string;
-}> = [
-  {
-    op: "from:",
-    desc: "Filter by sender name or email address",
-    example: "from:alice@example.com",
-  },
-  {
-    op: "to:",
-    desc: "Filter by To or Cc recipient address",
-    example: "to:team@company.com",
-  },
-  {
-    op: "subject:",
-    desc: "Match text inside the email subject line",
-    example: "subject:invoice",
-  },
-  {
-    op: "is:unread",
-    desc: "Show only unread conversations",
-    example: "is:unread",
-  },
-  {
-    op: "is:starred",
-    desc: "Show only starred conversations",
-    example: "is:starred",
-  },
-  {
-    op: "has:attachment",
-    desc: "Show only emails that include attachments",
-    example: "has:attachment",
-  },
-  {
-    op: "filename:",
-    desc: "Match attachment file names or extensions",
-    example: "filename:pdf",
-  },
-  {
-    op: "after:",
-    desc: "Show emails received on or after a date (YYYY-MM-DD)",
-    example: "after:2026-12-01",
-  },
-  {
-    op: "before:",
-    desc: "Show emails received on or before a date (YYYY-MM-DD)",
-    example: "before:2026-12-31",
-  },
-  {
-    op: "in:",
-    desc: "Limit results to a specific folder name or role",
-    example: "in:sent",
-  },
-];
 
 function sanitizeHighlight(html: string): string {
   return DOMPurify.sanitize(html, {
@@ -144,16 +84,12 @@ export function ThreadList() {
   const selectAllThreads = useUiStore((s) => s.selectAllThreads);
   const clearSelection = useUiStore((s) => s.clearSelection);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
-  const setSearchText = useUiStore((s) => s.setSearchText);
-  const toggleFuzzySearch = useUiStore((s) => s.toggleFuzzySearch);
   const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
   const showToast = useUiStore((s) => s.showToast);
   const queryClient = useQueryClient();
 
-  const [searchFocused, setSearchFocused] = useState(false);
   const [localLimit, setLocalLimit] = useState(100);
   const [reachedRemoteEnd, setReachedRemoteEnd] = useState(false);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
@@ -400,12 +336,6 @@ export function ThreadList() {
 
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      if (e.key === "/") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        return;
-      }
-
       if (threads.length === 0) return;
 
       const currentIndex = selectedThread
@@ -549,15 +479,18 @@ export function ThreadList() {
     runBulkUnread,
   ]);
 
-  const insertOperator = (op: string) => {
-    const trimmed = searchText.trimEnd();
-    const next = trimmed ? `${trimmed} ${op}` : op;
-    setSearchText(next);
-    searchInputRef.current?.focus();
-  };
+  const hideOnMobile = Boolean(selectedThread) || isMultiSelecting;
+  const activeFilterAcc = !selectedAccountId
+    ? (accounts.find((a) => a.id === unifiedFilterAccountId) ?? null)
+    : null;
 
   return (
-    <section className="flex h-full w-[22rem] xl:w-[25rem] shrink-0 flex-col border-r border-border bg-bg">
+    <section
+      aria-label={headerTitle}
+      className={`${
+        hideOnMobile ? "hidden md:flex" : "flex"
+      } h-full w-full shrink-0 flex-col bg-bg md:w-[19rem] md:border-r md:border-border lg:w-[21rem] xl:w-[24rem]`}
+    >
       {/* Header / Contextual Bulk Action Bar */}
       {isMultiSelecting ? (
         <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-accent/30 bg-accent/10 px-2.5">
@@ -566,11 +499,12 @@ export function ThreadList() {
               type="button"
               onClick={clearSelection}
               title="Clear selection (Esc)"
+              aria-label="Clear selection"
               className="rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
-            <span className="truncate text-xs font-semibold text-fg">
+            <span className="truncate text-xs font-semibold tabular-nums text-fg">
               {selectedThreads.length} selected
             </span>
             {selectedThreads.length < threads.length && (
@@ -578,7 +512,7 @@ export function ThreadList() {
                 type="button"
                 onClick={() => selectAllThreads(orderedThreadRefs)}
                 title="Select all loaded (Ctrl+A)"
-                className="rounded border border-border bg-surface px-1.5 py-0.5 text-[0.7rem] font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+                className="rounded border border-border bg-surface px-1.5 py-0.5 text-xs font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
               >
                 All
               </button>
@@ -590,17 +524,19 @@ export function ThreadList() {
               type="button"
               onClick={() => runBulkArchive(selectedThreads)}
               title="Archive selected (e)"
+              aria-label="Archive selected conversations"
               className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
             >
-              <Archive className="h-3.5 w-3.5" />
+              <Archive className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
             <button
               type="button"
               onClick={() => runBulkTrash(selectedThreads)}
               title="Move selected to Trash (# / Del)"
+              aria-label="Move selected conversations to Trash"
               className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -610,12 +546,17 @@ export function ThreadList() {
                   ? "Mark selected as read (u)"
                   : "Mark selected as unread (u)"
               }
+              aria-label={
+                anySelectedUnread
+                  ? "Mark selected conversations as read"
+                  : "Mark selected conversations as unread"
+              }
               className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
             >
               {anySelectedUnread ? (
-                <MailOpen className="h-3.5 w-3.5" />
+                <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <Mail className="h-3.5 w-3.5" />
+                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
               )}
             </button>
             <button
@@ -626,6 +567,12 @@ export function ThreadList() {
               title={
                 allSelectedStarred ? "Unstar selected (s)" : "Star selected (s)"
               }
+              aria-label={
+                allSelectedStarred
+                  ? "Unstar selected conversations"
+                  : "Star selected conversations"
+              }
+              aria-pressed={allSelectedStarred}
               className={`rounded-md p-1.5 transition-colors hover:bg-surface-2 ${
                 allSelectedStarred
                   ? "text-amber-500 dark:text-amber-400"
@@ -633,6 +580,7 @@ export function ThreadList() {
               }`}
             >
               <Star
+                aria-hidden="true"
                 className={`h-3.5 w-3.5 ${
                   allSelectedStarred ? "fill-amber-400" : ""
                 }`}
@@ -641,115 +589,34 @@ export function ThreadList() {
           </div>
         </div>
       ) : (
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
-          <h2 className="truncate text-sm font-semibold tracking-tight text-fg">
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+          <h2 className="min-w-0 truncate text-sm font-semibold tracking-tight text-fg">
             {headerTitle}
           </h2>
-          <span className="ml-2 shrink-0 font-mono text-xs text-fg-muted">
-            {threads.length}
-          </span>
-        </div>
-      )}
-
-      {/* Search bar */}
-      <div className="shrink-0 border-b border-border p-2.5">
-        <div
-          className={`flex items-center gap-1.5 rounded-md border bg-surface px-2 py-1.5 transition-colors ${
-            searchFocused ? "border-accent" : "border-border"
-          }`}
-        >
-          <Search className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-          <input
-            ref={searchInputRef}
-            type="text"
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
-            placeholder="Search mail (/)"
-            className="min-w-0 flex-1 bg-transparent text-xs text-fg placeholder:text-fg-muted focus:outline-none"
-          />
-          {searchText && (
-            <button
-              type="button"
-              onClick={() => setSearchText("")}
-              className="rounded p-0.5 text-fg-muted hover:text-fg"
-              title="Clear search"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={toggleFuzzySearch}
-            title="Toggle fuzzy search"
-            className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
-              fuzzySearch
-                ? "border-accent/50 bg-accent/15 text-accent"
-                : "border-border bg-bg text-fg-muted hover:border-border-strong hover:text-fg"
-            }`}
-          >
-            <Sparkles className="h-3 w-3" />
-            Fuzzy
-          </button>
-        </div>
-
-        {(searchFocused || isSearching) && (
-          <Tooltip.Provider delayDuration={150}>
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              {SEARCH_OPERATORS.map(({ op, desc, example }) => (
-                <Tooltip.Root key={op}>
-                  <Tooltip.Trigger asChild>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        insertOperator(op);
-                      }}
-                      className="rounded border border-border bg-surface px-2 py-0.5 font-mono text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-                    >
-                      {op}
-                    </button>
-                  </Tooltip.Trigger>
-                  <Tooltip.Portal>
-                    <Tooltip.Content
-                      side="bottom"
-                      align="start"
-                      sideOffset={6}
-                      className="z-50 max-w-xs rounded-lg border border-border-strong bg-surface px-3 py-2 text-xs shadow-xl"
-                    >
-                      <div className="font-semibold text-fg">{op}</div>
-                      <div className="mt-0.5 text-fg-muted">{desc}</div>
-                      <div className="mt-1 font-mono text-[0.72rem] text-accent">
-                        e.g. {example}
-                      </div>
-                      <Tooltip.Arrow className="fill-border-strong" />
-                    </Tooltip.Content>
-                  </Tooltip.Portal>
-                </Tooltip.Root>
-              ))}
-            </div>
-          </Tooltip.Provider>
-        )}
-      </div>
-
-      {/* Unified quick account filter dropdown */}
-      {!selectedAccountId && accounts.length > 1 && (() => {
-        const activeFilterAcc =
-          accounts.find((a) => a.id === unifiedFilterAccountId) ?? null;
-        return (
-          <div className="shrink-0 border-b border-border bg-surface/40 px-2.5 py-2">
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild>
-                <button
-                  type="button"
-                  className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg transition-colors hover:border-border-strong focus:border-accent focus:outline-none"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Compact inline account filter pill for Unified views */}
+            {!selectedAccountId && accounts.length > 1 && (
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    aria-label="Filter mailbox by account"
+                    title={
+                      activeFilterAcc
+                        ? `Filtered to ${activeFilterAcc.displayName || activeFilterAcc.email}`
+                        : `All accounts (${accounts.length})`
+                    }
+                    className={`flex max-w-[9.5rem] items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors ${
+                      activeFilterAcc
+                        ? "border-accent/40 bg-accent/10 text-fg"
+                        : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg"
+                    }`}
+                  >
                     {activeFilterAcc ? (
                       <>
                         <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          aria-hidden="true"
+                          className="h-2 w-2 shrink-0 rounded-full"
                           style={{
                             backgroundColor: activeFilterAcc.color || "#0070f3",
                           }}
@@ -757,76 +624,86 @@ export function ThreadList() {
                         <span className="truncate font-medium">
                           {activeFilterAcc.displayName || activeFilterAcc.email}
                         </span>
-                        <span className="truncate font-mono text-fg-muted">
-                          ({activeFilterAcc.email})
-                        </span>
                       </>
                     ) : (
                       <>
-                        <Filter className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                        <span className="text-fg-muted">
-                          All accounts ({accounts.length})
+                        <Filter
+                          className="h-3 w-3 shrink-0 text-fg-muted"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate tabular-nums">
+                          All ({accounts.length})
                         </span>
                       </>
                     )}
-                  </span>
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  side="bottom"
-                  align="start"
-                  sideOffset={4}
-                  className="z-50 max-h-72 w-[var(--radix-dropdown-menu-trigger-width)] overflow-y-auto rounded-lg border border-border-strong bg-surface p-1 shadow-2xl"
-                >
-                  <DropdownMenu.Item
-                    onSelect={() => setUnifiedFilterAccountId(null)}
-                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-fg outline-none hover:bg-surface-2 focus:bg-surface-2"
+                    <ChevronDown
+                      className="h-3 w-3 shrink-0 opacity-70"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    side="bottom"
+                    align="end"
+                    sideOffset={6}
+                    className="z-50 max-h-72 min-w-[15rem] max-w-[20rem] overflow-y-auto rounded-lg border border-border-strong bg-surface p-1 shadow-2xl"
                   >
-                    <span className="flex items-center gap-2 font-medium">
-                      <Filter className="h-3.5 w-3.5 text-fg-muted" />
-                      All accounts ({accounts.length})
-                    </span>
-                    {unifiedFilterAccountId === null && (
-                      <Check className="h-3.5 w-3.5 text-accent" />
-                    )}
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Separator className="my-1 h-px bg-border" />
-                  {accounts.map((acc) => {
-                    const selected = unifiedFilterAccountId === acc.id;
-                    return (
-                      <DropdownMenu.Item
-                        key={acc.id}
-                        onSelect={() => setUnifiedFilterAccountId(acc.id)}
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs outline-none hover:bg-surface-2 focus:bg-surface-2"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: acc.color || "#0070f3" }}
-                          />
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-fg">
-                              {acc.displayName || acc.email}
-                            </div>
-                            <div className="truncate font-mono text-xs text-fg-muted">
-                              {acc.email}
+                    <DropdownMenu.Item
+                      onSelect={() => setUnifiedFilterAccountId(null)}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-fg outline-none hover:bg-surface-2 focus:bg-surface-2"
+                    >
+                      <span className="flex items-center gap-2 font-medium">
+                        <Filter className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+                        All accounts ({accounts.length})
+                      </span>
+                      {unifiedFilterAccountId === null && (
+                        <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                      )}
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                    {accounts.map((acc) => {
+                      const selected = unifiedFilterAccountId === acc.id;
+                      return (
+                        <DropdownMenu.Item
+                          key={acc.id}
+                          onSelect={() => setUnifiedFilterAccountId(acc.id)}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs outline-none hover:bg-surface-2 focus:bg-surface-2"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: acc.color || "#0070f3" }}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-fg">
+                                {acc.displayName || acc.email}
+                              </div>
+                              <div className="truncate font-mono text-xs text-fg-muted">
+                                {acc.email}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        {selected && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-accent" />
-                        )}
-                      </DropdownMenu.Item>
-                    );
-                  })}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
+                          {selected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                          )}
+                        </DropdownMenu.Item>
+                      );
+                    })}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            )}
+            <span
+              aria-label={`${threads.length} conversations`}
+              className="shrink-0 font-mono text-xs tabular-nums text-fg-muted"
+            >
+              {threads.length}
+            </span>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* Virtualized thread rows */}
       <div
@@ -870,22 +747,22 @@ export function ThreadList() {
             ))}
           </div>
         ) : activeError ? (
-          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-            <Mail className="mb-2 h-6 w-6 text-danger" />
+          <div role="alert" className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <Mail className="mb-2 h-6 w-6 text-danger" aria-hidden="true" />
             <p className="text-xs font-medium text-danger">
               Failed to load messages
             </p>
-            <p className="mt-1 font-mono text-[0.75rem] text-fg-muted break-all">
+            <p className="mt-1 max-w-xs break-words font-mono text-xs leading-relaxed text-fg-muted">
               {String(activeError)}
             </p>
           </div>
         ) : threads.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
-            <Mail className="mb-2 h-6 w-6 text-fg-muted/50" />
-            <p className="text-xs font-medium text-fg">
+            <Mail className="mb-2 h-6 w-6 text-fg-muted/60" aria-hidden="true" />
+            <p className="text-sm font-medium text-fg">
               {isSearching ? "No matching messages" : "All caught up"}
             </p>
-            <p className="mt-1 text-[0.75rem] text-fg-muted">
+            <p className="mt-1 max-w-xs text-xs leading-relaxed text-fg-muted">
               {isSearching
                 ? `Try toggling Fuzzy search or adjusting "${searchText.trim()}"`
                 : "Messages in this mailbox will appear here."}
@@ -1064,16 +941,20 @@ export function ThreadList() {
                     ) : null}
 
                     {/* Row 1: unread dot + sender + count + attachment + date */}
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex h-6 items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         {thread.unread && (
-                          <span
-                            className="h-2 w-2 shrink-0 rounded-full bg-accent"
-                            title="Unread"
-                          />
+                          <>
+                            <span
+                              aria-hidden="true"
+                              className="h-2 w-2 shrink-0 rounded-full bg-accent"
+                              title="Unread"
+                            />
+                            <span className="sr-only">Unread</span>
+                          </>
                         )}
                         <span
-                          className={`truncate text-[0.875rem] leading-snug ${
+                          className={`truncate text-sm leading-snug ${
                             thread.unread
                               ? "font-semibold text-fg"
                               : "font-medium text-fg/90"
@@ -1084,7 +965,10 @@ export function ThreadList() {
                           )}
                         </span>
                         {thread.messageCount > 1 && (
-                          <span className="shrink-0 rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-[0.7rem] leading-none text-fg-muted">
+                          <span
+                            aria-label={`${thread.messageCount} messages`}
+                            className="shrink-0 rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-xs leading-none tabular-nums text-fg-muted"
+                          >
                             {thread.messageCount}
                           </span>
                         )}
@@ -1098,18 +982,21 @@ export function ThreadList() {
                           />
                         )}
                         <span
-                          className={`font-mono text-[0.75rem] tabular-nums text-fg-muted ${
-                            isMultiSelecting ? "" : "group-hover:hidden"
+                          className={`font-mono text-xs tabular-nums text-fg-muted ${
+                            isMultiSelecting
+                              ? ""
+                              : "group-hover:hidden group-focus-within:hidden"
                           }`}
                         >
                           {formatShortDate(thread.lastMessageAt)}
                         </span>
-                        {/* Quick hover actions (hidden while multi-selecting) */}
+                        {/* Quick hover/focus actions (hidden while multi-selecting) */}
                         {!isMultiSelecting && (
-                        <div className="hidden items-center gap-0.5 group-hover:flex">
+                        <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
                           <button
                             type="button"
                             title="Archive (e)"
+                            aria-label="Archive conversation"
                             onClick={(e) => {
                               e.stopPropagation();
                               const target = {
@@ -1127,13 +1014,14 @@ export function ThreadList() {
                                 setSelectedThread(null);
                               }
                             }}
-                            className="rounded p-0.5 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
                           >
-                            <Archive className="h-3.5 w-3.5" />
+                            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
                             title="Trash (#)"
+                            aria-label="Move conversation to Trash"
                             onClick={(e) => {
                               e.stopPropagation();
                               const target = {
@@ -1151,14 +1039,19 @@ export function ThreadList() {
                                 setSelectedThread(null);
                               }
                             }}
-                            className="rounded p-0.5 text-fg-muted hover:bg-surface-2 hover:text-danger"
+                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-danger"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
                             title={
                               thread.unread ? "Mark read (u)" : "Mark unread (u)"
+                            }
+                            aria-label={
+                              thread.unread
+                                ? "Mark conversation as read"
+                                : "Mark conversation as unread"
                             }
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1168,12 +1061,12 @@ export function ThreadList() {
                                 unread: !thread.unread,
                               });
                             }}
-                            className="rounded p-0.5 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
                           >
                             {thread.unread ? (
-                              <MailOpen className="h-3.5 w-3.5" />
+                              <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
                             ) : (
-                              <Mail className="h-3.5 w-3.5" />
+                              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                             )}
                           </button>
                         </div>
@@ -1184,7 +1077,7 @@ export function ThreadList() {
                     {/* Row 2: subject + star */}
                     <div className="flex items-center justify-between gap-2">
                       <span
-                        className={`truncate text-[0.85rem] leading-snug ${
+                        className={`truncate text-xs leading-snug ${
                           thread.unread
                             ? "font-semibold text-fg"
                             : "font-medium text-fg/85"
@@ -1203,13 +1096,20 @@ export function ThreadList() {
                           });
                         }}
                         title={thread.starred ? "Unstar (s)" : "Star (s)"}
+                        aria-label={
+                          thread.starred
+                            ? "Unstar conversation"
+                            : "Star conversation"
+                        }
+                        aria-pressed={thread.starred}
                         className={`shrink-0 rounded p-0.5 transition-colors ${
                           thread.starred
                             ? "text-amber-500 dark:text-amber-400"
-                            : "text-fg-muted/40 hover:text-fg-muted"
+                            : "text-fg-muted/70 hover:text-fg"
                         }`}
                       >
                         <Star
+                          aria-hidden="true"
                           className={`h-3.5 w-3.5 ${
                             thread.starred ? "fill-amber-400" : ""
                           }`}
@@ -1219,7 +1119,7 @@ export function ThreadList() {
 
                     {/* Row 3: snippet or FTS5 highlight */}
                     {settings.density !== "compact" && (
-                      <div className="courier-snippet truncate text-[0.8rem] leading-snug text-fg-muted">
+                      <div className="courier-snippet truncate text-xs leading-normal text-fg-muted">
                         {thread.highlight ? (
                           <span
                             dangerouslySetInnerHTML={{
@@ -1248,7 +1148,7 @@ export function ThreadList() {
                     Loading older emails…
                   </span>
                 ) : reachedRemoteEnd ? (
-                  <span className="text-[0.75rem] text-fg-muted/70">
+                  <span className="text-xs text-fg-muted">
                     End of mailbox
                   </span>
                 ) : (

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import {
   Archive,
+  ArrowLeft,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -302,6 +303,8 @@ export function ThreadView({
     : (overrideThread ?? storeSelectedThread);
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
   const clearSelection = useUiStore((s) => s.clearSelection);
+  const activeTabId = useUiStore((s) => s.activeTabId);
+  const closeTab = useUiStore((s) => s.closeTab);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
@@ -366,6 +369,51 @@ export function ThreadView({
 
   const isDarkTheme = useIsDarkTheme(settings.theme);
 
+  const handleCloseThread = () => {
+    if (overrideThread) {
+      closeTab(activeTabId);
+    } else {
+      setSelectedThread(null);
+    }
+  };
+
+  // Close open email on Escape when no input, modal, or multi-selection is active
+  useEffect(() => {
+    if (!selectedThread) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const el = document.activeElement;
+      if (el instanceof HTMLElement) {
+        const tag = el.tagName.toLowerCase();
+        if (
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select" ||
+          el.isContentEditable
+        ) {
+          return;
+        }
+      }
+      const store = useUiStore.getState();
+      if (
+        store.commandPaletteOpen ||
+        store.accountWizardOpen ||
+        store.mobileSidebarOpen ||
+        previewData
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (overrideThread) {
+        store.closeTab(store.activeTabId);
+      } else {
+        store.setSelectedThread(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedThread, overrideThread, previewData]);
+
   // Clear per-message overrides whenever the global theme or email dark-mode preference changes
   useEffect(() => {
     setForceDarkMap({});
@@ -413,14 +461,17 @@ export function ThreadView({
     };
 
     return (
-      <main className="flex flex-1 flex-col items-center justify-center bg-bg p-8 text-center">
-        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-accent">
+      <main className="flex flex-1 flex-col items-center justify-center bg-bg p-6 sm:p-8 text-center">
+        <div
+          aria-hidden="true"
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-accent"
+        >
           <CheckSquare className="h-5 w-5" />
         </div>
-        <h3 className="mt-4 text-sm font-semibold text-fg">
+        <h2 className="mt-4 text-sm font-semibold tabular-nums text-fg">
           {count} conversations selected
-        </h3>
-        <p className="mt-1 max-w-sm text-xs text-fg-muted">
+        </h2>
+        <p className="mt-1 max-w-sm text-xs leading-relaxed text-fg-muted">
           Choose a bulk action below, or press a shortcut to apply it to all
           selected conversations.
         </p>
@@ -431,9 +482,9 @@ export function ThreadView({
             onClick={() => handleBulkUndo("archive")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
           >
-            <Archive className="h-3.5 w-3.5 text-fg-muted" />
+            <Archive className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             Archive
-            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-[0.65rem] text-fg-muted">
+            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-xs leading-none text-fg-muted">
               e
             </kbd>
           </button>
@@ -443,9 +494,9 @@ export function ThreadView({
             onClick={() => handleBulkUndo("trash")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger/50 hover:bg-danger/10"
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             Trash
-            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-[0.65rem] text-fg-muted">
+            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-xs leading-none text-fg-muted">
               #
             </kbd>
           </button>
@@ -455,7 +506,7 @@ export function ThreadView({
             onClick={() => handleBulkDirect("mark_read")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
           >
-            <MailOpen className="h-3.5 w-3.5 text-fg-muted" />
+            <MailOpen className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             Mark read
           </button>
 
@@ -464,7 +515,7 @@ export function ThreadView({
             onClick={() => handleBulkDirect("mark_unread")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
           >
-            <Mail className="h-3.5 w-3.5 text-fg-muted" />
+            <Mail className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             Mark unread
           </button>
 
@@ -473,7 +524,7 @@ export function ThreadView({
             onClick={() => handleBulkDirect("star")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
           >
-            <Star className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+            <Star className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" aria-hidden="true" />
             Star
           </button>
 
@@ -482,7 +533,7 @@ export function ThreadView({
             onClick={() => handleBulkDirect("unstar")}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
           >
-            <Star className="h-3.5 w-3.5 text-fg-muted" />
+            <Star className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             Unstar
           </button>
         </div>
@@ -490,33 +541,33 @@ export function ThreadView({
         <button
           type="button"
           onClick={clearSelection}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs text-fg-muted transition-colors hover:bg-surface hover:text-fg"
+          className="mt-4 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-fg-muted transition-colors hover:bg-surface hover:text-fg"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
           Clear selection
         </button>
 
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-3 text-[0.7rem] text-fg-muted">
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3 text-xs text-fg-muted">
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Ctrl+Click
             </kbd>{" "}
             toggle
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Shift+Click
             </kbd>{" "}
             range
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Ctrl+A
             </kbd>{" "}
             select all
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Esc
             </kbd>{" "}
             clear
@@ -528,41 +579,44 @@ export function ThreadView({
 
   if (!selectedThread) {
     return (
-      <main className="flex flex-1 flex-col items-center justify-center bg-bg p-8 text-center">
-        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-fg-muted">
+      <main className="hidden flex-1 flex-col items-center justify-center bg-bg p-8 text-center md:flex">
+        <div
+          aria-hidden="true"
+          className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-surface text-fg-muted"
+        >
           <Mail className="h-5 w-5" />
         </div>
-        <h3 className="mt-4 text-sm font-medium text-fg">
+        <h2 className="mt-4 text-sm font-medium text-fg">
           Select a conversation
-        </h3>
-        <p className="mt-1 max-w-xs text-xs text-fg-muted">
+        </h2>
+        <p className="mt-1 max-w-xs text-xs leading-relaxed text-fg-muted">
           Choose a thread from the list to read it, or press{" "}
-          <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-[0.7rem] text-fg">
+          <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-xs text-fg">
             C
           </kbd>{" "}
           to compose a new message.
         </p>
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-3 text-[0.7rem] text-fg-muted">
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-3 text-xs text-fg-muted">
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               j / k
             </kbd>{" "}
             navigate
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Ctrl / Shift+Click
             </kbd>{" "}
             multi-select
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               e
             </kbd>{" "}
             archive
           </span>
           <span>
-            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+            <kbd className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
               Ctrl+K
             </kbd>{" "}
             commands
@@ -684,13 +738,26 @@ export function ThreadView({
   return (
     <main className="flex h-full min-w-0 flex-1 flex-col bg-bg">
       {/* Top action bar */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4">
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-[1.05rem] font-semibold tracking-tight text-fg">
+          {!overrideThread && (
+            <button
+              type="button"
+              onClick={() => setSelectedThread(null)}
+              aria-label="Back to thread list"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg md:hidden"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+          <h1 className="truncate text-base font-semibold tracking-tight text-fg">
             {decodeHtmlEntities(threadSubject)}
           </h1>
           {messages.length > 1 && (
-            <span className="shrink-0 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-xs text-fg-muted">
+            <span
+              aria-label={`${messages.length} messages in thread`}
+              className="shrink-0 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-xs tabular-nums text-fg-muted"
+            >
               {messages.length}
             </span>
           )}
@@ -708,9 +775,10 @@ export function ThreadView({
                 })
               }
               title="Open conversation in new tab"
-              className="rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              aria-label="Open conversation in new tab"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
             >
-              <ExternalLink className="h-3.5 w-3.5" />
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
           {latestMessage && (
@@ -719,28 +787,31 @@ export function ThreadView({
                 type="button"
                 onClick={() => startReply("reply", latestMessage)}
                 title="Reply to latest message"
+                aria-label="Reply to latest message"
                 className="flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
               >
-                <Reply className="h-3.5 w-3.5" />
+                <Reply className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Reply</span>
               </button>
               <button
                 type="button"
                 onClick={() => startReply("replyAll", latestMessage)}
                 title="Reply All to latest message"
+                aria-label="Reply All to latest message"
                 className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg"
               >
-                <ReplyAll className="h-3.5 w-3.5" />
+                <ReplyAll className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
               <button
                 type="button"
                 onClick={() => startReply("forward", latestMessage)}
                 title="Forward latest message"
+                aria-label="Forward latest message"
                 className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg"
               >
-                <Forward className="h-3.5 w-3.5" />
+                <Forward className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
-              <div className="mx-1 h-4 w-px bg-border" />
+              <div className="mx-0.5 h-4 w-px bg-border sm:mx-1" aria-hidden="true" />
             </>
           )}
 
@@ -761,9 +832,10 @@ export function ThreadView({
               setSelectedThread(null);
             }}
             title="Archive (e)"
+            aria-label="Archive conversation"
             className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
           >
-            <Archive className="h-3.5 w-3.5" />
+            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
 
           <button
@@ -783,9 +855,10 @@ export function ThreadView({
               setSelectedThread(null);
             }}
             title="Trash (#)"
+            aria-label="Move conversation to Trash"
             className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
 
           <button
@@ -797,11 +870,16 @@ export function ThreadView({
               })
             }
             title={anyStarred ? "Unstar (s)" : "Star (s)"}
+            aria-label={anyStarred ? "Unstar conversation" : "Star conversation"}
+            aria-pressed={anyStarred}
             className={`rounded-md p-1.5 transition-colors hover:bg-surface-2 ${
               anyStarred ? "text-amber-500 dark:text-amber-400" : "text-fg-muted hover:text-fg"
             }`}
           >
-            <Star className={`h-3.5 w-3.5 ${anyStarred ? "fill-amber-400" : ""}`} />
+            <Star
+              aria-hidden="true"
+              className={`h-3.5 w-3.5 ${anyStarred ? "fill-amber-400" : ""}`}
+            />
           </button>
 
           <button
@@ -813,19 +891,32 @@ export function ThreadView({
               })
             }
             title={anyUnread ? "Mark Read (u)" : "Mark Unread (u)"}
+            aria-label={anyUnread ? "Mark conversation as read" : "Mark conversation as unread"}
             className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
           >
             {anyUnread ? (
-              <MailOpen className="h-3.5 w-3.5" />
+              <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
-              <Mail className="h-3.5 w-3.5" />
+              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
             )}
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-border sm:mx-1" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={handleCloseThread}
+            title="Close conversation (Esc)"
+            aria-label="Close conversation"
+            className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       </div>
 
       {/* Messages stack */}
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3 sm:px-5 sm:py-4">
         {messagesQuery.isLoading ? (
           <div className="space-y-3">
             <div className="h-20 animate-pulse rounded-lg border border-border bg-surface" />
@@ -881,6 +972,7 @@ export function ThreadView({
                 <div
                   role="button"
                   tabIndex={0}
+                  aria-expanded={isExpanded}
                   onClick={() =>
                     setExpandedMap((prev) => ({
                       ...prev,
@@ -896,53 +988,56 @@ export function ThreadView({
                       }));
                     }
                   }}
-                  className="flex cursor-pointer items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-surface"
+                  className="flex cursor-pointer flex-wrap items-start justify-between gap-3 px-3 py-3 transition-colors hover:bg-surface sm:flex-nowrap sm:px-4 sm:py-3.5"
                 >
-                  <div className="flex min-w-0 items-start gap-3">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-xs font-semibold text-fg">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <div
+                      aria-hidden="true"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-xs font-semibold text-fg"
+                    >
                       {getInitials(cleanSenderName, cleanSenderEmail)}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="text-[0.92rem] font-semibold text-fg">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-sm font-semibold text-fg">
                           {cleanSenderName}
                         </span>
                         {cleanSenderEmail && (
-                          <span className="truncate font-mono text-[0.78rem] text-fg-muted">
+                          <span className="truncate font-mono text-xs text-fg-muted">
                             &lt;{cleanSenderEmail}&gt;
                           </span>
                         )}
                       </div>
                       {isExpanded ? (
-                        <div className="mt-1 space-y-0.5 text-[0.8rem] text-fg-muted">
+                        <div className="mt-1 space-y-0.5 text-xs leading-relaxed text-fg-muted">
                           {cleanTo && (
                             <div className="truncate">
-                              <span className="text-fg-muted/75">To: </span>
+                              <span className="text-fg-muted/80">To: </span>
                               {cleanTo}
                             </div>
                           )}
                           {cleanCc && (
                             <div className="truncate">
-                              <span className="text-fg-muted/75">Cc: </span>
+                              <span className="text-fg-muted/80">Cc: </span>
                               {cleanCc}
                             </div>
                           )}
                         </div>
                       ) : (
-                        <p className="mt-0.5 truncate text-[0.82rem] text-fg-muted">
+                        <p className="mt-0.5 truncate text-xs text-fg-muted">
                           {cleanSnippet}
                         </p>
                       )}
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:gap-2">
                     {(msg.hasAttachments || visibleAttachments.length > 0) && (
                       <span
-                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 dark:bg-sky-500/15 px-2 py-0.5 text-[0.72rem] font-medium text-sky-600 dark:text-sky-400"
+                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 dark:bg-sky-500/15 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 dark:text-sky-400"
                         title="This message contains attachments"
                       >
-                        <Paperclip className="h-3 w-3 shrink-0" />
+                        <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />
                         <span>
                           {visibleAttachments.length > 0
                             ? visibleAttachments.length
@@ -951,7 +1046,7 @@ export function ThreadView({
                       </span>
                     )}
                     <span
-                      className="font-mono text-[0.76rem] tabular-nums text-fg-muted"
+                      className="font-mono text-xs tabular-nums text-fg-muted"
                       title={formatFullDate(msg.receivedAt)}
                     >
                       {isExpanded
@@ -973,12 +1068,18 @@ export function ThreadView({
                             ? "View original light email"
                             : "View email in dark mode"
                         }
+                        aria-label={
+                          renderDark
+                            ? "View original light email"
+                            : "View email in dark mode"
+                        }
+                        aria-pressed={renderDark}
                         className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                       >
                         {renderDark ? (
-                          <Sun className="h-3.5 w-3.5" />
+                          <Sun className="h-3.5 w-3.5" aria-hidden="true" />
                         ) : (
-                          <Moon className="h-3.5 w-3.5" />
+                          <Moon className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                       </button>
                     )}
@@ -991,9 +1092,10 @@ export function ThreadView({
                             startReply("reply", msg);
                           }}
                           title="Reply to this message"
+                          aria-label="Reply to this message"
                           className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                         >
-                          <Reply className="h-3.5 w-3.5" />
+                          <Reply className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
@@ -1002,9 +1104,10 @@ export function ThreadView({
                             startReply("replyAll", msg);
                           }}
                           title="Reply All to this message"
+                          aria-label="Reply All to this message"
                           className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                         >
-                          <ReplyAll className="h-3.5 w-3.5" />
+                          <ReplyAll className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
@@ -1013,16 +1116,17 @@ export function ThreadView({
                             startReply("forward", msg);
                           }}
                           title="Forward this message"
+                          aria-label="Forward this message"
                           className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                         >
-                          <Forward className="h-3.5 w-3.5" />
+                          <Forward className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     )}
                     {isExpanded ? (
-                      <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
+                      <ChevronDown className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
                     ) : (
-                      <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
+                      <ChevronRight className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
                     )}
                   </div>
                 </div>
@@ -1034,7 +1138,7 @@ export function ThreadView({
                     {sanitized?.blockedRemote && (
                       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2 text-xs">
                         <div className="flex items-center gap-2 text-fg-muted">
-                          <ImageOff className="h-3.5 w-3.5 text-fg" />
+                          <ImageOff className="h-3.5 w-3.5 text-fg" aria-hidden="true" />
                           <span>Remote images blocked</span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1046,7 +1150,7 @@ export function ThreadView({
                                 [msg.id]: true,
                               }))
                             }
-                            className="rounded-md border border-border bg-bg px-2.5 py-1 text-[0.72rem] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+                            className="rounded-md border border-border bg-bg px-2.5 py-1 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
                           >
                             Load once
                           </button>
@@ -1061,9 +1165,9 @@ export function ThreadView({
                                   ),
                               })
                             }
-                            className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-[0.72rem] font-medium text-bg transition-opacity hover:opacity-90"
+                            className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg transition-opacity hover:opacity-90"
                           >
-                            <ShieldCheck className="h-3 w-3" />
+                            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                             Always allow sender
                           </button>
                         </div>
@@ -1081,7 +1185,7 @@ export function ThreadView({
                         />
                       ) : (
                         <pre
-                          className="p-4 whitespace-pre-wrap font-sans leading-relaxed text-fg"
+                          className="max-w-[75ch] overflow-x-auto p-4 whitespace-pre-wrap font-sans leading-relaxed text-fg"
                           style={{ fontSize: `${settings.readingFontSize}px` }}
                         >
                           {decodeHtmlEntities(
@@ -1094,8 +1198,8 @@ export function ThreadView({
                     {/* Attachments */}
                     {visibleAttachments.length > 0 && (
                       <div className="border-t border-border bg-surface/50 px-4 py-3">
-                        <div className="mb-2 flex items-center gap-1.5 text-[0.72rem] font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
-                          <Paperclip className="h-3.5 w-3.5" />
+                        <div className="mb-2 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                          <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>
                             {visibleAttachments.length} Attachment
                             {visibleAttachments.length > 1 ? "s" : ""}
@@ -1126,15 +1230,15 @@ export function ThreadView({
                                   className="flex items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-2 disabled:opacity-60"
                                 >
                                   {canPreview ? (
-                                    <Eye className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                                    <Eye className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
                                   ) : (
-                                    <Download className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                                    <Download className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
                                   )}
                                   <div className="min-w-0">
                                     <div className="max-w-[14rem] truncate font-medium text-fg">
                                       {att.filename}
                                     </div>
-                                    <div className="font-mono text-xs text-fg-muted">
+                                    <div className="font-mono text-xs tabular-nums text-fg-muted">
                                       {formatBytes(att.sizeBytes)}
                                       {canPreview ? " · Preview" : " · Download"}
                                     </div>
@@ -1148,9 +1252,10 @@ export function ThreadView({
                                       void handleDownloadAttachment(msg, att)
                                     }
                                     title={`Download ${att.filename}`}
+                                    aria-label={`Download ${att.filename}`}
                                     className="border-l border-border px-2 py-2.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-60"
                                   >
-                                    <Download className="h-3.5 w-3.5" />
+                                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
                                   </button>
                                 )}
                               </div>

@@ -140,14 +140,17 @@ function formatProviderLabel(account: Account): string {
 function SettingSwitch({
   checked,
   onCheckedChange,
+  ariaLabel,
 }: {
   checked: boolean;
   onCheckedChange: (val: boolean) => void;
+  ariaLabel: string;
 }) {
   return (
     <Switch.Root
       checked={checked}
       onCheckedChange={onCheckedChange}
+      aria-label={ariaLabel}
       className="relative h-5 w-9 shrink-0 cursor-pointer rounded-full border border-border-strong bg-surface-2 transition-colors data-[state=checked]:border-accent data-[state=checked]:bg-accent"
     >
       <Switch.Thumb className="block h-3.5 w-3.5 translate-x-0.5 rounded-full bg-fg transition-transform data-[state=checked]:translate-x-[1.15rem] data-[state=checked]:bg-white" />
@@ -280,8 +283,9 @@ function AccountDetailEditor({
             }}
             className="rounded-md border border-border bg-bg p-1.5 text-fg-muted hover:border-danger/50 hover:text-danger"
             title="Remove Account"
+            aria-label={`Remove account ${account.email}`}
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -332,9 +336,10 @@ function AccountDetailEditor({
                 type="button"
                 onClick={() => setGroupName("")}
                 title="Clear group"
+                aria-label="Clear account group"
                 className="rounded-md border border-border bg-bg px-2 py-1.5 text-xs text-fg-muted hover:text-fg"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
@@ -366,24 +371,29 @@ function AccountDetailEditor({
           Account Color
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
-          {ACCOUNT_COLORS.map((swatch) => (
-            <button
-              key={swatch}
-              type="button"
-              onClick={() => applyColor(swatch)}
-              title={swatch}
-              className={`flex h-5 w-5 items-center justify-center rounded-full transition-transform ${
-                color.toLowerCase() === swatch.toLowerCase()
-                  ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
-                  : "hover:scale-105"
-              }`}
-              style={{ backgroundColor: swatch }}
-            >
-              {color.toLowerCase() === swatch.toLowerCase() && (
-                <Check className="h-3 w-3 text-white drop-shadow" />
-              )}
-            </button>
-          ))}
+          {ACCOUNT_COLORS.map((swatch) => {
+            const isSelected = color.toLowerCase() === swatch.toLowerCase();
+            return (
+              <button
+                key={swatch}
+                type="button"
+                onClick={() => applyColor(swatch)}
+                title={swatch}
+                aria-label={`Select color ${swatch}`}
+                aria-pressed={isSelected}
+                className={`flex h-6 w-6 items-center justify-center rounded-full transition-transform ${
+                  isSelected
+                    ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
+                    : "hover:scale-105"
+                }`}
+                style={{ backgroundColor: swatch }}
+              >
+                {isSelected && (
+                  <Check className="h-3 w-3 text-white drop-shadow" aria-hidden="true" />
+                )}
+              </button>
+            );
+          })}
 
           {/* Custom color picker + hex input */}
           <div className="ml-1 flex items-center gap-1.5 rounded-md border border-border bg-bg px-2 py-1">
@@ -392,9 +402,10 @@ function AccountDetailEditor({
               style={{ backgroundColor: color }}
               title="Pick custom color"
             >
-              <Pipette className="h-2.5 w-2.5 text-white drop-shadow" />
+              <Pipette className="h-2.5 w-2.5 text-white drop-shadow" aria-hidden="true" />
               <input
                 type="color"
+                aria-label="Pick custom account color"
                 value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : "#0070f3"}
                 onChange={(e) => applyColor(e.target.value)}
                 className="absolute inset-0 cursor-pointer opacity-0"
@@ -407,22 +418,23 @@ function AccountDetailEditor({
               maxLength={7}
               placeholder="#0070f3"
               aria-label="Custom hex color"
-              className="w-16 bg-transparent font-mono text-[0.72rem] text-fg focus:outline-none"
+              className="w-16 bg-transparent font-mono text-xs text-fg focus:outline-none"
             />
           </div>
         </div>
       </div>
 
-      <div className="flex items-center justify-between rounded-md border border-border bg-bg px-3 py-2">
+      <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-bg px-3 py-2">
         <div>
           <div className="text-xs font-medium text-fg">Notifications</div>
-          <div className="text-[0.7rem] text-fg-muted">
+          <div className="text-xs leading-relaxed text-fg-muted">
             Show desktop alerts for new mail on this account
           </div>
         </div>
         <SettingSwitch
           checked={notificationsEnabled}
           onCheckedChange={setNotificationsEnabled}
+          ariaLabel={`Notifications for ${account.email}`}
         />
       </div>
 
@@ -614,7 +626,7 @@ export function SettingsView() {
 
   return (
     <main className="flex h-full flex-1 flex-col overflow-hidden bg-bg">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-6">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4 sm:px-6">
         <h1 className="text-sm font-semibold tracking-tight text-fg">
           Settings
         </h1>
@@ -625,7 +637,7 @@ export function SettingsView() {
         onValueChange={setActiveSettingsTab}
         className="flex flex-1 min-h-0 flex-col"
       >
-        <Tabs.List className="flex shrink-0 gap-1 border-b border-border bg-surface/50 px-6 pt-2">
+        <Tabs.List className="flex shrink-0 gap-1 overflow-x-auto border-b border-border bg-surface/50 px-4 pt-2 sm:px-6">
           {[
             { value: "appearance", label: "Appearance", icon: Palette },
             { value: "accounts", label: "Accounts", icon: UserCog },
@@ -637,16 +649,16 @@ export function SettingsView() {
               <Tabs.Trigger
                 key={tab.value}
                 value={tab.value}
-                className="flex items-center gap-1.5 border-b-2 border-transparent px-3 pb-2.5 pt-1 text-xs font-medium text-fg-muted transition-colors hover:text-fg data-[state=active]:border-fg data-[state=active]:text-fg"
+                className="flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-3 pb-2.5 pt-1 text-xs font-medium text-fg-muted transition-colors hover:text-fg data-[state=active]:border-fg data-[state=active]:text-fg"
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                 {tab.label}
               </Tabs.Trigger>
             );
           })}
         </Tabs.List>
 
-        <div className="flex-1 overflow-y-auto px-6 py-6">
+        <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
           <div
             className={`mx-auto ${
               activeSettingsTab === "accounts" ? "max-w-4xl" : "max-w-2xl"
@@ -671,6 +683,7 @@ export function SettingsView() {
                       <button
                         key={item.id}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => patchSettings({ theme: item.id })}
                         className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-medium transition-colors ${
                           active
@@ -678,7 +691,7 @@ export function SettingsView() {
                             : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg"
                         }`}
                       >
-                        <Icon className="h-3.5 w-3.5" />
+                        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                         {item.label}
                       </button>
                     );
@@ -692,7 +705,7 @@ export function SettingsView() {
                   <div className="text-xs font-semibold text-fg">
                     Adapt light-mode emails in dark mode
                   </div>
-                  <div className="text-xs text-fg-muted">
+                  <div className="mt-0.5 text-xs leading-relaxed text-fg-muted">
                     Automatically re-theme light HTML emails for dark mode while
                     preserving brand banners, contrast, and images. Can be
                     toggled per message.
@@ -701,21 +714,22 @@ export function SettingsView() {
                 <SettingSwitch
                   checked={settings.emailDarkMode ?? true}
                   onCheckedChange={(v) => patchSettings({ emailDarkMode: v })}
+                  ariaLabel="Adapt light-mode emails in dark mode"
                 />
               </div>
 
               {/* Interface Scale */}
               <div className="space-y-2.5 rounded-lg border border-border bg-surface p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Interface Scale
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Scales the entire UI proportionally (85% – 135%)
                     </div>
                   </div>
-                  <span className="font-mono text-xs font-medium text-fg">
+                  <span className="font-mono text-xs font-medium tabular-nums text-fg">
                     {Math.round(settings.uiScale * 100)}%
                   </span>
                 </div>
@@ -733,24 +747,31 @@ export function SettingsView() {
                   <Slider.Track className="relative h-1 w-full grow rounded-full bg-border-strong">
                     <Slider.Range className="absolute h-full rounded-full bg-accent" />
                   </Slider.Track>
-                  <Slider.Thumb className="block h-3.5 w-3.5 rounded-full border border-border-strong bg-fg shadow focus:outline-none focus:ring-2 focus:ring-accent" />
+                  <Slider.Thumb
+                    aria-label="Interface scale"
+                    className="block h-4 w-4 rounded-full border border-border-strong bg-fg shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+                  />
                 </Slider.Root>
 
-                <div className="flex items-center gap-1.5 pt-1">
-                  {SCALE_PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      onClick={() => patchSettings({ uiScale: p.value })}
-                      className={`rounded border px-2 py-0.5 font-mono text-[0.7rem] transition-colors ${
-                        Math.abs(settings.uiScale - p.value) < 0.01
-                          ? "border-fg bg-fg text-bg"
-                          : "border-border bg-bg text-fg-muted hover:text-fg"
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {SCALE_PRESETS.map((p) => {
+                    const isSelected = Math.abs(settings.uiScale - p.value) < 0.01;
+                    return (
+                      <button
+                        key={p.label}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => patchSettings({ uiScale: p.value })}
+                        className={`rounded border px-2 py-0.5 font-mono text-xs tabular-nums transition-colors ${
+                          isSelected
+                            ? "border-fg bg-fg text-bg"
+                            : "border-border bg-bg text-fg-muted hover:text-fg"
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -761,7 +782,7 @@ export function SettingsView() {
                     <span className="text-xs font-semibold text-fg">
                       Interface Font Size
                     </span>
-                    <span className="font-mono text-xs text-fg">
+                    <span className="font-mono text-xs tabular-nums text-fg">
                       {settings.uiFontSize}px
                     </span>
                   </div>
@@ -776,7 +797,10 @@ export function SettingsView() {
                     <Slider.Track className="relative h-1 w-full grow rounded-full bg-border-strong">
                       <Slider.Range className="absolute h-full rounded-full bg-accent" />
                     </Slider.Track>
-                    <Slider.Thumb className="block h-3.5 w-3.5 rounded-full border border-border-strong bg-fg shadow focus:outline-none" />
+                    <Slider.Thumb
+                      aria-label="Interface font size"
+                      className="block h-4 w-4 rounded-full border border-border-strong bg-fg shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+                    />
                   </Slider.Root>
                 </div>
 
@@ -785,7 +809,7 @@ export function SettingsView() {
                     <span className="text-xs font-semibold text-fg">
                       Reading Pane Font Size
                     </span>
-                    <span className="font-mono text-xs text-fg">
+                    <span className="font-mono text-xs tabular-nums text-fg">
                       {settings.readingFontSize}px
                     </span>
                   </div>
@@ -802,7 +826,10 @@ export function SettingsView() {
                     <Slider.Track className="relative h-1 w-full grow rounded-full bg-border-strong">
                       <Slider.Range className="absolute h-full rounded-full bg-accent" />
                     </Slider.Track>
-                    <Slider.Thumb className="block h-3.5 w-3.5 rounded-full border border-border-strong bg-fg shadow focus:outline-none" />
+                    <Slider.Thumb
+                      aria-label="Reading pane font size"
+                      className="block h-4 w-4 rounded-full border border-border-strong bg-fg shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+                    />
                   </Slider.Root>
                 </div>
               </div>
@@ -814,7 +841,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       List Density
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Controls row spacing in the thread list
                     </div>
                   </div>
@@ -824,6 +851,7 @@ export function SettingsView() {
                         <button
                           key={d}
                           type="button"
+                          aria-pressed={settings.density === d}
                           onClick={() => patchSettings({ density: d })}
                           className={`rounded px-2.5 py-1 text-xs capitalize transition-colors ${
                             settings.density === d
@@ -838,37 +866,38 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between border-t border-border pt-3">
+                <div className="flex items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Conversation Threading
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Group related replies into a single conversation thread
                     </div>
                   </div>
                   <SettingSwitch
                     checked={settings.threadedView}
                     onCheckedChange={(v) => patchSettings({ threadedView: v })}
+                    ariaLabel="Conversation threading"
                   />
                 </div>
               </div>
 
               {/* Live Preview */}
               <div className="space-y-2">
-                <div className="text-[0.7rem] font-medium uppercase tracking-wider text-fg-muted">
+                <div className="text-xs font-medium uppercase tracking-wider text-fg-muted">
                   Live Preview
                 </div>
                 <div className="overflow-hidden rounded-lg border border-border bg-bg">
                   <div className="border-b border-border bg-surface px-3.5 py-2.5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
-                        <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                        <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
                         <span className="text-xs font-semibold text-fg">
                           Alex Morgan
                         </span>
                       </div>
-                      <span className="font-mono text-xs text-fg-muted">
+                      <span className="font-mono text-xs tabular-nums text-fg-muted">
                         10:42 AM
                       </span>
                     </div>
@@ -876,7 +905,7 @@ export function SettingsView() {
                       Welcome to Courier
                     </div>
                     {settings.density !== "compact" && (
-                      <div className="mt-0.5 truncate text-[0.75rem] text-fg-muted">
+                      <div className="mt-0.5 truncate text-xs text-fg-muted">
                         Fast, local-first desktop mail with crisp typography...
                       </div>
                     )}
@@ -887,11 +916,11 @@ export function SettingsView() {
                   >
                     This is how email body content will render in the reading
                     pane at{" "}
-                    <span className="font-mono text-accent">
+                    <span className="font-mono tabular-nums text-accent">
                       {settings.readingFontSize}px
                     </span>{" "}
                     with UI scale{" "}
-                    <span className="font-mono text-accent">
+                    <span className="font-mono tabular-nums text-accent">
                       {Math.round(settings.uiScale * 100)}%
                     </span>
                     .
@@ -902,21 +931,21 @@ export function SettingsView() {
 
             {/* Accounts Tab */}
             <Tabs.Content value="accounts" className="space-y-6 focus:outline-none">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-xs font-semibold text-fg">
                     Connected Accounts
                   </h2>
-                  <p className="text-xs text-fg-muted">
+                  <p className="text-xs leading-relaxed text-fg-muted">
                     Manage display names, sync windows, colors, and signatures.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setAccountWizardOpen(true)}
-                  className="flex items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg hover:opacity-90"
+                  className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg hover:opacity-90"
                 >
-                  <Plus className="h-3.5 w-3.5" />
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   Add Account
                 </button>
               </div>
@@ -957,8 +986,7 @@ export function SettingsView() {
                             ref={(el) => {
                               rowRefs.current[acc.id] = el;
                             }}
-                            onClick={() => setSelectedEditAccountId(acc.id)}
-                            className={`group flex cursor-pointer items-center gap-2 px-2.5 py-2.5 transition-colors ${
+                            className={`group flex items-center gap-1.5 px-2.5 py-2 transition-colors ${
                               isSelected
                                 ? "bg-surface-2 text-fg"
                                 : "bg-surface text-fg-muted hover:bg-surface-2/50 hover:text-fg"
@@ -975,53 +1003,58 @@ export function SettingsView() {
                                 setDragOverAccountId(acc.id);
                               }}
                               title="Drag to reorder"
-                              className="cursor-grab touch-none rounded p-0.5 text-fg-muted/60 hover:text-fg active:cursor-grabbing"
+                              aria-label={`Drag to reorder ${acc.displayName || acc.email}`}
+                              className="cursor-grab touch-none rounded p-1 text-fg-muted/70 hover:text-fg active:cursor-grabbing"
                             >
-                              <GripVertical className="h-4 w-4 shrink-0" />
+                              <GripVertical className="h-4 w-4 shrink-0" aria-hidden="true" />
                             </button>
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-full"
-                              style={{ backgroundColor: acc.color || "#0070f3" }}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-xs font-semibold text-fg">
-                                  {acc.displayName || acc.email}
-                                </span>
-                                {acc.groupName && (
-                                  <span className="shrink-0 rounded bg-bg px-1.5 py-0.5 text-[0.7rem] text-fg-muted border border-border">
-                                    {acc.groupName}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedEditAccountId(acc.id)}
+                              aria-current={isSelected ? "true" : undefined}
+                              className="flex min-w-0 flex-1 items-center gap-2 rounded py-0.5 text-left"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: acc.color || "#0070f3" }}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-xs font-semibold text-fg">
+                                    {acc.displayName || acc.email}
                                   </span>
-                                )}
+                                  {acc.groupName && (
+                                    <span className="shrink-0 rounded bg-bg px-1.5 py-0.5 text-xs text-fg-muted border border-border">
+                                      {acc.groupName}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate font-mono text-xs text-fg-muted">
+                                  {acc.email}
+                                </div>
                               </div>
-                              <div className="truncate font-mono text-xs text-fg-muted">
-                                {acc.email}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 flex-col gap-0.5 opacity-60 group-hover:opacity-100">
+                            </button>
+                            <div className="flex shrink-0 flex-col gap-0.5 opacity-75 group-hover:opacity-100 group-focus-within:opacity-100">
                               <button
                                 type="button"
                                 disabled={idx === 0}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveAccount(idx, -1);
-                                }}
+                                onClick={() => moveAccount(idx, -1)}
                                 title="Move up"
+                                aria-label={`Move ${acc.displayName || acc.email} up`}
                                 className="rounded p-0.5 hover:bg-bg disabled:opacity-25"
                               >
-                                <ArrowUp className="h-3.5 w-3.5" />
+                                <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                               <button
                                 type="button"
                                 disabled={idx === accounts.length - 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveAccount(idx, 1);
-                                }}
+                                onClick={() => moveAccount(idx, 1)}
                                 title="Move down"
+                                aria-label={`Move ${acc.displayName || acc.email} down`}
                                 className="rounded p-0.5 hover:bg-bg disabled:opacity-25"
                               >
-                                <ArrowDown className="h-3.5 w-3.5" />
+                                <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                             </div>
                           </div>
@@ -1090,7 +1123,7 @@ export function SettingsView() {
                               {meta.consoleUrl}
                             </span>
                           </div>
-                          <div className="font-mono text-[0.7rem] text-fg-muted">
+                          <div className="font-mono text-xs text-fg-muted">
                             {configured
                               ? `Configured (${cred?.clientIdPreview ?? "saved"})`
                               : `Not configured · ${meta.hint}`}
@@ -1128,7 +1161,7 @@ export function SettingsView() {
                             OAuth Credentials
                           </span>
                           {activeOAuthMeta && (
-                            <p className="text-[0.7rem] text-fg-muted">
+                            <p className="text-xs text-fg-muted">
                               Console:{" "}
                               <span className="font-mono text-fg">
                                 {activeOAuthMeta.consoleUrl}
@@ -1140,24 +1173,27 @@ export function SettingsView() {
                         <button
                           type="button"
                           onClick={() => setEditingProvider(null)}
-                          className="text-fg-muted hover:text-fg"
+                          aria-label="Close OAuth credentials editor"
+                          className="rounded p-1 text-fg-muted hover:text-fg"
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                       <input
                         type="text"
+                        aria-label="OAuth Client ID"
                         value={credClientId}
                         onChange={(e) => setCredClientId(e.target.value)}
                         placeholder="Client ID"
-                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent"
                       />
                       <input
                         type="password"
+                        aria-label="OAuth Client Secret"
                         value={credClientSecret}
                         onChange={(e) => setCredClientSecret(e.target.value)}
                         placeholder="Client Secret"
-                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+                        className="w-full rounded-md border border-border bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent"
                       />
                       <div className="flex justify-end gap-2">
                         <button
@@ -1184,12 +1220,12 @@ export function SettingsView() {
             {/* Privacy & Tray Tab */}
             <Tabs.Content value="privacy" className="space-y-5 focus:outline-none">
               <div className="space-y-4 rounded-lg border border-border bg-surface p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Block Remote Images
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Prevents tracking pixels until you allow a sender
                     </div>
                   </div>
@@ -1198,15 +1234,16 @@ export function SettingsView() {
                     onCheckedChange={(v) =>
                       patchSettings({ blockRemoteImages: v })
                     }
+                    ariaLabel="Block remote images"
                   />
                 </div>
 
-                <div className="flex items-center justify-between border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Mute Notifications
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Silence desktop new-mail notifications globally
                     </div>
                   </div>
@@ -1215,30 +1252,32 @@ export function SettingsView() {
                     onCheckedChange={(v) =>
                       patchSettings({ notificationsMuted: v })
                     }
+                    ariaLabel="Mute desktop notifications"
                   />
                 </div>
 
-                <div className="flex items-center justify-between border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Close to System Tray
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Keep syncing in the background when the window is closed
                     </div>
                   </div>
                   <SettingSwitch
                     checked={settings.closeToTray}
                     onCheckedChange={(v) => patchSettings({ closeToTray: v })}
+                    ariaLabel="Close to system tray"
                   />
                 </div>
 
-                <div className="flex items-center justify-between border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Undo Send Delay
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       Grace period to cancel a sent email
                     </div>
                   </div>
@@ -1247,8 +1286,9 @@ export function SettingsView() {
                       <button
                         key={sec}
                         type="button"
+                        aria-pressed={settings.undoSendSeconds === sec}
                         onClick={() => patchSettings({ undoSendSeconds: sec })}
-                        className={`rounded px-2.5 py-1 font-mono text-xs transition-colors ${
+                        className={`rounded px-2.5 py-1 font-mono text-xs tabular-nums transition-colors ${
                           settings.undoSendSeconds === sec
                             ? "bg-surface-2 font-medium text-fg"
                             : "text-fg-muted hover:text-fg"
@@ -1260,23 +1300,24 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
                       Background Sync Interval
                     </div>
-                    <div className="text-xs text-fg-muted">
+                    <div className="text-xs leading-relaxed text-fg-muted">
                       How often Courier checks for new messages
                     </div>
                   </div>
                   <select
+                    aria-label="Background sync interval"
                     value={settings.syncIntervalSecs}
                     onChange={(e) =>
                       patchSettings({
                         syncIntervalSecs: Number(e.target.value),
                       })
                     }
-                    className="rounded-md border border-border bg-bg px-2.5 py-1 text-xs text-fg focus:border-accent focus:outline-none"
+                    className="rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent"
                   >
                     <option value={60}>Every 1 minute</option>
                     <option value={120}>Every 2 minutes</option>
@@ -1291,11 +1332,11 @@ export function SettingsView() {
                 <div className="text-xs font-semibold text-fg">
                   Trusted Senders
                 </div>
-                <div className="text-xs text-fg-muted">
+                <div className="text-xs leading-relaxed text-fg-muted">
                   Remote images always load automatically for these senders.
                 </div>
                 {trustedSenders.length === 0 ? (
-                  <p className="pt-2 text-xs text-fg-muted/70">
+                  <p className="pt-2 text-xs text-fg-muted">
                     No trusted senders added yet.
                   </p>
                 ) : (
@@ -1303,9 +1344,9 @@ export function SettingsView() {
                     {trustedSenders.map((email) => (
                       <div
                         key={email}
-                        className="flex items-center justify-between px-3 py-2"
+                        className="flex items-center justify-between gap-2 px-3 py-2"
                       >
-                        <span className="font-mono text-xs text-fg">
+                        <span className="truncate font-mono text-xs text-fg">
                           {email}
                         </span>
                         <button
@@ -1316,10 +1357,11 @@ export function SettingsView() {
                                 showToast(`Removed ${email} from trusted senders`),
                             })
                           }
-                          className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-danger"
+                          className="shrink-0 rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-danger"
                           title="Remove"
+                          aria-label={`Remove ${email} from trusted senders`}
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     ))}
@@ -1340,10 +1382,10 @@ export function SettingsView() {
                   {SHORTCUTS.map((item) => (
                     <div
                       key={item.keys}
-                      className="flex items-center justify-between px-4 py-2.5"
+                      className="flex items-center justify-between gap-3 px-4 py-2.5"
                     >
                       <span className="text-xs text-fg">{item.desc}</span>
-                      <kbd className="rounded border border-border-strong bg-bg px-2 py-0.5 font-mono text-[0.72rem] text-fg">
+                      <kbd className="shrink-0 rounded border border-border-strong bg-bg px-2 py-0.5 font-mono text-xs text-fg">
                         {item.keys}
                       </kbd>
                     </div>

@@ -119,16 +119,19 @@ export function AttachmentPreviewModal({
     <Dialog.Root open={!!preview} onOpenChange={(open) => !open && onClose()}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Content className="fixed inset-6 z-50 flex flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none">
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed inset-2 z-50 flex flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none sm:inset-6"
+        >
           {/* Header */}
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 py-3">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <FileText className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2.5 sm:px-4 sm:py-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <FileText className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
               <Dialog.Title className="truncate text-sm font-semibold text-fg">
                 {preview?.filename}
               </Dialog.Title>
               {preview?.contentType && (
-                <span className="shrink-0 rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[0.7rem] text-fg-muted">
+                <span className="hidden shrink-0 rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-xs text-fg-muted sm:inline">
                   {preview.contentType}
                 </span>
               )}
@@ -140,7 +143,7 @@ export function AttachmentPreviewModal({
                 onClick={onOpenExternal}
                 className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
               >
-                <Download className="h-3.5 w-3.5" />
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 Open / Download
               </button>
               <Dialog.Close asChild>
@@ -149,7 +152,7 @@ export function AttachmentPreviewModal({
                   aria-label="Close preview"
                   className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
               </Dialog.Close>
             </div>

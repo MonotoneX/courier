@@ -55,14 +55,15 @@ export function CommandPalette() {
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-[18%] z-50 w-[min(34rem,92vw)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-strong bg-surface shadow-2xl focus:outline-none"
+          className="fixed left-1/2 top-[10%] z-50 w-[min(34rem,94vw)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-strong bg-surface shadow-2xl focus:outline-none sm:top-[18%]"
         >
           <Dialog.Title className="sr-only">Command Palette</Dialog.Title>
           <Command className="flex flex-col">
             <div className="flex items-center gap-2 border-b border-border px-3.5 py-2.5">
-              <Search className="h-4 w-4 text-fg-muted" />
+              <Search className="h-4 w-4 text-fg-muted" aria-hidden="true" />
               <Command.Input
                 autoFocus
+                aria-label="Search commands"
                 placeholder="Type a command or search..."
                 className="w-full bg-transparent text-xs text-fg placeholder:text-fg-muted focus:outline-none"
               />
@@ -71,7 +72,7 @@ export function CommandPalette() {
               </kbd>
             </div>
 
-            <Command.List className="max-h-80 overflow-y-auto p-1.5">
+            <Command.List className="max-h-[65dvh] overflow-y-auto p-1.5 sm:max-h-80">
               <Command.Empty className="py-8 text-center text-xs text-fg-muted">
                 No matching commands.
               </Command.Empty>
