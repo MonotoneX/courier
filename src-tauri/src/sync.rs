@@ -12,7 +12,7 @@ use crate::models::{
     Account, ContactInput, EwsProviderConfig, ImapProviderConfig, ProviderKind, SyncStatus,
 };
 use crate::notifications::{MailNotificationPayload, send_mail_notification};
-use crate::providers::MailProvider;
+use crate::providers::{MailProvider, RemoteMessageSummary};
 use crate::providers::ews::EwsProvider;
 use crate::providers::google::GoogleProvider;
 use crate::providers::imap::ImapProvider;
@@ -99,6 +99,49 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
     }
 }
 
+/// Maximum number of older messages to keep on page 1 when a folder has no messages
+/// within `sync_window_days`, so low-volume folders (e.g. Sent on quiet accounts) are
+/// never left completely blank.
+const FALLBACK_OLD_MESSAGES_LIMIT: usize = 25;
+
+/// Filters a page of fetched messages against `cutoff_ts`.
+///
+/// - Drafts never expire by `sync_window_days`.
+/// - If page 1 of a folder contains only messages older than `cutoff_ts`, up to
+///   `FALLBACK_OLD_MESSAGES_LIMIT` newest messages are kept and `hit_cutoff` is
+///   returned as `true` so pagination stops after page 1.
+fn select_messages_for_sync(
+    messages: Vec<RemoteMessageSummary>,
+    role: &str,
+    cutoff_ts: i64,
+    is_first_page: bool,
+) -> (Vec<RemoteMessageSummary>, bool) {
+    if cutoff_ts <= 0 || role.eq_ignore_ascii_case("drafts") {
+        return (messages, false);
+    }
+
+    let mut kept = Vec::with_capacity(messages.len());
+    let mut older = Vec::new();
+    let mut hit_cutoff = false;
+
+    for msg in messages {
+        if msg.received_at > 0 && msg.received_at < cutoff_ts {
+            hit_cutoff = true;
+            if is_first_page && older.len() < FALLBACK_OLD_MESSAGES_LIMIT {
+                older.push(msg);
+            }
+        } else {
+            kept.push(msg);
+        }
+    }
+
+    if kept.is_empty() && is_first_page {
+        (older, true)
+    } else {
+        (kept, hit_cutoff)
+    }
+}
+
 pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<usize> {
     let provider = state.provider_for(account)?;
     let is_initial_sync = account.last_synced_at.is_none();
@@ -161,14 +204,11 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             }
 
             let batch_len = messages.len();
-            let mut hit_cutoff = false;
+            let (selected, hit_cutoff) =
+                select_messages_for_sync(messages, &role, cutoff_ts, start == 1);
             let mut new_in_batch: usize = 0;
 
-            for msg in messages {
-                if cutoff_ts > 0 && msg.received_at > 0 && msg.received_at < cutoff_ts {
-                    hit_cutoff = true;
-                    continue;
-                }
+            for msg in selected {
 
                 let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
                     account_id: account.id.clone(),
@@ -369,4 +409,61 @@ pub fn spawn_background_sync_loop(app: AppHandle, state: Arc<AppState>) {
             sync_all_accounts(app.clone(), state.clone()).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FALLBACK_OLD_MESSAGES_LIMIT, select_messages_for_sync};
+    use crate::providers::RemoteMessageSummary;
+
+    fn make_msg(id: &str, received_at: i64) -> RemoteMessageSummary {
+        RemoteMessageSummary {
+            remote_id: id.to_string(),
+            remote_folder_id: "f1".to_string(),
+            thread_id: id.to_string(),
+            subject: "Subj".to_string(),
+            from_name: "Alice".to_string(),
+            from_email: "alice@example.com".to_string(),
+            to_addrs: "bob@example.com".to_string(),
+            cc_addrs: String::new(),
+            received_at,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn drafts_ignore_sync_window_cutoff() {
+        let msgs = vec![make_msg("d1", 100), make_msg("d2", 200)];
+        let (selected, hit_cutoff) = select_messages_for_sync(msgs, "drafts", 1_000, true);
+        assert_eq!(selected.len(), 2);
+        assert!(!hit_cutoff);
+    }
+
+    #[test]
+    fn quiet_sent_folder_keeps_recent_fallback_on_first_page() {
+        let msgs: Vec<_> = (0..40).map(|i| make_msg(&format!("m{i}"), 100 + i)).collect();
+        let (selected, hit_cutoff) = select_messages_for_sync(msgs, "sent", 1_000, true);
+        assert_eq!(selected.len(), FALLBACK_OLD_MESSAGES_LIMIT);
+        assert!(hit_cutoff);
+    }
+
+    #[test]
+    fn folder_with_recent_messages_respects_cutoff() {
+        let msgs = vec![make_msg("new1", 2_000), make_msg("old1", 500)];
+        let (selected, hit_cutoff) = select_messages_for_sync(msgs, "sent", 1_000, true);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].remote_id, "new1");
+        assert!(hit_cutoff);
+    }
+
+    #[test]
+    fn subsequent_pages_do_not_keep_old_messages() {
+        let msgs = vec![make_msg("old1", 500), make_msg("old2", 400)];
+        let (selected, hit_cutoff) = select_messages_for_sync(msgs, "sent", 1_000, false);
+        assert!(selected.is_empty());
+        assert!(hit_cutoff);
+    }
 }
