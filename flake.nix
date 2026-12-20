@@ -24,6 +24,37 @@
           openssl
           sqlite
         ];
+
+        frontend = pkgs.stdenv.mkDerivation (finalAttrs: {
+          pname = "courier-frontend";
+          version = "0.1.0";
+          src = ./.;
+
+          pnpmDeps = pkgs.fetchPnpmDeps {
+            inherit (finalAttrs) pname version src;
+            pnpm = pkgs.pnpm;
+            fetcherVersion = 3;
+            hash = pkgs.lib.fakeHash;
+          };
+
+          nativeBuildInputs = with pkgs; [
+            nodejs_22
+            pnpm
+            pnpmConfigHook
+          ];
+
+          buildPhase = ''
+            runHook preBuild
+            pnpm run build
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            cp -r dist $out
+            runHook postInstall
+          '';
+        });
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
@@ -33,6 +64,7 @@
 
           cargoRoot = "src-tauri";
           buildAndTestSubdir = "src-tauri";
+          buildFeatures = [ "custom-protocol" ];
 
           cargoLock = {
             lockFile = ./src-tauri/Cargo.lock;
@@ -41,20 +73,14 @@
           nativeBuildInputs = with pkgs; [
             pkg-config
             wrapGAppsHook3
-            nodejs_22
-            pnpm
             makeWrapper
           ];
 
           buildInputs = runtimeLibs;
 
-          # Build frontend assets into dist/ before compiling Tauri binary
-          # For pure Nix builds, use pnpm.fetchDeps / offline store or prebuilt dist.
           preBuild = ''
-            if [ ! -d dist ]; then
-              mkdir -p dist
-              echo "<!doctype html><html><body>Build frontend with pnpm build</body></html>" > dist/index.html
-            fi
+            rm -rf dist
+            cp -r ${frontend} dist
           '';
 
           postInstall = ''

@@ -13,6 +13,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "courier"
 path = "src/main.rs"
 
+[features]
+# Used for production builds so Tauri embeds frontendDist instead of loading devUrl
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
