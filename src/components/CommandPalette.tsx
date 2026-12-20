@@ -23,6 +23,7 @@ import {
   useUpdateSettings,
 } from "@/lib/queries";
 import { useUiStore } from "@/store/uiStore";
+import { useIsDarkTheme } from "@/lib/theme";
 
 export function CommandPalette() {
   const open = useUiStore((s) => s.commandPaletteOpen);
@@ -37,6 +38,7 @@ export function CommandPalette() {
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const updateSettings = useUpdateSettings();
+  const isDarkTheme = useIsDarkTheme(settings.theme);
   const triggerSync = useTriggerSync();
 
   const runAndClose = (fn: () => void) => {
@@ -64,7 +66,7 @@ export function CommandPalette() {
                 placeholder="Type a command or search..."
                 className="w-full bg-transparent text-xs text-fg placeholder:text-fg-muted focus:outline-none"
               />
-              <kbd className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-[0.65rem] text-fg-muted">
+              <kbd className="rounded border border-border bg-bg px-1.5 py-0.5 font-mono text-xs text-fg-muted">
                 ESC
               </kbd>
             </div>
@@ -85,7 +87,7 @@ export function CommandPalette() {
                     <PenSquare className="h-3.5 w-3.5 text-fg-muted" />
                     Compose New Message
                   </span>
-                  <kbd className="font-mono text-[0.68rem] text-fg-muted">C</kbd>
+                  <kbd className="font-mono text-xs text-fg-muted">C</kbd>
                 </Command.Item>
 
                 <Command.Item
@@ -119,7 +121,7 @@ export function CommandPalette() {
                     <Sparkles className="h-3.5 w-3.5 text-fg-muted" />
                     Toggle Fuzzy Search
                   </span>
-                  <span className="font-mono text-[0.68rem] text-fg-muted">
+                  <span className="font-mono text-xs text-fg-muted">
                     {fuzzySearch ? "On" : "Off"}
                   </span>
                 </Command.Item>
@@ -174,7 +176,7 @@ export function CommandPalette() {
                     <Settings className="h-3.5 w-3.5 text-fg-muted" />
                     Go to Settings
                   </span>
-                  <kbd className="font-mono text-[0.68rem] text-fg-muted">
+                  <kbd className="font-mono text-xs text-fg-muted">
                     Ctrl+,
                   </kbd>
                 </Command.Item>
@@ -184,20 +186,19 @@ export function CommandPalette() {
                 <Command.Item
                   onSelect={() =>
                     runAndClose(() => {
-                      const nextTheme =
-                        settings.theme === "dark" ? "light" : "dark";
+                      const nextTheme = isDarkTheme ? "light" : "dark";
                       updateSettings.mutate({ ...settings, theme: nextTheme });
-                      showToast(`Switched to ${nextTheme} theme`);
+                      showToast(`Switched to ${nextTheme} mode`);
                     })
                   }
                   className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
                 >
-                  {settings.theme === "dark" ? (
+                  {isDarkTheme ? (
                     <Sun className="h-3.5 w-3.5 text-fg-muted" />
                   ) : (
                     <Moon className="h-3.5 w-3.5 text-fg-muted" />
                   )}
-                  Toggle Theme ({settings.theme === "dark" ? "Light" : "Dark"})
+                  Toggle Theme ({isDarkTheme ? "Light" : "Dark"})
                 </Command.Item>
 
                 <Command.Item

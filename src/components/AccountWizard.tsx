@@ -648,7 +648,7 @@ export function AccountWizard() {
                         <h2 className="text-xs font-semibold text-fg">
                           {activeMeta.name}
                         </h2>
-                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[0.65rem] text-emerald-400">
+                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[0.65rem] text-emerald-600 dark:text-emerald-400">
                           {activeMeta.protocol}
                         </span>
                       </div>

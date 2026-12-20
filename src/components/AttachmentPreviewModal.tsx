@@ -123,7 +123,7 @@ export function AttachmentPreviewModal({
           {/* Header */}
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-4 py-3">
             <div className="flex min-w-0 items-center gap-2.5">
-              <FileText className="h-4 w-4 shrink-0 text-sky-400" />
+              <FileText className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
               <Dialog.Title className="truncate text-sm font-semibold text-fg">
                 {preview?.filename}
               </Dialog.Title>

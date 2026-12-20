@@ -541,7 +541,7 @@ export function ComposerTab({
                   <span className="max-w-[12rem] truncate text-fg">
                     {att.filename}
                   </span>
-                  <span className="font-mono text-[0.65rem] text-fg-muted">
+                  <span className="font-mono text-xs text-fg-muted">
                     {formatBytes(att.sizeBytes)}
                   </span>
                   <button
@@ -588,7 +588,7 @@ export function ComposerTab({
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="hidden font-mono text-[0.68rem] text-fg-muted sm:inline">
+              <span className="hidden font-mono text-xs text-fg-muted sm:inline">
                 Ctrl+Enter
               </span>
               <button

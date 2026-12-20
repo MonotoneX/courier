@@ -203,7 +203,7 @@ export function ContactsView() {
                     </div>
                   </div>
                   {c.company && (
-                    <span className="hidden max-w-[5rem] truncate rounded border border-border bg-surface px-1.5 py-0.5 text-[0.65rem] text-fg-muted sm:inline">
+                    <span className="hidden max-w-[5rem] truncate rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-fg-muted sm:inline">
                       {c.company}
                     </span>
                   )}
