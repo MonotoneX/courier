@@ -371,6 +371,45 @@ impl MailProvider for ImapProvider {
         Ok(out)
     }
 
+    async fn create_folder(&self, name: &str) -> Result<RemoteFolder> {
+        let mut session = self.connect().await?;
+        session
+            .create(name)
+            .await
+            .with_context(|| format!("IMAP CREATE '{name}' failed"))?;
+        let _ = session.logout().await;
+        Ok(RemoteFolder {
+            remote_id: name.to_string(),
+            name: name.to_string(),
+            role: "custom".to_string(),
+            sort_order: 50,
+        })
+    }
+
+    async fn rename_folder(
+        &self,
+        remote_folder_id: &str,
+        new_name: &str,
+    ) -> Result<Option<String>> {
+        let mut session = self.connect().await?;
+        session
+            .rename(remote_folder_id, new_name)
+            .await
+            .with_context(|| format!("IMAP RENAME '{remote_folder_id}' -> '{new_name}' failed"))?;
+        let _ = session.logout().await;
+        Ok(Some(new_name.to_string()))
+    }
+
+    async fn delete_folder(&self, remote_folder_id: &str) -> Result<()> {
+        let mut session = self.connect().await?;
+        session
+            .delete(remote_folder_id)
+            .await
+            .with_context(|| format!("IMAP DELETE '{remote_folder_id}' failed"))?;
+        let _ = session.logout().await;
+        Ok(())
+    }
+
     async fn list_messages(
         &self,
         remote_folder_id: &str,

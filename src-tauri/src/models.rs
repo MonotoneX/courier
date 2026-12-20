@@ -46,6 +46,8 @@ pub struct Account {
     pub sync_window_days: i64,
     pub notifications_enabled: bool,
     pub signature: String,
+    pub group_name: String,
+    pub sort_order: i64,
     pub last_synced_at: Option<i64>,
     pub created_at: i64,
 }
@@ -267,12 +269,15 @@ pub struct AccountUpdateRequest {
     pub sync_window_days: Option<i64>,
     pub notifications_enabled: Option<bool>,
     pub signature: Option<String>,
+    pub group_name: Option<String>,
+    pub sort_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,              // "dark" | "light" | "system"
+    pub email_dark_mode: bool,      // adapt light-styled HTML emails in dark mode
     pub ui_scale: f64,              // 0.85 .. 1.35 (default 1.0)
     pub ui_font_size: u32,          // 12 .. 20 (default 14)
     pub reading_font_size: u32,     // 12 .. 24 (default 15)
@@ -289,6 +294,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "dark".to_string(),
+            email_dark_mode: true,
             ui_scale: 1.0,
             ui_font_size: 16,
             reading_font_size: 18,

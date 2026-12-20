@@ -138,6 +138,8 @@ struct ZohoMessageSummary {
     cc_address: String,
     #[serde(rename = "receivedTime", default, deserialize_with = "de_string_or_null")]
     received_time: String,
+    #[serde(rename = "sentDateInGMT", default, deserialize_with = "de_string_or_null")]
+    sent_date_in_gmt: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     status: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -553,6 +555,90 @@ impl MailProvider for ZohoProvider {
             .collect())
     }
 
+    async fn create_folder(&self, name: &str) -> Result<RemoteFolder> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders",
+            mail_base_url(&self.dc),
+            self.remote_account_id
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&serde_json::json!({ "folderName": name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho create_folder failed ({status}): {txt}");
+        }
+        let env: ApiEnvelope<ZohoFolder> = resp.json().await?;
+        Ok(RemoteFolder {
+            remote_id: env.data.folder_id,
+            name: if env.data.folder_name.is_empty() {
+                name.to_string()
+            } else {
+                env.data.folder_name
+            },
+            role: "custom".to_string(),
+            sort_order: 50,
+        })
+    }
+
+    async fn rename_folder(
+        &self,
+        remote_folder_id: &str,
+        new_name: &str,
+    ) -> Result<Option<String>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders/{}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .json(&serde_json::json!({
+                "mode": "rename",
+                "folderName": new_name
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho rename_folder failed ({status}): {txt}");
+        }
+        Ok(None)
+    }
+
+    async fn delete_folder(&self, remote_folder_id: &str) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/folders/{}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho delete_folder failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
     async fn list_messages(
         &self,
         remote_folder_id: &str,
@@ -605,7 +691,13 @@ impl MailProvider for ZohoProvider {
                     Some(f) if !f.is_empty() && f != "0" && f != "flag_not_set" => true,
                     _ => matches!(m.status2.as_deref(), Some("1")),
                 };
-                let ms: i64 = m.received_time.parse().unwrap_or(0);
+                let ms: i64 = m
+                    .received_time
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .or_else(|| m.sent_date_in_gmt.parse::<i64>().ok().filter(|&v| v > 0))
+                    .unwrap_or(0);
                 let received_at = if ms > 10_000_000_000 { ms / 1000 } else { ms };
                 let has_attachments = matches!(
                     m.has_attachment.as_deref(),

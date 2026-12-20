@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use strsim::levenshtein;
 use uuid::Uuid;
@@ -88,6 +88,8 @@ impl Database {
                 sync_window_days INTEGER NOT NULL DEFAULT 90,
                 notifications_enabled INTEGER NOT NULL DEFAULT 1,
                 signature TEXT NOT NULL DEFAULT '',
+                group_name TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 last_synced_at INTEGER,
                 created_at INTEGER NOT NULL
             );
@@ -207,8 +209,16 @@ impl Database {
             END;
             "#,
         )?;
-        // Safe migration for existing databases created before M2/M3
+        // Safe migrations for existing databases
         let _ = conn.execute("ALTER TABLE accounts ADD COLUMN provider_config TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -247,12 +257,26 @@ impl Database {
                 .context("updated account missing");
         }
 
+        let next_order: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let effective_order = if account.sort_order > 0 {
+            account.sort_order
+        } else {
+            next_order
+        };
+
         conn.execute(
             r#"
             INSERT INTO accounts (
                 id, provider, email, display_name, color, remote_account_id, dc, provider_config,
-                sync_window_days, notifications_enabled, signature, last_synced_at, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                sync_window_days, notifications_enabled, signature, group_name, sort_order,
+                last_synced_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             "#,
             params![
                 account.id,
@@ -266,11 +290,15 @@ impl Database {
                 account.sync_window_days,
                 account.notifications_enabled as i64,
                 account.signature,
+                account.group_name,
+                effective_order,
                 account.last_synced_at,
                 account.created_at,
             ],
         )?;
-        Ok(account.clone())
+        let mut inserted = account.clone();
+        inserted.sort_order = effective_order;
+        Ok(inserted)
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>> {
@@ -278,9 +306,10 @@ impl Database {
         let mut stmt = conn.prepare(
             r#"
             SELECT id, provider, email, display_name, color, remote_account_id, dc, provider_config,
-                   sync_window_days, notifications_enabled, signature, last_synced_at, created_at
+                   sync_window_days, notifications_enabled, signature, group_name, sort_order,
+                   last_synced_at, created_at
             FROM accounts
-            ORDER BY created_at ASC
+            ORDER BY sort_order ASC, created_at ASC
             "#,
         )?;
         let rows = stmt.query_map([], map_account)?;
@@ -296,7 +325,8 @@ impl Database {
         conn.query_row(
             r#"
             SELECT id, provider, email, display_name, color, remote_account_id, dc, provider_config,
-                   sync_window_days, notifications_enabled, signature, last_synced_at, created_at
+                   sync_window_days, notifications_enabled, signature, group_name, sort_order,
+                   last_synced_at, created_at
             FROM accounts WHERE id = ?1
             "#,
             params![account_id],
@@ -338,9 +368,36 @@ impl Database {
                 params![req.account_id, v],
             )?;
         }
+        if let Some(v) = &req.group_name {
+            conn.execute(
+                "UPDATE accounts SET group_name = ?2 WHERE id = ?1",
+                params![req.account_id, v.trim()],
+            )?;
+        }
+        if let Some(v) = req.sort_order {
+            conn.execute(
+                "UPDATE accounts SET sort_order = ?2 WHERE id = ?1",
+                params![req.account_id, v],
+            )?;
+        }
         drop(conn);
         self.get_account(&req.account_id)?
             .context("account not found")
+    }
+
+    pub fn reorder_accounts(&self, account_ids: &[String]) -> Result<Vec<Account>> {
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            for (idx, id) in account_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE accounts SET sort_order = ?2 WHERE id = ?1",
+                    params![id, idx as i64],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.list_accounts()
     }
 
     pub fn set_account_last_synced(&self, account_id: &str, ts: i64) -> Result<()> {
@@ -423,6 +480,68 @@ impl Database {
     pub fn find_folder_by_role(&self, account_id: &str, role: &str) -> Result<Option<Folder>> {
         let folders = self.list_folders(Some(account_id))?;
         Ok(folders.into_iter().find(|f| f.role == role))
+    }
+
+    pub fn get_folder(&self, folder_id: &str) -> Result<Option<Folder>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT
+                f.id, f.account_id, f.remote_id, f.name, f.role, f.sort_order,
+                COALESCE(SUM(CASE WHEN m.unread = 1 THEN 1 ELSE 0 END), 0) AS unread_count,
+                COUNT(m.id) AS total_count
+            FROM folders f
+            LEFT JOIN messages m ON m.folder_id = f.id
+            WHERE f.id = ?1
+            GROUP BY f.id
+            "#,
+            params![folder_id],
+            |r| {
+                Ok(Folder {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    remote_id: r.get(2)?,
+                    name: r.get(3)?,
+                    role: r.get(4)?,
+                    sort_order: r.get(5)?,
+                    unread_count: r.get(6)?,
+                    total_count: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn rename_folder(
+        &self,
+        folder_id: &str,
+        new_name: &str,
+        new_remote_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(remote_id) = new_remote_id {
+            conn.execute(
+                "UPDATE folders SET name = ?2, remote_id = ?3 WHERE id = ?1",
+                params![folder_id, new_name, remote_id],
+            )?;
+            conn.execute(
+                "UPDATE messages SET remote_folder_id = ?2 WHERE folder_id = ?1",
+                params![folder_id, remote_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE folders SET name = ?2 WHERE id = ?1",
+                params![folder_id, new_name],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+        Ok(())
     }
 
     pub fn count_folder_messages(&self, account_id: &str, folder_id: &str) -> Result<usize> {
@@ -876,11 +995,29 @@ impl Database {
         }
         if let Some(to_q) = &parsed.to {
             sql_params.push(format!("%{}%", to_q.to_lowercase()).into());
-            where_clauses.push(format!("LOWER(m.to_addrs) LIKE ?{}", sql_params.len()));
+            where_clauses.push(format!(
+                "(LOWER(m.to_addrs) LIKE ?{idx} OR LOWER(m.cc_addrs) LIKE ?{idx})",
+                idx = sql_params.len()
+            ));
         }
         if let Some(subj_q) = &parsed.subject {
             sql_params.push(format!("%{}%", subj_q.to_lowercase()).into());
             where_clauses.push(format!("LOWER(m.subject) LIKE ?{}", sql_params.len()));
+        }
+        if let Some(file_q) = &parsed.filename {
+            sql_params.push(format!("%{}%", file_q.to_lowercase()).into());
+            where_clauses.push(format!(
+                "EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id AND LOWER(att.filename) LIKE ?{})",
+                sql_params.len()
+            ));
+        }
+        if let Some(after_ts) = parsed.after_ts {
+            sql_params.push(after_ts.into());
+            where_clauses.push(format!("m.received_at >= ?{}", sql_params.len()));
+        }
+        if let Some(before_ts) = parsed.before_ts {
+            sql_params.push(before_ts.into());
+            where_clauses.push(format!("m.received_at < ?{}", sql_params.len()));
         }
 
         let (join_fts, highlight_select, rank_select, order_expr) =
@@ -1129,8 +1266,10 @@ fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         sync_window_days: r.get(8)?,
         notifications_enabled: r.get::<_, i64>(9)? != 0,
         signature: r.get(10)?,
-        last_synced_at: r.get(11)?,
-        created_at: r.get(12)?,
+        group_name: r.get(11)?,
+        sort_order: r.get(12)?,
+        last_synced_at: r.get(13)?,
+        created_at: r.get(14)?,
     })
 }
 
@@ -1155,38 +1294,65 @@ struct ParsedSearch {
     from: Option<String>,
     to: Option<String>,
     subject: Option<String>,
+    filename: Option<String>,
     in_folder: Option<String>,
     is_unread: Option<bool>,
     is_starred: Option<bool>,
     has_attachment: bool,
+    after_ts: Option<i64>,
+    before_ts: Option<i64>,
+}
+
+fn parse_ymd_start_ts(raw: &str) -> Option<i64> {
+    let date = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
+    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
 }
 
 fn parse_search_query(raw: &str) -> ParsedSearch {
     let mut parsed = ParsedSearch::default();
     for token in raw.split_whitespace() {
-        if let Some(v) = token.strip_prefix("from:") {
+        let lower = token.to_lowercase();
+        if let Some(v) = lower.strip_prefix("from:") {
             if !v.is_empty() {
-                parsed.from = Some(v.to_string());
+                parsed.from = Some(token[5..].to_string());
             }
-        } else if let Some(v) = token.strip_prefix("to:") {
+        } else if let Some(v) = lower.strip_prefix("to:") {
             if !v.is_empty() {
-                parsed.to = Some(v.to_string());
+                parsed.to = Some(token[3..].to_string());
             }
-        } else if let Some(v) = token.strip_prefix("subject:") {
+        } else if let Some(v) = lower.strip_prefix("subject:") {
             if !v.is_empty() {
-                parsed.subject = Some(v.to_string());
+                parsed.subject = Some(token[8..].to_string());
             }
-        } else if let Some(v) = token.strip_prefix("in:") {
+        } else if let Some(v) = lower.strip_prefix("filename:") {
             if !v.is_empty() {
-                parsed.in_folder = Some(v.to_string());
+                parsed.filename = Some(token[9..].to_string());
             }
-        } else if token.eq_ignore_ascii_case("is:unread") {
+        } else if let Some(v) = lower.strip_prefix("in:") {
+            if !v.is_empty() {
+                parsed.in_folder = Some(token[3..].to_string());
+            }
+        } else if let Some(v) = lower.strip_prefix("after:") {
+            if let Some(ts) = parse_ymd_start_ts(v) {
+                parsed.after_ts = Some(ts);
+            }
+        } else if let Some(v) = lower.strip_prefix("before:") {
+            if let Some(ts) = parse_ymd_start_ts(v) {
+                // Inclusive of the given date's end (< next day)
+                parsed.before_ts = Some(ts + 86_400);
+            }
+        } else if let Some(v) = lower.strip_prefix("date:") {
+            if let Some(ts) = parse_ymd_start_ts(v) {
+                parsed.after_ts = Some(ts);
+                parsed.before_ts = Some(ts + 86_400);
+            }
+        } else if lower == "is:unread" {
             parsed.is_unread = Some(true);
-        } else if token.eq_ignore_ascii_case("is:read") {
+        } else if lower == "is:read" {
             parsed.is_unread = Some(false);
-        } else if token.eq_ignore_ascii_case("is:starred") {
+        } else if lower == "is:starred" {
             parsed.is_starred = Some(true);
-        } else if token.eq_ignore_ascii_case("has:attachment") {
+        } else if lower == "has:attachment" {
             parsed.has_attachment = true;
         } else {
             let clean: String = token
@@ -1266,6 +1432,8 @@ mod tests {
                 sync_window_days: 90,
                 notifications_enabled: true,
                 signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
                 last_synced_at: None,
                 created_at: 1000,
             })

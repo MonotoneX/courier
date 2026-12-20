@@ -85,6 +85,24 @@ pub trait MailProvider: Send + Sync {
     async fn list_contacts(&self) -> Result<Vec<RemoteContact>> {
         Ok(Vec::new())
     }
+
+    async fn create_folder(&self, _name: &str) -> Result<RemoteFolder> {
+        anyhow::bail!("Creating folders is not supported for this provider")
+    }
+
+    /// Renames a custom folder on the remote server.
+    /// Returns `Ok(Some(new_remote_id))` if the provider changed the folder's remote ID (e.g. IMAP).
+    async fn rename_folder(
+        &self,
+        _remote_folder_id: &str,
+        _new_name: &str,
+    ) -> Result<Option<String>> {
+        anyhow::bail!("Renaming folders is not supported for this provider")
+    }
+
+    async fn delete_folder(&self, _remote_folder_id: &str) -> Result<()> {
+        anyhow::bail!("Deleting folders is not supported for this provider")
+    }
 }
 
 /// Strips HTML tags, `<style>`, `<script>`, and comments into normalized plain text

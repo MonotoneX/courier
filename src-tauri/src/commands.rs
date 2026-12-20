@@ -127,6 +127,14 @@ pub fn update_account(
 }
 
 #[tauri::command]
+pub fn reorder_accounts(
+    state: State<'_, Arc<AppState>>,
+    account_ids: Vec<String>,
+) -> AppResult<Vec<Account>> {
+    Ok(state.db.reorder_accounts(&account_ids)?)
+}
+
+#[tauri::command]
 pub fn delete_account(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -272,6 +280,8 @@ pub async fn connect_zoho_account(
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
+        group_name: String::new(),
+        sort_order: 0,
         last_synced_at: None,
         created_at: Utc::now().timestamp(),
     })?;
@@ -350,6 +360,8 @@ pub async fn connect_google_account(
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
+        group_name: String::new(),
+        sort_order: 0,
         last_synced_at: None,
         created_at: Utc::now().timestamp(),
     })?;
@@ -423,6 +435,8 @@ pub async fn connect_microsoft_account(
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
+        group_name: String::new(),
+        sort_order: 0,
         last_synced_at: None,
         created_at: Utc::now().timestamp(),
     })?;
@@ -469,6 +483,8 @@ pub async fn connect_imap_account(
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
+        group_name: String::new(),
+        sort_order: 0,
         last_synced_at: None,
         created_at: Utc::now().timestamp(),
     })?;
@@ -513,6 +529,8 @@ pub async fn connect_ews_account(
         sync_window_days: 90,
         notifications_enabled: true,
         signature: String::new(),
+        group_name: String::new(),
+        sort_order: 0,
         last_synced_at: None,
         created_at: Utc::now().timestamp(),
     })?;
@@ -559,6 +577,103 @@ pub fn list_folders(
     account_id: Option<String>,
 ) -> AppResult<Vec<Folder>> {
     Ok(state.db.list_folders(account_id.as_deref())?)
+}
+
+#[tauri::command]
+pub async fn create_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    name: String,
+) -> AppResult<Folder> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Message("Folder name cannot be empty".into()));
+    }
+    let account = state
+        .db
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::Message("Account not found".into()))?;
+    let provider = state.provider_for(&account)?;
+    let remote = provider.create_folder(trimmed).await?;
+    let id = state.db.upsert_folder(&crate::db::UpsertFolder {
+        account_id: account.id.clone(),
+        remote_id: remote.remote_id,
+        name: remote.name,
+        role: "custom".to_string(),
+        sort_order: remote.sort_order,
+    })?;
+    let folder = state
+        .db
+        .get_folder(&id)?
+        .ok_or_else(|| AppError::Message("Created folder missing".into()))?;
+    let _ = app.emit("mail:synced", ());
+    Ok(folder)
+}
+
+#[tauri::command]
+pub async fn rename_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    folder_id: String,
+    new_name: String,
+) -> AppResult<Folder> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Message("Folder name cannot be empty".into()));
+    }
+    let folder = state
+        .db
+        .get_folder(&folder_id)?
+        .ok_or_else(|| AppError::Message("Folder not found".into()))?;
+    if folder.role != "custom" {
+        return Err(AppError::Message(
+            "Only custom folders can be renamed".into(),
+        ));
+    }
+    let account = state
+        .db
+        .get_account(&folder.account_id)?
+        .ok_or_else(|| AppError::Message("Account not found".into()))?;
+    let provider = state.provider_for(&account)?;
+    let new_remote_id = provider.rename_folder(&folder.remote_id, trimmed).await?;
+    state
+        .db
+        .rename_folder(&folder.id, trimmed, new_remote_id.as_deref())?;
+    let updated = state
+        .db
+        .get_folder(&folder.id)?
+        .ok_or_else(|| AppError::Message("Renamed folder missing".into()))?;
+    let _ = app.emit("mail:synced", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    folder_id: String,
+) -> AppResult<()> {
+    let folder = state
+        .db
+        .get_folder(&folder_id)?
+        .ok_or_else(|| AppError::Message("Folder not found".into()))?;
+    if folder.role != "custom" {
+        return Err(AppError::Message(
+            "Only custom folders can be deleted".into(),
+        ));
+    }
+    let account = state
+        .db
+        .get_account(&folder.account_id)?
+        .ok_or_else(|| AppError::Message("Account not found".into()))?;
+    let provider = state.provider_for(&account)?;
+    provider.delete_folder(&folder.remote_id).await?;
+    state.db.delete_folder(&folder.id)?;
+    let unread = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread);
+    let _ = app.emit("mail:synced", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -845,9 +960,12 @@ pub async fn trash_thread(
         if let Some(account) = state.db.get_account(&account_id)? {
             if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
-                    let _ = provider
+                    if let Err(err) = provider
                         .move_message(&m.remote_id, &trash_folder.remote_id)
-                        .await;
+                        .await
+                    {
+                        warn!("Remote trash failed for {}: {err}", m.remote_id);
+                    }
                 }
             }
         }
@@ -856,9 +974,12 @@ pub async fn trash_thread(
         if let Some(account) = state.db.get_account(&account_id)? {
             if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
-                    let _ = provider
+                    if let Err(err) = provider
                         .delete_message(&m.remote_folder_id, &m.remote_id)
-                        .await;
+                        .await
+                    {
+                        warn!("Remote delete failed for {}: {err}", m.remote_id);
+                    }
                 }
             }
         }

@@ -28,6 +28,8 @@ const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const GMAIL_ARCHIVE_QUERY: &str =
+    "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats";
 const PEOPLE_API_URL: &str = "https://people.googleapis.com/v1/people/me/connections";
 
 #[derive(Debug, Clone)]
@@ -695,6 +697,74 @@ impl MailProvider for GoogleProvider {
         Ok(folders)
     }
 
+    async fn create_folder(&self, name: &str) -> Result<RemoteFolder> {
+        let token = self.access_token().await?;
+        let url = format!("{GMAIL_API_BASE}/labels");
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "name": name,
+                "labelListVisibility": "labelShow",
+                "messageListVisibility": "show"
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Gmail create_folder failed ({status}): {txt}");
+        }
+        let label: GmailLabel = resp.json().await?;
+        Ok(RemoteFolder {
+            remote_id: label.id,
+            name: label.name,
+            role: "custom".to_string(),
+            sort_order: 50,
+        })
+    }
+
+    async fn rename_folder(
+        &self,
+        remote_folder_id: &str,
+        new_name: &str,
+    ) -> Result<Option<String>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{GMAIL_API_BASE}/labels/{}",
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": new_name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Gmail rename_folder failed ({status}): {txt}");
+        }
+        Ok(None)
+    }
+
+    async fn delete_folder(&self, remote_folder_id: &str) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{GMAIL_API_BASE}/labels/{}",
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Gmail delete_folder failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
     async fn list_messages(
         &self,
         remote_folder_id: &str,
@@ -722,7 +792,7 @@ impl MailProvider for GoogleProvider {
             let mut url = format!("{GMAIL_API_BASE}/messages?maxResults={need}");
             if is_archive {
                 url.push_str("&q=");
-                url.push_str(&urlencoding::encode("-in:inbox -in:spam -in:trash"));
+                url.push_str(&urlencoding::encode(GMAIL_ARCHIVE_QUERY));
             } else if !is_all {
                 url.push_str("&labelIds=");
                 url.push_str(&urlencoding::encode(remote_folder_id));
@@ -1026,7 +1096,14 @@ impl MailProvider for GoogleProvider {
                 "{GMAIL_API_BASE}/messages/{}/trash",
                 urlencoding::encode(remote_message_id)
             );
-            let resp = self.http.post(&url).bearer_auth(&token).send().await?;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&token)
+                .header(reqwest::header::CONTENT_LENGTH, 0)
+                .body("")
+                .send()
+                .await?;
             let status = resp.status();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
@@ -1068,7 +1145,14 @@ impl MailProvider for GoogleProvider {
             "{GMAIL_API_BASE}/messages/{}/trash",
             urlencoding::encode(remote_message_id)
         );
-        let resp = self.http.post(&url).bearer_auth(&token).send().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .body("")
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let txt = resp.text().await.unwrap_or_default();
@@ -1168,5 +1252,20 @@ impl MailProvider for GoogleProvider {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GMAIL_ARCHIVE_QUERY;
+
+    #[test]
+    fn archive_query_excludes_sent_and_drafts() {
+        for excluded in ["-in:inbox", "-in:spam", "-in:trash", "-in:sent", "-in:draft"] {
+            assert!(
+                GMAIL_ARCHIVE_QUERY.contains(excluded),
+                "archive query missing {excluded}: {GMAIL_ARCHIVE_QUERY}"
+            );
+        }
     }
 }

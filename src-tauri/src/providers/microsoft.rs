@@ -450,6 +450,70 @@ impl MailProvider for MicrosoftProvider {
         Ok(folders)
     }
 
+    async fn create_folder(&self, name: &str) -> Result<RemoteFolder> {
+        let token = self.access_token().await?;
+        let url = format!("{GRAPH_BASE}/me/mailFolders");
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "displayName": name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Microsoft create_folder failed ({status}): {txt}");
+        }
+        let folder: GraphMailFolder = resp.json().await?;
+        Ok(RemoteFolder {
+            remote_id: folder.id,
+            name: folder.display_name,
+            role: "custom".to_string(),
+            sort_order: 50,
+        })
+    }
+
+    async fn rename_folder(
+        &self,
+        remote_folder_id: &str,
+        new_name: &str,
+    ) -> Result<Option<String>> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{GRAPH_BASE}/me/mailFolders/{}",
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "displayName": new_name }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Microsoft rename_folder failed ({status}): {txt}");
+        }
+        Ok(None)
+    }
+
+    async fn delete_folder(&self, remote_folder_id: &str) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{GRAPH_BASE}/me/mailFolders/{}",
+            urlencoding::encode(remote_folder_id)
+        );
+        let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Microsoft delete_folder failed ({status}): {txt}");
+        }
+        Ok(())
+    }
+
     async fn list_messages(
         &self,
         remote_folder_id: &str,
