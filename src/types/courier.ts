@@ -17,6 +17,8 @@ export interface Account {
   syncWindowDays: number;
   notificationsEnabled: boolean;
   signature: string;
+  groupName: string;
+  sortOrder: number;
   lastSyncedAt: number | null;
   createdAt: number;
 }
@@ -200,10 +202,13 @@ export interface AccountUpdateRequest {
   syncWindowDays?: number | null;
   notificationsEnabled?: boolean | null;
   signature?: string | null;
+  groupName?: string | null;
+  sortOrder?: number | null;
 }
 
 export interface AppSettings {
   theme: "dark" | "light" | "system";
+  emailDarkMode: boolean;
   uiScale: number;
   uiFontSize: number;
   readingFontSize: number;

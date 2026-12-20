@@ -31,6 +31,8 @@ export const api = {
   listAccounts: () => invoke<Account[]>("list_accounts"),
   updateAccount: (req: AccountUpdateRequest) =>
     invoke<Account>("update_account", { req }),
+  reorderAccounts: (accountIds: string[]) =>
+    invoke<Account[]>("reorder_accounts", { accountIds }),
   deleteAccount: (accountId: string) =>
     invoke<void>("delete_account", { accountId }),
   getProviderCredentialsStatus: () =>
@@ -56,6 +58,12 @@ export const api = {
   // Folders & Threads
   listFolders: (accountId?: string | null) =>
     invoke<Folder[]>("list_folders", { accountId: accountId ?? null }),
+  createFolder: (accountId: string, name: string) =>
+    invoke<Folder>("create_folder", { accountId, name }),
+  renameFolder: (folderId: string, newName: string) =>
+    invoke<Folder>("rename_folder", { folderId, newName }),
+  deleteFolder: (folderId: string) =>
+    invoke<void>("delete_folder", { folderId }),
   listThreads: (params: {
     accountId?: string | null;
     folderId?: string | null;

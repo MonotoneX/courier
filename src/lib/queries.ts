@@ -26,6 +26,7 @@ import type {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
+  emailDarkMode: true,
   uiScale: 1,
   uiFontSize: 16,
   readingFontSize: 18,
@@ -102,6 +103,16 @@ export function useUpdateAccount() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.accounts });
       void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+  });
+}
+
+export function useReorderAccounts() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountIds: string[]) => api.reorderAccounts(accountIds),
+    onSuccess: (updated) => {
+      qc.setQueryData(queryKeys.accounts, updated);
     },
   });
 }
@@ -209,6 +220,39 @@ export function useFolders(accountId?: string | null) {
     queryKey: queryKeys.folders(accountId),
     queryFn: () => api.listFolders(accountId),
     staleTime: 15_000,
+  });
+}
+
+export function useCreateFolder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ accountId, name }: { accountId: string; name: string }) =>
+      api.createFolder(accountId, name),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    },
+  });
+}
+
+export function useRenameFolder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ folderId, newName }: { folderId: string; newName: string }) =>
+      api.renameFolder(folderId, newName),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    },
+  });
+}
+
+export function useDeleteFolder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (folderId: string) => api.deleteFolder(folderId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
   });
 }
 
