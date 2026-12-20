@@ -32,7 +32,7 @@ Courier is a lightweight Linux email client (Tauri v2, Rust, React, SQLite). Kee
 
 - **Design tokens (`src/index.css`)**: Style with the Vercel monochrome CSS variables (`--bg`, `--surface`, `--surface-2`, `--border`, `--fg`, `--fg-muted`, `--accent`, `--danger`) and bundled `@fontsource-variable/geist` / `@fontsource-variable/geist-mono` imported in `src/main.tsx`.
 - **Typography & Linux WebKitGTK**: Preserve `html { font-size: calc(var(--ui-font-size) * var(--ui-scale) * 1.25); }` (125% re-baselined as 100%) and `-webkit-font-smoothing: auto` on `body` for crisp Linux WebKitGTK text rendering.
-- **HTML email rendering (`src/components/ThreadView.tsx`)**: Sanitize message HTML with DOMPurify and render it inside a sandboxed iframe. Respect remote-image blocking (bypassed only for senders in `trusted_senders`) and keep light-paper auto-detection active for styled newsletters in dark mode.
+- **HTML email rendering (`src/components/ThreadView.tsx`)**: Sanitize message HTML with DOMPurify and render it inside an isolated Shadow DOM (`ShadowEmailBody`; avoid `box-shadow` on the tall email container, it drops WebKitGTK software-composited scrolling to ~5 FPS). Respect remote-image blocking (bypassed only for senders in `trusted_senders`) and keep light-paper auto-detection active for styled newsletters in dark mode.
 
 ## Context Pointers
 
