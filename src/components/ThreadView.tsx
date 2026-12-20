@@ -49,6 +49,20 @@ import {
   AttachmentPreviewModal,
   isWebviewPreviewable,
 } from "@/components/AttachmentPreviewModal";
+import {
+  adaptEmailHtmlForTheme,
+  DARK_EMAIL_BG_HEX,
+  DARK_EMAIL_BORDER_HEX,
+  DARK_EMAIL_FG_HEX,
+  DARK_EMAIL_LINK_HEX,
+  DARK_EMAIL_MUTED_HEX,
+  LIGHT_EMAIL_BG_HEX,
+  LIGHT_EMAIL_BORDER_HEX,
+  LIGHT_EMAIL_FG_HEX,
+  LIGHT_EMAIL_LINK_HEX,
+  LIGHT_EMAIL_MUTED_HEX,
+} from "@/lib/emailTheme";
+import { useIsDarkTheme } from "@/lib/theme";
 import { useUiStore } from "@/store/uiStore";
 import type {
   AttachmentMeta,
@@ -134,23 +148,30 @@ function isRichStyledHtml(html: string): boolean {
 function ShadowEmailBody({
   sanitizedHtml,
   renderDark,
+  framedLight,
   readingFontSize,
 }: {
   sanitizedHtml: string;
   renderDark: boolean;
+  framedLight: boolean;
   readingFontSize: number;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const adaptedHtml = useMemo(
+    () => adaptEmailHtmlForTheme(sanitizedHtml, renderDark),
+    [sanitizedHtml, renderDark],
+  );
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const shadow = host.shadowRoot ?? host.attachShadow({ mode: "open" });
 
-    const bg = renderDark ? "#0a0a0a" : "#ffffff";
-    const fg = renderDark ? "#f4f4f5" : "#18181b";
-    const muted = renderDark ? "#a1a1aa" : "#52525b";
-    const border = renderDark ? "#27272a" : "#e4e4e7";
+    const bg = renderDark ? DARK_EMAIL_BG_HEX : LIGHT_EMAIL_BG_HEX;
+    const fg = renderDark ? DARK_EMAIL_FG_HEX : LIGHT_EMAIL_FG_HEX;
+    const muted = renderDark ? DARK_EMAIL_MUTED_HEX : LIGHT_EMAIL_MUTED_HEX;
+    const border = renderDark ? DARK_EMAIL_BORDER_HEX : LIGHT_EMAIL_BORDER_HEX;
+    const link = renderDark ? DARK_EMAIL_LINK_HEX : LIGHT_EMAIL_LINK_HEX;
 
     shadow.innerHTML = `<style>
   :host {
@@ -175,7 +196,7 @@ function ShadowEmailBody({
   .email-root *, .email-root *::before, .email-root *::after {
     box-sizing: border-box;
   }
-  .email-root a { color: #0070f3; }
+  .email-root a { color: ${link}; }
   .email-root img {
     max-width: 100%;
     height: auto;
@@ -193,7 +214,7 @@ function ShadowEmailBody({
   }
   .email-root table { max-width: 100% !important; }
   .email-root hr { border: none; border-top: 1px solid ${border}; }
-</style><div class="email-root">${sanitizedHtml}</div>`;
+</style><div class="email-root">${adaptedHtml}</div>`;
 
     // Ensure all links open externally and images decode asynchronously
     shadow.querySelectorAll("a").forEach((a) => {
@@ -204,15 +225,52 @@ function ShadowEmailBody({
       img.setAttribute("decoding", "async");
       img.setAttribute("loading", "lazy");
     });
-  }, [sanitizedHtml, renderDark, readingFontSize]);
+
+    // Normalize tiny inline body font sizes (e.g. Zoho webmail's hardcoded `10pt` / `13px`)
+    // so they respect Courier's Reading Pane Font Size and match replies.
+    const rootEl = shadow.querySelector(".email-root");
+    if (rootEl) {
+      rootEl.querySelectorAll("font[size]").forEach((el) => {
+        const sizeAttr = Number(el.getAttribute("size"));
+        if (!Number.isNaN(sizeAttr) && sizeAttr <= 3) {
+          el.removeAttribute("size");
+        }
+      });
+
+      rootEl.querySelectorAll<HTMLElement>("[style]").forEach((el) => {
+        const raw = el.style.fontSize?.trim().toLowerCase();
+        if (!raw) return;
+        let px: number | null = null;
+        if (raw.endsWith("pt")) {
+          const val = parseFloat(raw);
+          if (!Number.isNaN(val)) px = val * (96 / 72);
+        } else if (raw.endsWith("px")) {
+          const val = parseFloat(raw);
+          if (!Number.isNaN(val)) px = val;
+        } else if (
+          raw === "xx-small" ||
+          raw === "x-small" ||
+          raw === "small" ||
+          raw === "smaller"
+        ) {
+          px = 12;
+        }
+        if (px !== null && px >= 10 && px <= 14.5 && readingFontSize > px) {
+          el.style.removeProperty("font-size");
+        }
+      });
+    }
+  }, [adaptedHtml, renderDark, readingFontSize]);
 
   return (
     <div
       ref={hostRef}
       className={`w-full overflow-hidden ${
         renderDark
-          ? "bg-[#0a0a0a]"
-          : "rounded-md border border-border bg-white"
+          ? "bg-[#1a1a1d]"
+          : framedLight
+            ? "rounded-md border border-border bg-white"
+            : "bg-white"
       }`}
     />
   );
@@ -239,6 +297,7 @@ export function ThreadView({
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
+  const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
@@ -296,11 +355,12 @@ export function ThreadView({
     [trustedSenders],
   );
 
-  const isDarkTheme = useMemo(() => {
-    if (settings.theme === "dark") return true;
-    if (settings.theme === "light") return false;
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
-  }, [settings.theme]);
+  const isDarkTheme = useIsDarkTheme(settings.theme);
+
+  // Clear per-message overrides whenever the global theme or email dark-mode preference changes
+  useEffect(() => {
+    setForceDarkMap({});
+  }, [settings.theme, settings.emailDarkMode]);
 
   if (!selectedThread) {
     return (
@@ -460,7 +520,7 @@ export function ThreadView({
             {decodeHtmlEntities(threadSubject)}
           </h1>
           {messages.length > 1 && (
-            <span className="shrink-0 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[0.68rem] text-fg-muted">
+            <span className="shrink-0 rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-xs text-fg-muted">
               {messages.length}
             </span>
           )}
@@ -488,7 +548,7 @@ export function ThreadView({
               <button
                 type="button"
                 onClick={() => startReply("reply", latestMessage)}
-                title="Reply"
+                title="Reply to latest message"
                 className="flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
               >
                 <Reply className="h-3.5 w-3.5" />
@@ -497,7 +557,7 @@ export function ThreadView({
               <button
                 type="button"
                 onClick={() => startReply("replyAll", latestMessage)}
-                title="Reply All"
+                title="Reply All to latest message"
                 className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg"
               >
                 <ReplyAll className="h-3.5 w-3.5" />
@@ -505,7 +565,7 @@ export function ThreadView({
               <button
                 type="button"
                 onClick={() => startReply("forward", latestMessage)}
-                title="Forward"
+                title="Forward latest message"
                 className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-fg"
               >
                 <Forward className="h-3.5 w-3.5" />
@@ -517,12 +577,18 @@ export function ThreadView({
           <button
             type="button"
             onClick={() => {
-              archiveThread.mutate(selectedThread, {
-                onSuccess: () => {
-                  showToast("Thread archived");
-                  setSelectedThread(null);
-                },
+              const target = {
+                accountId: selectedThread.accountId,
+                threadId: selectedThread.threadId,
+              };
+              scheduleUndoAction({
+                kind: "archive",
+                label: "Thread archived",
+                accountId: target.accountId,
+                threadId: target.threadId,
+                onCommit: () => archiveThread.mutate(target),
               });
+              setSelectedThread(null);
             }}
             title="Archive (e)"
             className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
@@ -533,12 +599,18 @@ export function ThreadView({
           <button
             type="button"
             onClick={() => {
-              trashThread.mutate(selectedThread, {
-                onSuccess: () => {
-                  showToast("Moved to Trash");
-                  setSelectedThread(null);
-                },
+              const target = {
+                accountId: selectedThread.accountId,
+                threadId: selectedThread.threadId,
+              };
+              scheduleUndoAction({
+                kind: "trash",
+                label: "Moved to Trash",
+                accountId: target.accountId,
+                threadId: target.threadId,
+                onCommit: () => trashThread.mutate(target),
               });
+              setSelectedThread(null);
             }}
             title="Trash (#)"
             className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
@@ -556,7 +628,7 @@ export function ThreadView({
             }
             title={anyStarred ? "Unstar (s)" : "Star (s)"}
             className={`rounded-md p-1.5 transition-colors hover:bg-surface-2 ${
-              anyStarred ? "text-amber-400" : "text-fg-muted hover:text-fg"
+              anyStarred ? "text-amber-500 dark:text-amber-400" : "text-fg-muted hover:text-fg"
             }`}
           >
             <Star className={`h-3.5 w-3.5 ${anyStarred ? "fill-amber-400" : ""}`} />
@@ -609,11 +681,14 @@ export function ThreadView({
                 : null;
 
             const richHtml = sanitized ? isRichStyledHtml(sanitized.html) : false;
-            const defaultDarkForMsg = isDarkTheme && !richHtml;
+            const adaptLightEmails = settings.emailDarkMode ?? true;
+            const defaultDarkForMsg =
+              isDarkTheme && (adaptLightEmails || !richHtml);
             const renderDark =
               forceDarkMap[msg.id] !== undefined
                 ? forceDarkMap[msg.id]
                 : defaultDarkForMsg;
+            const framedLight = !renderDark && isDarkTheme;
 
             const hasHtmlBody = Boolean(sanitized);
 
@@ -694,7 +769,7 @@ export function ThreadView({
                   <div className="flex shrink-0 items-center gap-2">
                     {(msg.hasAttachments || visibleAttachments.length > 0) && (
                       <span
-                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[0.72rem] font-medium text-sky-400"
+                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 dark:bg-sky-500/15 px-2 py-0.5 text-[0.72rem] font-medium text-sky-600 dark:text-sky-400"
                         title="This message contains attachments"
                       >
                         <Paperclip className="h-3 w-3 shrink-0" />
@@ -725,8 +800,8 @@ export function ThreadView({
                         }}
                         title={
                           renderDark
-                            ? "Switch email to light background"
-                            : "Switch email to dark background"
+                            ? "View original light email"
+                            : "View email in dark mode"
                         }
                         className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
                       >
@@ -738,17 +813,41 @@ export function ThreadView({
                       </button>
                     )}
                     {isExpanded && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          startReply("reply", msg);
-                        }}
-                        title="Reply to this message"
-                        className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
-                      >
-                        <Reply className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startReply("reply", msg);
+                          }}
+                          title="Reply to this message"
+                          className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startReply("replyAll", msg);
+                          }}
+                          title="Reply All to this message"
+                          className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                        >
+                          <ReplyAll className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startReply("forward", msg);
+                          }}
+                          title="Forward this message"
+                          className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                        >
+                          <Forward className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     )}
                     {isExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
@@ -802,11 +901,12 @@ export function ThreadView({
                     )}
 
                     {/* Body */}
-                    <div className={renderDark ? "p-0" : "p-3 bg-surface/40"}>
+                    <div className={framedLight ? "p-3 bg-surface/40" : "p-0"}>
                       {sanitized ? (
                         <ShadowEmailBody
                           sanitizedHtml={sanitized.html}
                           renderDark={renderDark}
+                          framedLight={framedLight}
                           readingFontSize={settings.readingFontSize}
                         />
                       ) : (
@@ -824,7 +924,7 @@ export function ThreadView({
                     {/* Attachments */}
                     {visibleAttachments.length > 0 && (
                       <div className="border-t border-border bg-surface/50 px-4 py-3">
-                        <div className="mb-2 flex items-center gap-1.5 text-[0.72rem] font-medium uppercase tracking-wider text-sky-400">
+                        <div className="mb-2 flex items-center gap-1.5 text-[0.72rem] font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
                           <Paperclip className="h-3.5 w-3.5" />
                           <span>
                             {visibleAttachments.length} Attachment
@@ -856,15 +956,15 @@ export function ThreadView({
                                   className="flex items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-2 disabled:opacity-60"
                                 >
                                   {canPreview ? (
-                                    <Eye className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                    <Eye className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
                                   ) : (
-                                    <Download className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                    <Download className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
                                   )}
                                   <div className="min-w-0">
                                     <div className="max-w-[14rem] truncate font-medium text-fg">
                                       {att.filename}
                                     </div>
-                                    <div className="font-mono text-[0.68rem] text-fg-muted">
+                                    <div className="font-mono text-xs text-fg-muted">
                                       {formatBytes(att.sizeBytes)}
                                       {canPreview ? " · Preview" : " · Download"}
                                     </div>

@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import DOMPurify from "dompurify";
 import {
   Archive,
+  Check,
+  ChevronDown,
+  Filter,
   Loader2,
   Mail,
   MailOpen,
@@ -37,7 +42,62 @@ import {
 import { useUiStore } from "@/store/uiStore";
 import type { ThreadSummary } from "@/types/courier";
 
-const SEARCH_OPERATORS = ["from:", "is:unread", "has:attachment"] as const;
+const SEARCH_OPERATORS: Array<{
+  op: string;
+  desc: string;
+  example: string;
+}> = [
+  {
+    op: "from:",
+    desc: "Filter by sender name or email address",
+    example: "from:alice@example.com",
+  },
+  {
+    op: "to:",
+    desc: "Filter by To or Cc recipient address",
+    example: "to:team@company.com",
+  },
+  {
+    op: "subject:",
+    desc: "Match text inside the email subject line",
+    example: "subject:invoice",
+  },
+  {
+    op: "is:unread",
+    desc: "Show only unread conversations",
+    example: "is:unread",
+  },
+  {
+    op: "is:starred",
+    desc: "Show only starred conversations",
+    example: "is:starred",
+  },
+  {
+    op: "has:attachment",
+    desc: "Show only emails that include attachments",
+    example: "has:attachment",
+  },
+  {
+    op: "filename:",
+    desc: "Match attachment file names or extensions",
+    example: "filename:pdf",
+  },
+  {
+    op: "after:",
+    desc: "Show emails received on or after a date (YYYY-MM-DD)",
+    example: "after:2026-12-01",
+  },
+  {
+    op: "before:",
+    desc: "Show emails received on or before a date (YYYY-MM-DD)",
+    example: "before:2026-12-31",
+  },
+  {
+    op: "in:",
+    desc: "Limit results to a specific folder name or role",
+    example: "in:sent",
+  },
+];
 
 function sanitizeHighlight(html: string): string {
   return DOMPurify.sanitize(html, {
@@ -64,18 +124,23 @@ export function ThreadList() {
   const selectedFolderId = useUiStore((s) => s.selectedFolderId);
   const selectedFolderRole = useUiStore((s) => s.selectedFolderRole);
   const starredOnly = useUiStore((s) => s.starredOnly);
+  const unifiedFilterAccountId = useUiStore((s) => s.unifiedFilterAccountId);
   const selectedThread = useUiStore((s) => s.selectedThread);
   const searchText = useUiStore((s) => s.searchText);
   const fuzzySearch = useUiStore((s) => s.fuzzySearch);
   const composerOpen = useUiStore((s) => s.composerState.open);
   const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
   const accountWizardOpen = useUiStore((s) => s.accountWizardOpen);
+  const hiddenThreadKeys = useUiStore((s) => s.hiddenThreadKeys);
 
+  const setUnifiedFilterAccountId = useUiStore(
+    (s) => s.setUnifiedFilterAccountId,
+  );
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const setSearchText = useUiStore((s) => s.setSearchText);
   const toggleFuzzySearch = useUiStore((s) => s.toggleFuzzySearch);
-  const showToast = useUiStore((s) => s.showToast);
+  const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
   const queryClient = useQueryClient();
 
   const [searchFocused, setSearchFocused] = useState(false);
@@ -89,16 +154,23 @@ export function ThreadList() {
   const { data: folders = [] } = useFolders(selectedAccountId);
   const loadMoreMessages = useLoadMoreMessages();
 
-  // Reset pagination when switching folder/account
+  // Reset pagination when switching folder/account/filter
   useEffect(() => {
     setLocalLimit(100);
     setReachedRemoteEnd(false);
-  }, [selectedAccountId, selectedFolderId, selectedFolderRole, starredOnly]);
+  }, [
+    selectedAccountId,
+    unifiedFilterAccountId,
+    selectedFolderId,
+    selectedFolderRole,
+    starredOnly,
+  ]);
 
+  const effectiveAccountId = selectedAccountId ?? unifiedFilterAccountId;
   const isSearching = searchText.trim().length > 0;
 
   const threadsQuery = useThreads({
-    accountId: selectedAccountId,
+    accountId: effectiveAccountId,
     folderId: selectedFolderId,
     folderRole: selectedFolderRole,
     starredOnly,
@@ -109,7 +181,7 @@ export function ThreadList() {
   const searchQuery = useSearchThreads(
     {
       query: searchText.trim(),
-      accountId: selectedAccountId,
+      accountId: effectiveAccountId,
       folderRole: selectedFolderRole,
       fuzzy: fuzzySearch,
       limit: 100,
@@ -117,9 +189,16 @@ export function ThreadList() {
     isSearching,
   );
 
-  const threads: ThreadSummary[] = isSearching
+  const rawThreads: ThreadSummary[] = isSearching
     ? (searchQuery.data ?? [])
     : (threadsQuery.data ?? []);
+  const threads = useMemo(
+    () =>
+      rawThreads.filter(
+        (t) => !hiddenThreadKeys[`${t.accountId}:${t.threadId}`],
+      ),
+    [rawThreads, hiddenThreadKeys],
+  );
   const isLoading = isSearching ? searchQuery.isLoading : threadsQuery.isLoading;
   const activeError = isSearching ? searchQuery.error : threadsQuery.error;
 
@@ -228,12 +307,17 @@ export function ThreadList() {
 
         if (e.key === "e") {
           e.preventDefault();
-          archiveThread.mutate(
-            { accountId: current.accountId, threadId: current.threadId },
-            {
-              onSuccess: () => showToast("Thread archived"),
-            },
-          );
+          const target = {
+            accountId: current.accountId,
+            threadId: current.threadId,
+          };
+          scheduleUndoAction({
+            kind: "archive",
+            label: "Thread archived",
+            accountId: target.accountId,
+            threadId: target.threadId,
+            onCommit: () => archiveThread.mutate(target),
+          });
           const next = threads[currentIndex + 1] ?? threads[currentIndex - 1];
           setSelectedThread(
             next
@@ -242,12 +326,17 @@ export function ThreadList() {
           );
         } else if (e.key === "#") {
           e.preventDefault();
-          trashThread.mutate(
-            { accountId: current.accountId, threadId: current.threadId },
-            {
-              onSuccess: () => showToast("Moved to Trash"),
-            },
-          );
+          const target = {
+            accountId: current.accountId,
+            threadId: current.threadId,
+          };
+          scheduleUndoAction({
+            kind: "trash",
+            label: "Moved to Trash",
+            accountId: target.accountId,
+            threadId: target.threadId,
+            onCommit: () => trashThread.mutate(target),
+          });
           const next = threads[currentIndex + 1] ?? threads[currentIndex - 1];
           setSelectedThread(
             next
@@ -287,7 +376,7 @@ export function ThreadList() {
     trashThread,
     toggleStarred,
     toggleUnread,
-    showToast,
+    scheduleUndoAction,
   ]);
 
   const insertOperator = (op: string) => {
@@ -304,7 +393,7 @@ export function ThreadList() {
         <h2 className="truncate text-sm font-semibold tracking-tight text-fg">
           {headerTitle}
         </h2>
-        <span className="ml-2 shrink-0 font-mono text-[0.7rem] text-fg-muted">
+        <span className="ml-2 shrink-0 font-mono text-xs text-fg-muted">
           {threads.length}
         </span>
       </div>
@@ -341,35 +430,150 @@ export function ThreadList() {
             type="button"
             onClick={toggleFuzzySearch}
             title="Toggle fuzzy search"
-            className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[0.65rem] font-medium transition-colors ${
+            className={`flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
               fuzzySearch
                 ? "border-accent/50 bg-accent/15 text-accent"
                 : "border-border bg-bg text-fg-muted hover:border-border-strong hover:text-fg"
             }`}
           >
-            <Sparkles className="h-2.5 w-2.5" />
+            <Sparkles className="h-3 w-3" />
             Fuzzy
           </button>
         </div>
 
         {(searchFocused || isSearching) && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1">
-            {SEARCH_OPERATORS.map((op) => (
-              <button
-                key={op}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  insertOperator(op);
-                }}
-                className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[0.65rem] text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-              >
-                {op}
-              </button>
-            ))}
-          </div>
+          <Tooltip.Provider delayDuration={150}>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {SEARCH_OPERATORS.map(({ op, desc, example }) => (
+                <Tooltip.Root key={op}>
+                  <Tooltip.Trigger asChild>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        insertOperator(op);
+                      }}
+                      className="rounded border border-border bg-surface px-2 py-0.5 font-mono text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+                    >
+                      {op}
+                    </button>
+                  </Tooltip.Trigger>
+                  <Tooltip.Portal>
+                    <Tooltip.Content
+                      side="bottom"
+                      align="start"
+                      sideOffset={6}
+                      className="z-50 max-w-xs rounded-lg border border-border-strong bg-surface px-3 py-2 text-xs shadow-xl"
+                    >
+                      <div className="font-semibold text-fg">{op}</div>
+                      <div className="mt-0.5 text-fg-muted">{desc}</div>
+                      <div className="mt-1 font-mono text-[0.72rem] text-accent">
+                        e.g. {example}
+                      </div>
+                      <Tooltip.Arrow className="fill-border-strong" />
+                    </Tooltip.Content>
+                  </Tooltip.Portal>
+                </Tooltip.Root>
+              ))}
+            </div>
+          </Tooltip.Provider>
         )}
       </div>
+
+      {/* Unified quick account filter dropdown */}
+      {!selectedAccountId && accounts.length > 1 && (() => {
+        const activeFilterAcc =
+          accounts.find((a) => a.id === unifiedFilterAccountId) ?? null;
+        return (
+          <div className="shrink-0 border-b border-border bg-surface/40 px-2.5 py-2">
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg transition-colors hover:border-border-strong focus:border-accent focus:outline-none"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {activeFilterAcc ? (
+                      <>
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: activeFilterAcc.color || "#0070f3",
+                          }}
+                        />
+                        <span className="truncate font-medium">
+                          {activeFilterAcc.displayName || activeFilterAcc.email}
+                        </span>
+                        <span className="truncate font-mono text-fg-muted">
+                          ({activeFilterAcc.email})
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Filter className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                        <span className="text-fg-muted">
+                          All accounts ({accounts.length})
+                        </span>
+                      </>
+                    )}
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  side="bottom"
+                  align="start"
+                  sideOffset={4}
+                  className="z-50 max-h-72 w-[var(--radix-dropdown-menu-trigger-width)] overflow-y-auto rounded-lg border border-border-strong bg-surface p-1 shadow-2xl"
+                >
+                  <DropdownMenu.Item
+                    onSelect={() => setUnifiedFilterAccountId(null)}
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-fg outline-none hover:bg-surface-2 focus:bg-surface-2"
+                  >
+                    <span className="flex items-center gap-2 font-medium">
+                      <Filter className="h-3.5 w-3.5 text-fg-muted" />
+                      All accounts ({accounts.length})
+                    </span>
+                    {unifiedFilterAccountId === null && (
+                      <Check className="h-3.5 w-3.5 text-accent" />
+                    )}
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                  {accounts.map((acc) => {
+                    const selected = unifiedFilterAccountId === acc.id;
+                    return (
+                      <DropdownMenu.Item
+                        key={acc.id}
+                        onSelect={() => setUnifiedFilterAccountId(acc.id)}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs outline-none hover:bg-surface-2 focus:bg-surface-2"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: acc.color || "#0070f3" }}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-fg">
+                              {acc.displayName || acc.email}
+                            </div>
+                            <div className="truncate font-mono text-xs text-fg-muted">
+                              {acc.email}
+                            </div>
+                          </div>
+                        </div>
+                        {selected && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-accent" />
+                        )}
+                      </DropdownMenu.Item>
+                    );
+                  })}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+        );
+      })()}
 
       {/* Virtualized thread rows */}
       <div
@@ -385,7 +589,7 @@ export function ThreadList() {
           } else if (!reachedRemoteEnd && accounts.length > 0) {
             loadMoreMessages.mutate(
               {
-                accountId: selectedAccountId,
+                accountId: effectiveAccountId,
                 folderId: selectedFolderId,
                 folderRole: selectedFolderRole,
               },
@@ -433,6 +637,40 @@ export function ThreadList() {
                 ? `Try toggling Fuzzy search or adjusting "${searchText.trim()}"`
                 : "Messages in this mailbox will appear here."}
             </p>
+            {!isSearching && !starredOnly && accounts.length > 0 && !reachedRemoteEnd && (
+              <button
+                type="button"
+                disabled={loadMoreMessages.isPending}
+                onClick={() => {
+                  loadMoreMessages.mutate(
+                    {
+                      accountId: effectiveAccountId,
+                      folderId: selectedFolderId,
+                      folderRole: selectedFolderRole,
+                    },
+                    {
+                      onSuccess: (added) => {
+                        if (added === 0) {
+                          setReachedRemoteEnd(true);
+                        } else {
+                          setLocalLimit((prev) => prev + added);
+                        }
+                      },
+                    },
+                  );
+                }}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg disabled:opacity-50"
+              >
+                {loadMoreMessages.isPending ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                    Loading older emails…
+                  </>
+                ) : (
+                  "Load older emails"
+                )}
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -583,7 +821,7 @@ export function ThreadList() {
                       <div className="flex shrink-0 items-center gap-1.5">
                         {thread.hasAttachments && (
                           <Paperclip
-                            className="h-3.5 w-3.5 text-sky-400"
+                            className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400"
                             aria-label="Has attachments"
                           />
                         )}
@@ -597,15 +835,20 @@ export function ThreadList() {
                             title="Archive (e)"
                             onClick={(e) => {
                               e.stopPropagation();
-                              archiveThread.mutate(
-                                {
-                                  accountId: thread.accountId,
-                                  threadId: thread.threadId,
-                                },
-                                {
-                                  onSuccess: () => showToast("Thread archived"),
-                                },
-                              );
+                              const target = {
+                                accountId: thread.accountId,
+                                threadId: thread.threadId,
+                              };
+                              scheduleUndoAction({
+                                kind: "archive",
+                                label: "Thread archived",
+                                accountId: target.accountId,
+                                threadId: target.threadId,
+                                onCommit: () => archiveThread.mutate(target),
+                              });
+                              if (isSelected) {
+                                setSelectedThread(null);
+                              }
                             }}
                             className="rounded p-0.5 text-fg-muted hover:bg-surface-2 hover:text-fg"
                           >
@@ -616,15 +859,20 @@ export function ThreadList() {
                             title="Trash (#)"
                             onClick={(e) => {
                               e.stopPropagation();
-                              trashThread.mutate(
-                                {
-                                  accountId: thread.accountId,
-                                  threadId: thread.threadId,
-                                },
-                                {
-                                  onSuccess: () => showToast("Moved to Trash"),
-                                },
-                              );
+                              const target = {
+                                accountId: thread.accountId,
+                                threadId: thread.threadId,
+                              };
+                              scheduleUndoAction({
+                                kind: "trash",
+                                label: "Moved to Trash",
+                                accountId: target.accountId,
+                                threadId: target.threadId,
+                                onCommit: () => trashThread.mutate(target),
+                              });
+                              if (isSelected) {
+                                setSelectedThread(null);
+                              }
                             }}
                             className="rounded p-0.5 text-fg-muted hover:bg-surface-2 hover:text-danger"
                           >
@@ -679,7 +927,7 @@ export function ThreadList() {
                         title={thread.starred ? "Unstar (s)" : "Star (s)"}
                         className={`shrink-0 rounded p-0.5 transition-colors ${
                           thread.starred
-                            ? "text-amber-400"
+                            ? "text-amber-500 dark:text-amber-400"
                             : "text-fg-muted/40 hover:text-fg-muted"
                         }`}
                       >
@@ -735,7 +983,7 @@ export function ThreadList() {
                       }
                       loadMoreMessages.mutate(
                         {
-                          accountId: selectedAccountId,
+                          accountId: effectiveAccountId,
                           folderId: selectedFolderId,
                           folderRole: selectedFolderRole,
                         },

@@ -1,5 +1,39 @@
-import { Inbox, Mail, PenLine, Plus, Settings, Users, X } from "lucide-react";
-import { useUiStore } from "@/store/uiStore";
+import {
+  Archive,
+  FileText,
+  Folder,
+  Inbox,
+  Mail,
+  PenLine,
+  Plus,
+  Send,
+  Settings,
+  Star,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
+import { useUiStore, type OpenTab } from "@/store/uiStore";
+
+function MailboxTabIcon({ tab }: { tab: Extract<OpenTab, { kind: "mailbox" }> }) {
+  if (tab.starredOnly) {
+    return <Star className="h-3.5 w-3.5 shrink-0 text-amber-500" />;
+  }
+  switch ((tab.selectedFolderRole || "").toLowerCase()) {
+    case "inbox":
+      return <Inbox className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+    case "sent":
+      return <Send className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+    case "drafts":
+      return <FileText className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+    case "archive":
+      return <Archive className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+    case "trash":
+      return <Trash2 className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+    default:
+      return <Folder className="h-3.5 w-3.5 shrink-0 text-fg-muted" />;
+  }
+}
 
 export function TabBar() {
   const tabs = useUiStore((s) => s.tabs);
@@ -49,7 +83,9 @@ export function TabBar() {
             ) : tab.kind === "settings" ? (
               <Settings className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
             ) : tab.kind === "compose" ? (
-              <PenLine className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <PenLine className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            ) : tab.kind === "mailbox" ? (
+              <MailboxTabIcon tab={tab} />
             ) : (
               <Mail className="h-3.5 w-3.5 shrink-0 text-accent" />
             )}

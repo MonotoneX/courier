@@ -6,8 +6,11 @@ import {
   Command,
   FileText,
   Folder as FolderIcon,
+  FolderPlus,
   Inbox,
   Mail,
+  Moon,
+  Pencil,
   PenSquare,
   Plus,
   RefreshCw,
@@ -15,16 +18,24 @@ import {
   Settings,
   ShieldAlert,
   Star,
+  Sun,
   Trash2,
   Users,
 } from "lucide-react";
 import {
+  DEFAULT_SETTINGS,
   useAccounts,
+  useCreateFolder,
+  useDeleteFolder,
   useFolders,
+  useRenameFolder,
+  useSettings,
   useSyncStatus,
   useTriggerSync,
+  useUpdateSettings,
 } from "@/lib/queries";
 import { formatRelativeTime } from "@/lib/format";
+import { useIsDarkTheme } from "@/lib/theme";
 import { useUiStore } from "@/store/uiStore";
 import type { Folder } from "@/types/courier";
 
@@ -74,7 +85,71 @@ export function Sidebar() {
   const { data: accounts = [] } = useAccounts();
   const { data: allFolders = [] } = useFolders(null);
   const { data: syncStatus } = useSyncStatus();
+  const { data: settings = DEFAULT_SETTINGS } = useSettings();
+  const updateSettings = useUpdateSettings();
   const triggerSync = useTriggerSync();
+  const createFolder = useCreateFolder();
+  const renameFolder = useRenameFolder();
+  const deleteFolder = useDeleteFolder();
+  const isDarkTheme = useIsDarkTheme(settings.theme);
+
+  const handleCreateFolder = (accountId: string, accountLabel: string) => {
+    const name = window.prompt(`New custom folder for ${accountLabel}:`);
+    if (!name || !name.trim()) return;
+    createFolder.mutate(
+      { accountId, name: name.trim() },
+      {
+        onSuccess: (created) =>
+          showToast(`Created folder "${created.name}"`, "success"),
+        onError: (err) =>
+          showToast(
+            err instanceof Error ? err.message : "Failed to create folder",
+            "error",
+          ),
+      },
+    );
+  };
+
+  const handleRenameFolder = (folder: Folder) => {
+    const next = window.prompt(`Rename folder "${folder.name}" to:`, folder.name);
+    if (!next || !next.trim() || next.trim() === folder.name) return;
+    renameFolder.mutate(
+      { folderId: folder.id, newName: next.trim() },
+      {
+        onSuccess: (updated) =>
+          showToast(`Renamed folder to "${updated.name}"`, "success"),
+        onError: (err) =>
+          showToast(
+            err instanceof Error ? err.message : "Failed to rename folder",
+            "error",
+          ),
+      },
+    );
+  };
+
+  const handleDeleteFolder = (folder: Folder) => {
+    if (
+      !window.confirm(
+        `Delete custom folder "${folder.name}" from the server? This cannot be undone.`,
+      )
+    ) {
+      return;
+    }
+    deleteFolder.mutate(folder.id, {
+      onSuccess: () => showToast(`Deleted folder "${folder.name}"`, "success"),
+      onError: (err) =>
+        showToast(
+          err instanceof Error ? err.message : "Failed to delete folder",
+          "error",
+        ),
+    });
+  };
+
+  const toggleTheme = () => {
+    const nextTheme = isDarkTheme ? "light" : "dark";
+    updateSettings.mutate({ ...settings, theme: nextTheme });
+    showToast(`Switched to ${nextTheme} mode`);
+  };
 
   const [collapsedAccounts, setCollapsedAccounts] = useState<
     Record<string, boolean>
@@ -99,9 +174,24 @@ export function Sidebar() {
     list.sort((a, b) => a.sortOrder - b.sortOrder);
   }
 
-  const toggleAccountCollapse = (id: string) => {
-    setCollapsedAccounts((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  // Group accounts while preserving user-configured sortOrder
+  const groupedAccounts = (() => {
+    const hasAnyGroup = accounts.some((a) => a.groupName?.trim());
+    if (!hasAnyGroup) {
+      return [{ group: "", items: accounts }];
+    }
+    const order: string[] = [];
+    const map = new Map<string, typeof accounts>();
+    for (const acc of accounts) {
+      const g = acc.groupName?.trim() || "";
+      if (!map.has(g)) {
+        order.push(g);
+        map.set(g, []);
+      }
+      map.get(g)!.push(acc);
+    }
+    return order.map((group) => ({ group, items: map.get(group)! }));
+  })();
 
   const handleSync = () => {
     triggerSync.mutate(null, {
@@ -126,15 +216,29 @@ export function Sidebar() {
             Courier
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (Ctrl+K)"
-          className="flex items-center gap-1 rounded-md border border-border bg-bg px-1.5 py-0.5 text-[0.7rem] font-mono text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-        >
-          <Command className="h-3 w-3" />
-          <span>K</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={isDarkTheme ? "Switch to light mode" : "Switch to dark mode"}
+            className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-bg text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+          >
+            {isDarkTheme ? (
+              <Sun className="h-3.5 w-3.5" />
+            ) : (
+              <Moon className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Command Palette (Ctrl+K)"
+            className="flex items-center gap-1 rounded-md border border-border bg-bg px-1.5 py-0.5 text-[0.7rem] font-mono text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+          >
+            <Command className="h-3 w-3" />
+            <span>K</span>
+          </button>
+        </div>
       </div>
 
       {/* Compose button */}
@@ -158,7 +262,7 @@ export function Sidebar() {
       <div className="flex-1 overflow-y-auto px-2 py-1">
         {/* Unified mailboxes */}
         <div className="mb-4">
-          <div className="px-2 pb-1 text-[0.68rem] font-medium uppercase tracking-wider text-fg-muted">
+          <div className="px-2 pb-1 text-xs font-medium uppercase tracking-wider text-fg-muted">
             Unified
           </div>
           <nav className="space-y-0.5">
@@ -187,6 +291,7 @@ export function Sidebar() {
                     selectUnifiedView({
                       folderRole: item.role,
                       starredOnly: item.starredOnly,
+                      label: item.label,
                     })
                   }
                   className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors ${
@@ -223,17 +328,9 @@ export function Sidebar() {
         {/* Per-account trees */}
         <div>
           <div className="flex items-center justify-between px-2 pb-1">
-            <span className="text-[0.68rem] font-medium uppercase tracking-wider text-fg-muted">
+            <span className="text-xs font-medium uppercase tracking-wider text-fg-muted">
               Accounts
             </span>
-            <button
-              type="button"
-              onClick={() => setAccountWizardOpen(true)}
-              title="Add Account"
-              className="rounded p-0.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
           </div>
 
           {accounts.length === 0 ? (
@@ -246,84 +343,150 @@ export function Sidebar() {
               <span>Connect an account</span>
             </button>
           ) : (
-            <div className="space-y-1">
-              {accounts.map((account) => {
-                const folders = foldersByAccount.get(account.id) ?? [];
-                const isCollapsed = collapsedAccounts[account.id] ?? false;
-                const inboxUnread =
-                  folders.find((f) => f.role === "inbox")?.unreadCount ?? 0;
+            <div className="space-y-2.5">
+              {groupedAccounts.map(({ group, items }) => (
+                <div key={group || "__ungrouped"} className="space-y-1">
+                  {group && (
+                    <div className="px-2 pt-1 text-[0.72rem] font-semibold uppercase tracking-wider text-fg-muted/85">
+                      {group}
+                    </div>
+                  )}
+                  {items.map((account) => {
+                    const folders = foldersByAccount.get(account.id) ?? [];
+                    const isCollapsed = collapsedAccounts[account.id] ?? false;
+                    const inboxUnread =
+                      folders.find((f) => f.role === "inbox")?.unreadCount ?? 0;
 
-                return (
-                  <div key={account.id}>
-                    <button
-                      type="button"
-                      onClick={() => toggleAccountCollapse(account.id)}
-                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs text-fg transition-colors hover:bg-surface-2/60"
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        {isCollapsed ? (
-                          <ChevronRight className="h-3 w-3 shrink-0 text-fg-muted" />
-                        ) : (
-                          <ChevronDown className="h-3 w-3 shrink-0 text-fg-muted" />
-                        )}
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: account.color || "#0070f3" }}
-                        />
-                        <span className="truncate font-medium">
-                          {account.displayName || account.email}
-                        </span>
-                      </span>
-                      {inboxUnread > 0 && isCollapsed && (
-                        <span className="ml-1 font-mono text-[0.7rem] text-accent">
-                          {inboxUnread}
-                        </span>
-                      )}
-                    </button>
-
-                    {!isCollapsed && folders.length > 0 && (
-                      <div className="ml-3 mt-0.5 space-y-0.5 border-l border-border pl-2">
-                        {folders.map((folder) => {
-                          const Icon = folderIcon(folder.role);
-                          const isActive =
-                            activeView === "mail" &&
-                            selectedAccountId === account.id &&
-                            selectedFolderId === folder.id;
-
-                          return (
-                            <button
-                              key={folder.id}
-                              type="button"
-                              onClick={() =>
-                                selectAccountFolder(
-                                  account.id,
-                                  folder.id,
-                                  folder.role,
-                                )
-                              }
-                              className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-xs transition-colors ${
-                                isActive
-                                  ? "bg-surface-2 font-medium text-fg"
-                                  : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <Icon className="h-3.5 w-3.5 shrink-0" />
-                                <span className="truncate">{folder.name}</span>
-                              </span>
-                              {folder.unreadCount > 0 && (
-                                <span className="ml-2 font-mono text-[0.7rem] text-fg-muted">
-                                  {folder.unreadCount}
-                                </span>
+                    return (
+                      <div key={account.id}>
+                        <div className="group/acc flex items-center gap-0.5 rounded-md transition-colors hover:bg-surface-2/60">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedAccounts((prev) => ({
+                                ...prev,
+                                [account.id]: !prev[account.id],
+                              }))
+                            }
+                            className="flex min-w-0 flex-1 items-center justify-between px-2 py-1.5 text-xs text-fg"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {isCollapsed ? (
+                                <ChevronRight className="h-3 w-3 shrink-0 text-fg-muted" />
+                              ) : (
+                                <ChevronDown className="h-3 w-3 shrink-0 text-fg-muted" />
                               )}
-                            </button>
-                          );
-                        })}
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor: account.color || "#0070f3",
+                                }}
+                              />
+                              <span className="truncate font-medium">
+                                {account.displayName || account.email}
+                              </span>
+                            </span>
+                            {inboxUnread > 0 && isCollapsed && (
+                              <span className="ml-1 font-mono text-xs text-accent">
+                                {inboxUnread}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCreateFolder(
+                                account.id,
+                                account.displayName || account.email,
+                              );
+                            }}
+                            title="New custom folder"
+                            className="mr-1 shrink-0 rounded p-1 text-fg-muted opacity-0 transition-opacity hover:bg-surface-2 hover:text-fg group-hover/acc:opacity-100"
+                          >
+                            <FolderPlus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {!isCollapsed && folders.length > 0 && (
+                          <div className="ml-3 mt-0.5 space-y-0.5 border-l border-border pl-2">
+                            {folders.map((folder) => {
+                              const Icon = folderIcon(folder.role);
+                              const isActive =
+                                activeView === "mail" &&
+                                selectedAccountId === account.id &&
+                                selectedFolderId === folder.id;
+                              const isCustom = folder.role === "custom";
+
+                              return (
+                                <div
+                                  key={folder.id}
+                                  className={`group/fld flex items-center rounded-md transition-colors ${
+                                    isActive
+                                      ? "bg-surface-2 font-medium text-fg"
+                                      : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      selectAccountFolder(
+                                        account.id,
+                                        folder.id,
+                                        folder.role,
+                                        `${account.displayName || account.email} · ${folder.name}`,
+                                      )
+                                    }
+                                    className="flex min-w-0 flex-1 items-center justify-between px-2 py-1 text-xs"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                                      <span className="truncate">
+                                        {folder.name}
+                                      </span>
+                                    </span>
+                                    {folder.unreadCount > 0 && (
+                                      <span className="ml-2 font-mono text-xs text-fg-muted group-hover/fld:hidden">
+                                        {folder.unreadCount}
+                                      </span>
+                                    )}
+                                  </button>
+                                  {isCustom && (
+                                    <div className="mr-1 hidden shrink-0 items-center gap-0.5 group-hover/fld:flex">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleRenameFolder(folder);
+                                        }}
+                                        title="Rename folder"
+                                        className="rounded p-0.5 text-fg-muted hover:bg-bg hover:text-fg"
+                                      >
+                                        <Pencil className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleDeleteFolder(folder);
+                                        }}
+                                        title="Delete custom folder"
+                                        className="rounded p-0.5 text-fg-muted hover:bg-bg hover:text-danger"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -360,15 +523,6 @@ export function Sidebar() {
             Settings
           </span>
           <kbd className="font-mono text-[0.65rem] text-fg-muted">Ctrl+,</kbd>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setAccountWizardOpen(true)}
-          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs text-fg-muted transition-colors hover:bg-surface-2/60 hover:text-fg"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add Account
         </button>
 
         {/* Sync status bar */}

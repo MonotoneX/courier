@@ -1,15 +1,20 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import * as Slider from "@radix-ui/react-slider";
 import * as Switch from "@radix-ui/react-switch";
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   Copy,
+  FolderKanban,
+  GripVertical,
   KeyRound,
   Keyboard,
   Monitor,
   Moon,
   Palette,
+  Pipette,
   Plus,
   RefreshCw,
   Shield,
@@ -24,6 +29,7 @@ import {
   useDeleteAccount,
   useProviderCredentialsStatus,
   useRemoveTrustedSender,
+  useReorderAccounts,
   useSaveProviderCredentials,
   useSettings,
   useTriggerSync,
@@ -36,14 +42,24 @@ import { useUiStore } from "@/store/uiStore";
 import type { Account, AppSettings, ProviderKind } from "@/types/courier";
 
 const ACCOUNT_COLORS = [
-  "#0070f3",
-  "#10b981",
-  "#f59e0b",
-  "#ec4899",
-  "#8b5cf6",
-  "#ef4444",
-  "#06b6d4",
-  "#a1a1aa",
+  "#0070f3", // Blue
+  "#2563eb", // Royal
+  "#0ea5e9", // Sky
+  "#06b6d4", // Cyan
+  "#14b8a6", // Teal
+  "#10b981", // Emerald
+  "#22c55e", // Green
+  "#84cc16", // Lime
+  "#eab308", // Yellow
+  "#f59e0b", // Amber
+  "#f97316", // Orange
+  "#ef4444", // Red
+  "#f43f5e", // Rose
+  "#ec4899", // Pink
+  "#a855f7", // Purple
+  "#8b5cf6", // Violet
+  "#6366f1", // Indigo
+  "#a1a1aa", // Neutral
 ];
 
 const SCALE_PRESETS = [
@@ -139,7 +155,13 @@ function SettingSwitch({
   );
 }
 
-function AccountCard({ account }: { account: Account }) {
+function AccountDetailEditor({
+  account,
+  existingGroups,
+}: {
+  account: Account;
+  existingGroups: string[];
+}) {
   const updateAccount = useUpdateAccount();
   const deleteAccount = useDeleteAccount();
   const triggerSync = useTriggerSync();
@@ -147,18 +169,45 @@ function AccountCard({ account }: { account: Account }) {
 
   const [displayName, setDisplayName] = useState(account.displayName);
   const [color, setColor] = useState(account.color || "#0070f3");
+  const [customHex, setCustomHex] = useState(account.color || "#0070f3");
+  const [groupName, setGroupName] = useState(account.groupName || "");
   const [syncWindowDays, setSyncWindowDays] = useState(account.syncWindowDays);
   const [signature, setSignature] = useState(account.signature);
   const [notificationsEnabled, setNotificationsEnabled] = useState(
     account.notificationsEnabled,
   );
 
+  // Sync local form state when switching selected account or after save
+  useEffect(() => {
+    setDisplayName(account.displayName);
+    setColor(account.color || "#0070f3");
+    setCustomHex(account.color || "#0070f3");
+    setGroupName(account.groupName || "");
+    setSyncWindowDays(account.syncWindowDays);
+    setSignature(account.signature);
+    setNotificationsEnabled(account.notificationsEnabled);
+  }, [account]);
+
+  const normalizedGroup = groupName.trim();
   const dirty =
     displayName !== account.displayName ||
-    color !== account.color ||
+    color !== (account.color || "#0070f3") ||
+    normalizedGroup !== (account.groupName || "") ||
     syncWindowDays !== account.syncWindowDays ||
     signature !== account.signature ||
     notificationsEnabled !== account.notificationsEnabled;
+
+  const applyColor = (next: string) => {
+    setColor(next);
+    setCustomHex(next);
+  };
+
+  const handleHexInput = (val: string) => {
+    setCustomHex(val);
+    if (/^#[0-9a-fA-F]{6}$/.test(val.trim())) {
+      setColor(val.trim().toLowerCase());
+    }
+  };
 
   const handleSave = () => {
     updateAccount.mutate(
@@ -166,6 +215,7 @@ function AccountCard({ account }: { account: Account }) {
         accountId: account.id,
         displayName,
         color,
+        groupName: normalizedGroup,
         syncWindowDays,
         signature,
         notificationsEnabled,
@@ -183,17 +233,17 @@ function AccountCard({ account }: { account: Account }) {
 
   return (
     <div className="rounded-lg border border-border bg-surface p-4 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+        <div className="flex min-w-0 items-center gap-2.5">
           <span
-            className="h-3 w-3 rounded-full"
+            className="h-3.5 w-3.5 shrink-0 rounded-full ring-1 ring-border-strong"
             style={{ backgroundColor: color }}
           />
-          <div>
-            <div className="text-xs font-semibold text-fg">
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-fg">
               {account.displayName || account.email}
             </div>
-            <div className="font-mono text-[0.7rem] text-fg-muted">
+            <div className="truncate font-mono text-xs text-fg-muted">
               {account.email} · {formatProviderLabel(account)}
               {account.dc ? ` (${account.dc})` : ""} · Synced{" "}
               {formatRelativeTime(account.lastSyncedAt)}
@@ -238,7 +288,7 @@ function AccountCard({ account }: { account: Account }) {
 
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="space-y-1">
-          <span className="text-[0.72rem] text-fg-muted">Display Name</span>
+          <span className="text-xs text-fg-muted">Display Name</span>
           <input
             type="text"
             value={displayName}
@@ -248,7 +298,7 @@ function AccountCard({ account }: { account: Account }) {
         </label>
 
         <label className="space-y-1">
-          <span className="text-[0.72rem] text-fg-muted">Sync Window</span>
+          <span className="text-xs text-fg-muted">Sync Window</span>
           <select
             value={syncWindowDays}
             onChange={(e) => setSyncWindowDays(Number(e.target.value))}
@@ -262,45 +312,124 @@ function AccountCard({ account }: { account: Account }) {
         </label>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <span className="block text-[0.72rem] text-fg-muted">
-            Account Color
+      {/* Account Group */}
+      <div className="space-y-1.5">
+        <label className="block space-y-1">
+          <span className="flex items-center gap-1.5 text-xs text-fg-muted">
+            <FolderKanban className="h-3 w-3" />
+            Account Group
           </span>
           <div className="flex items-center gap-1.5">
-            {ACCOUNT_COLORS.map((swatch) => (
+            <input
+              type="text"
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+              placeholder="e.g. Work, Personal, Clients (leave blank for Ungrouped)"
+              className="min-w-0 flex-1 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
+            />
+            {groupName && (
               <button
-                key={swatch}
                 type="button"
-                onClick={() => setColor(swatch)}
-                className={`flex h-5 w-5 items-center justify-center rounded-full transition-transform ${
-                  color === swatch
-                    ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
-                    : "hover:scale-105"
-                }`}
-                style={{ backgroundColor: swatch }}
+                onClick={() => setGroupName("")}
+                title="Clear group"
+                className="rounded-md border border-border bg-bg px-2 py-1.5 text-xs text-fg-muted hover:text-fg"
               >
-                {color === swatch && (
-                  <Check className="h-3 w-3 text-white drop-shadow" />
-                )}
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </label>
+        {existingGroups.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-xs text-fg-muted mr-1">Existing:</span>
+            {existingGroups.map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setGroupName(g)}
+                className={`rounded-full border px-2 py-0.5 text-xs transition-colors ${
+                  normalizedGroup.toLowerCase() === g.toLowerCase()
+                    ? "border-fg bg-fg text-bg font-medium"
+                    : "border-border bg-bg text-fg-muted hover:border-border-strong hover:text-fg"
+                }`}
+              >
+                {g}
               </button>
             ))}
           </div>
-        </div>
+        )}
+      </div>
 
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-fg-muted">Notifications</span>
-          <SettingSwitch
-            checked={notificationsEnabled}
-            onCheckedChange={setNotificationsEnabled}
-          />
+      {/* Expanded Color Picker + Custom Color */}
+      <div className="space-y-2">
+        <span className="block text-xs text-fg-muted">
+          Account Color
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ACCOUNT_COLORS.map((swatch) => (
+            <button
+              key={swatch}
+              type="button"
+              onClick={() => applyColor(swatch)}
+              title={swatch}
+              className={`flex h-5 w-5 items-center justify-center rounded-full transition-transform ${
+                color.toLowerCase() === swatch.toLowerCase()
+                  ? "scale-110 ring-2 ring-fg ring-offset-2 ring-offset-surface"
+                  : "hover:scale-105"
+              }`}
+              style={{ backgroundColor: swatch }}
+            >
+              {color.toLowerCase() === swatch.toLowerCase() && (
+                <Check className="h-3 w-3 text-white drop-shadow" />
+              )}
+            </button>
+          ))}
+
+          {/* Custom color picker + hex input */}
+          <div className="ml-1 flex items-center gap-1.5 rounded-md border border-border bg-bg px-2 py-1">
+            <label
+              className="relative flex h-4 w-4 cursor-pointer items-center justify-center overflow-hidden rounded-full ring-1 ring-border-strong"
+              style={{ backgroundColor: color }}
+              title="Pick custom color"
+            >
+              <Pipette className="h-2.5 w-2.5 text-white drop-shadow" />
+              <input
+                type="color"
+                value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : "#0070f3"}
+                onChange={(e) => applyColor(e.target.value)}
+                className="absolute inset-0 cursor-pointer opacity-0"
+              />
+            </label>
+            <input
+              type="text"
+              value={customHex}
+              onChange={(e) => handleHexInput(e.target.value)}
+              maxLength={7}
+              placeholder="#0070f3"
+              aria-label="Custom hex color"
+              className="w-16 bg-transparent font-mono text-[0.72rem] text-fg focus:outline-none"
+            />
+          </div>
         </div>
       </div>
 
+      <div className="flex items-center justify-between rounded-md border border-border bg-bg px-3 py-2">
+        <div>
+          <div className="text-xs font-medium text-fg">Notifications</div>
+          <div className="text-[0.7rem] text-fg-muted">
+            Show desktop alerts for new mail on this account
+          </div>
+        </div>
+        <SettingSwitch
+          checked={notificationsEnabled}
+          onCheckedChange={setNotificationsEnabled}
+        />
+      </div>
+
       <label className="block space-y-1">
-        <span className="text-[0.72rem] text-fg-muted">Email Signature</span>
+        <span className="text-xs text-fg-muted">Email Signature</span>
         <textarea
-          rows={2}
+          rows={3}
           value={signature}
           onChange={(e) => setSignature(e.target.value)}
           placeholder="Best regards, ..."
@@ -309,7 +438,22 @@ function AccountCard({ account }: { account: Account }) {
       </label>
 
       {dirty && (
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              setDisplayName(account.displayName);
+              setColor(account.color || "#0070f3");
+              setCustomHex(account.color || "#0070f3");
+              setGroupName(account.groupName || "");
+              setSyncWindowDays(account.syncWindowDays);
+              setSignature(account.signature);
+              setNotificationsEnabled(account.notificationsEnabled);
+            }}
+            className="rounded-md border border-border px-3 py-1.5 text-xs text-fg-muted hover:text-fg"
+          >
+            Reset
+          </button>
           <button
             type="button"
             onClick={handleSave}
@@ -328,6 +472,7 @@ export function SettingsView() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const updateSettings = useUpdateSettings();
   const { data: accounts = [] } = useAccounts();
+  const reorderAccounts = useReorderAccounts();
   const { data: trustedSenders = [] } = useTrustedSenders();
   const removeTrustedSender = useRemoveTrustedSender();
   const { data: providerCreds = [] } = useProviderCredentialsStatus();
@@ -336,12 +481,92 @@ export function SettingsView() {
   const setAccountWizardOpen = useUiStore((s) => s.setAccountWizardOpen);
   const showToast = useUiStore((s) => s.showToast);
 
+  const [activeSettingsTab, setActiveSettingsTab] = useState("appearance");
+  const [selectedEditAccountId, setSelectedEditAccountId] = useState<
+    string | null
+  >(null);
+  const [draggedAccountId, setDraggedAccountId] = useState<string | null>(null);
+  const [dragOverAccountId, setDragOverAccountId] = useState<string | null>(
+    null,
+  );
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [editingProvider, setEditingProvider] = useState<ProviderKind | null>(
     null,
   );
   const [credClientId, setCredClientId] = useState("");
   const [credClientSecret, setCredClientSecret] = useState("");
   const [copiedUri, setCopiedUri] = useState(false);
+
+  const selectedEditAccount = useMemo(() => {
+    if (accounts.length === 0) return null;
+    return (
+      accounts.find((a) => a.id === selectedEditAccountId) ?? accounts[0] ?? null
+    );
+  }, [accounts, selectedEditAccountId]);
+
+  const existingGroups = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of accounts) {
+      const g = acc.groupName?.trim();
+      if (g) set.add(g);
+    }
+    return Array.from(set);
+  }, [accounts]);
+
+  const moveAccount = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= accounts.length) return;
+    const ids = accounts.map((a) => a.id);
+    const [moved] = ids.splice(index, 1);
+    if (!moved) return;
+    ids.splice(target, 0, moved);
+    reorderAccounts.mutate(ids);
+  };
+
+  // Pointer-based drag-and-drop reordering (reliable on WebKitGTK / Wayland)
+  useEffect(() => {
+    if (!draggedAccountId) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      let hoveredId: string | null = null;
+      for (const acc of accounts) {
+        const el = rowRefs.current[acc.id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          hoveredId = acc.id;
+          break;
+        }
+      }
+      setDragOverAccountId(hoveredId);
+    };
+
+    const handlePointerUp = () => {
+      if (draggedAccountId && dragOverAccountId && draggedAccountId !== dragOverAccountId) {
+        const ids = accounts.map((a) => a.id);
+        const fromIdx = ids.indexOf(draggedAccountId);
+        const toIdx = ids.indexOf(dragOverAccountId);
+        if (fromIdx !== -1 && toIdx !== -1) {
+          const [moved] = ids.splice(fromIdx, 1);
+          if (moved) {
+            ids.splice(toIdx, 0, moved);
+            reorderAccounts.mutate(ids);
+          }
+        }
+      }
+      setDraggedAccountId(null);
+      setDragOverAccountId(null);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerUp);
+    };
+  }, [draggedAccountId, dragOverAccountId, accounts, reorderAccounts]);
 
   const copyRedirectUri = () => {
     void navigator.clipboard?.writeText(REDIRECT_URI);
@@ -396,7 +621,8 @@ export function SettingsView() {
       </div>
 
       <Tabs.Root
-        defaultValue="appearance"
+        value={activeSettingsTab}
+        onValueChange={setActiveSettingsTab}
         className="flex flex-1 min-h-0 flex-col"
       >
         <Tabs.List className="flex shrink-0 gap-1 border-b border-border bg-surface/50 px-6 pt-2">
@@ -421,7 +647,11 @@ export function SettingsView() {
         </Tabs.List>
 
         <div className="flex-1 overflow-y-auto px-6 py-6">
-          <div className="mx-auto max-w-2xl">
+          <div
+            className={`mx-auto ${
+              activeSettingsTab === "accounts" ? "max-w-4xl" : "max-w-2xl"
+            }`}
+          >
             {/* Appearance Tab */}
             <Tabs.Content value="appearance" className="space-y-6 focus:outline-none">
               {/* Theme */}
@@ -456,6 +686,24 @@ export function SettingsView() {
                 </div>
               </div>
 
+              {/* Smart dark mode for light-optimized HTML emails */}
+              <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-surface p-4">
+                <div>
+                  <div className="text-xs font-semibold text-fg">
+                    Adapt light-mode emails in dark mode
+                  </div>
+                  <div className="text-xs text-fg-muted">
+                    Automatically re-theme light HTML emails for dark mode while
+                    preserving brand banners, contrast, and images. Can be
+                    toggled per message.
+                  </div>
+                </div>
+                <SettingSwitch
+                  checked={settings.emailDarkMode ?? true}
+                  onCheckedChange={(v) => patchSettings({ emailDarkMode: v })}
+                />
+              </div>
+
               {/* Interface Scale */}
               <div className="space-y-2.5 rounded-lg border border-border bg-surface p-4">
                 <div className="flex items-center justify-between">
@@ -463,7 +711,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Interface Scale
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Scales the entire UI proportionally (85% – 135%)
                     </div>
                   </div>
@@ -566,7 +814,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       List Density
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Controls row spacing in the thread list
                     </div>
                   </div>
@@ -595,7 +843,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Conversation Threading
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Group related replies into a single conversation thread
                     </div>
                   </div>
@@ -617,10 +865,10 @@ export function SettingsView() {
                       <div className="flex items-center gap-1.5">
                         <span className="h-1.5 w-1.5 rounded-full bg-accent" />
                         <span className="text-xs font-semibold text-fg">
-                          Vercel Design Team
+                          Alex Morgan
                         </span>
                       </div>
-                      <span className="font-mono text-[0.68rem] text-fg-muted">
+                      <span className="font-mono text-xs text-fg-muted">
                         10:42 AM
                       </span>
                     </div>
@@ -659,7 +907,7 @@ export function SettingsView() {
                   <h2 className="text-xs font-semibold text-fg">
                     Connected Accounts
                   </h2>
-                  <p className="text-[0.72rem] text-fg-muted">
+                  <p className="text-xs text-fg-muted">
                     Manage display names, sync windows, colors, and signatures.
                   </p>
                 </div>
@@ -678,16 +926,118 @@ export function SettingsView() {
                   <p className="text-xs font-medium text-fg">
                     No accounts connected yet
                   </p>
-                  <p className="mt-1 text-[0.72rem] text-fg-muted">
+                  <p className="mt-1 text-xs text-fg-muted">
                     Add an email account (Zoho, Google, Microsoft 365, Yahoo,
                     Proton Bridge, IMAP, or Exchange EWS) to start syncing.
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {accounts.map((acc) => (
-                    <AccountCard key={acc.id} account={acc} />
-                  ))}
+                <div className="grid gap-4 md:grid-cols-[18.5rem_1fr] items-start">
+                  {/* Left: Compact reorderable account list */}
+                  <div className="rounded-lg border border-border bg-surface overflow-hidden select-none">
+                    <div className="flex items-center justify-between border-b border-border px-3 py-2">
+                      <span className="text-xs font-medium uppercase tracking-wider text-fg-muted">
+                        Order ({accounts.length})
+                      </span>
+                      <span className="text-xs text-fg-muted">
+                        Drag or arrows
+                      </span>
+                    </div>
+                    <div className="divide-y divide-border">
+                      {accounts.map((acc, idx) => {
+                        const isSelected = selectedEditAccount?.id === acc.id;
+                        const isDragging = draggedAccountId === acc.id;
+                        const isDropTarget =
+                          dragOverAccountId === acc.id &&
+                          draggedAccountId !== null &&
+                          draggedAccountId !== acc.id;
+                        return (
+                          <div
+                            key={acc.id}
+                            ref={(el) => {
+                              rowRefs.current[acc.id] = el;
+                            }}
+                            onClick={() => setSelectedEditAccountId(acc.id)}
+                            className={`group flex cursor-pointer items-center gap-2 px-2.5 py-2.5 transition-colors ${
+                              isSelected
+                                ? "bg-surface-2 text-fg"
+                                : "bg-surface text-fg-muted hover:bg-surface-2/50 hover:text-fg"
+                            } ${isDragging ? "opacity-50" : ""} ${
+                              isDropTarget ? "ring-2 ring-inset ring-accent" : ""
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onPointerDown={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDraggedAccountId(acc.id);
+                                setDragOverAccountId(acc.id);
+                              }}
+                              title="Drag to reorder"
+                              className="cursor-grab touch-none rounded p-0.5 text-fg-muted/60 hover:text-fg active:cursor-grabbing"
+                            >
+                              <GripVertical className="h-4 w-4 shrink-0" />
+                            </button>
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: acc.color || "#0070f3" }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-xs font-semibold text-fg">
+                                  {acc.displayName || acc.email}
+                                </span>
+                                {acc.groupName && (
+                                  <span className="shrink-0 rounded bg-bg px-1.5 py-0.5 text-[0.7rem] text-fg-muted border border-border">
+                                    {acc.groupName}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate font-mono text-xs text-fg-muted">
+                                {acc.email}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 flex-col gap-0.5 opacity-60 group-hover:opacity-100">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveAccount(idx, -1);
+                                }}
+                                title="Move up"
+                                className="rounded p-0.5 hover:bg-bg disabled:opacity-25"
+                              >
+                                <ArrowUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === accounts.length - 1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveAccount(idx, 1);
+                                }}
+                                title="Move down"
+                                className="rounded p-0.5 hover:bg-bg disabled:opacity-25"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Right: Selected account editor (keyed by id to avoid state-sync jump) */}
+                  {selectedEditAccount && (
+                    <AccountDetailEditor
+                      key={selectedEditAccount.id}
+                      account={selectedEditAccount}
+                      existingGroups={existingGroups}
+                    />
+                  )}
                 </div>
               )}
 
@@ -700,7 +1050,7 @@ export function SettingsView() {
                       OAuth Provider Credentials
                     </h3>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[0.68rem] text-fg-muted">
+                  <div className="flex items-center gap-1.5 text-xs text-fg-muted">
                     <span>Redirect URI:</span>
                     <code className="rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-fg">
                       {REDIRECT_URI}
@@ -736,7 +1086,7 @@ export function SettingsView() {
                             <span className="text-xs font-medium text-fg">
                               {meta.label}
                             </span>
-                            <span className="font-mono text-[0.68rem] text-fg-muted">
+                            <span className="font-mono text-xs text-fg-muted">
                               {meta.consoleUrl}
                             </span>
                           </div>
@@ -839,7 +1189,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Block Remote Images
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Prevents tracking pixels until you allow a sender
                     </div>
                   </div>
@@ -856,7 +1206,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Mute Notifications
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Silence desktop new-mail notifications globally
                     </div>
                   </div>
@@ -873,7 +1223,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Close to System Tray
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Keep syncing in the background when the window is closed
                     </div>
                   </div>
@@ -888,7 +1238,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Undo Send Delay
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       Grace period to cancel a sent email
                     </div>
                   </div>
@@ -915,7 +1265,7 @@ export function SettingsView() {
                     <div className="text-xs font-semibold text-fg">
                       Background Sync Interval
                     </div>
-                    <div className="text-[0.72rem] text-fg-muted">
+                    <div className="text-xs text-fg-muted">
                       How often Courier checks for new messages
                     </div>
                   </div>
@@ -941,7 +1291,7 @@ export function SettingsView() {
                 <div className="text-xs font-semibold text-fg">
                   Trusted Senders
                 </div>
-                <div className="text-[0.72rem] text-fg-muted">
+                <div className="text-xs text-fg-muted">
                   Remote images always load automatically for these senders.
                 </div>
                 {trustedSenders.length === 0 ? (

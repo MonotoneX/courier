@@ -71,7 +71,7 @@ function UndoSendBanner() {
   };
 
   return (
-    <div className="flex items-center gap-3 rounded-lg border border-border-strong bg-surface px-3.5 py-2.5 text-xs shadow-2xl">
+    <div className="flex min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3.5 text-sm shadow-2xl">
       <span className="text-fg">
         Sending message in{" "}
         <span className="font-mono font-semibold text-accent">
@@ -82,12 +82,58 @@ function UndoSendBanner() {
       <button
         type="button"
         onClick={handleUndo}
-        className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg hover:opacity-90"
+        className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg hover:opacity-90"
       >
-        <RotateCcw className="h-3 w-3" />
+        <RotateCcw className="h-3.5 w-3.5" />
         Undo
       </button>
     </div>
+  );
+}
+
+function UndoActionBanners() {
+  const pendingUndoActions = useUiStore((s) => s.pendingUndoActions);
+  const cancelUndoAction = useUiStore((s) => s.cancelUndoAction);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (pendingUndoActions.length === 0) return;
+    const interval = window.setInterval(() => setTick((t) => t + 1), 200);
+    return () => window.clearInterval(interval);
+  }, [pendingUndoActions.length]);
+
+  if (pendingUndoActions.length === 0) return null;
+
+  return (
+    <>
+      {pendingUndoActions.map((action) => {
+        const remaining = Math.max(
+          0,
+          Math.ceil((action.expiresAt - Date.now()) / 1000),
+        );
+        return (
+          <div
+            key={action.id}
+            className="flex min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3.5 text-sm shadow-2xl"
+          >
+            <div className="flex items-center gap-2 text-fg">
+              <span>{action.label}</span>
+              <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold text-accent">
+                {remaining}s
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => cancelUndoAction(action.id)}
+              className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg hover:opacity-90"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Undo
+            </button>
+          </div>
+        );
+      })}
+    </>
   );
 }
 
@@ -202,7 +248,7 @@ export function App() {
         <TabBar />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {activeTabId === "mail" && (
+          {(activeTabId === "mail" || activeTab?.kind === "mailbox") && (
             <>
               <ThreadList />
               <ThreadView />
@@ -244,15 +290,16 @@ export function App() {
       <AccountWizard />
 
       {/* Bottom-right notification stack */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2">
+      <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-2.5">
         <UndoSendBanner />
+        <UndoActionBanners />
         {toastMessage && (
           <div
-            className={`flex items-center gap-2.5 rounded-lg border px-3.5 py-2 text-xs shadow-2xl ${
+            className={`flex min-w-[18rem] max-w-md items-center justify-between gap-4 rounded-xl border px-4 py-3.5 text-sm font-medium shadow-2xl ${
               toastMessage.tone === "error"
-                ? "border-danger/50 bg-surface text-danger"
+                ? "border-danger/60 bg-surface text-danger"
                 : toastMessage.tone === "success"
-                  ? "border-emerald-500/40 bg-surface text-fg"
+                  ? "border-emerald-500/50 bg-surface text-fg"
                   : "border-border-strong bg-surface text-fg"
             }`}
           >
@@ -260,9 +307,9 @@ export function App() {
             <button
               type="button"
               onClick={clearToast}
-              className="rounded p-0.5 text-fg-muted hover:text-fg"
+              className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
             >
-              <X className="h-3 w-3" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         )}
