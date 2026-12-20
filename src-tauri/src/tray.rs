@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
 use tauri::image::Image;
@@ -59,8 +60,21 @@ pub fn toggle_main_window(app: &AppHandle) {
 }
 
 pub fn update_tray_unread(app: &AppHandle, unread_count: i64) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let bytes = if unread_count > 0 {
+    static LAST_UNREAD_COUNT: AtomicI64 = AtomicI64::new(-1);
+
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+
+    let prev = LAST_UNREAD_COUNT.swap(unread_count, Ordering::Relaxed);
+    if prev == unread_count {
+        return;
+    }
+
+    let has_unread = unread_count > 0;
+    let had_unread = prev > 0;
+    if prev < 0 || has_unread != had_unread {
+        let bytes = if has_unread {
             TRAY_ICON_UNREAD
         } else {
             TRAY_ICON_NORMAL
@@ -68,13 +82,13 @@ pub fn update_tray_unread(app: &AppHandle, unread_count: i64) {
         if let Ok(img) = Image::from_bytes(bytes) {
             let _ = tray.set_icon(Some(img));
         }
-        let tooltip = if unread_count > 0 {
-            format!("Courier — {unread_count} unread")
-        } else {
-            "Courier".to_string()
-        };
-        let _ = tray.set_tooltip(Some(&tooltip));
     }
+    let tooltip = if has_unread {
+        format!("Courier — {unread_count} unread")
+    } else {
+        "Courier".to_string()
+    };
+    let _ = tray.set_tooltip(Some(&tooltip));
 }
 
 pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
