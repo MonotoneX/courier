@@ -22,6 +22,7 @@
           libayatana-appindicator
           librsvg
           openssl
+          sqlite
         ];
       in
       {
