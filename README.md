@@ -50,6 +50,23 @@ sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
 
 On Nix, `nix develop` provides everything (and starts `zsh`).
 
+### NixOS
+
+The flake currently provides a development shell; its default package is still
+experimental and does not build the frontend assets. To build and install a
+working app locally, use the development shell:
+
+```bash
+nix develop
+pnpm install
+pnpm tauri build
+install -Dm755 src-tauri/target/release/courier ~/.local/bin/courier
+```
+
+Make sure `~/.local/bin` is on your `PATH`. The Nix shell supplies the native
+WebKitGTK, GTK, AppIndicator, and OpenSSL dependencies. A complete Nix package
+is on the roadmap.
+
 ### Build
 
 ```bash
