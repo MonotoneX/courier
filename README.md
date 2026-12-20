@@ -148,4 +148,4 @@ Debug builds include `tauri-plugin-mcp-bridge` on port 9223 so tooling can attac
 
 ## License
 
-No license has been chosen yet. Add a `LICENSE` file before publishing; `flake.nix` currently declares MIT.
+[MIT](LICENSE)
