@@ -33,7 +33,7 @@
           pnpmDeps = pkgs.fetchPnpmDeps {
             inherit (finalAttrs) pname version src;
             pnpm = pkgs.pnpm;
-            fetcherVersion = 3;
+            fetcherVersion = 5;
             hash = pkgs.lib.fakeHash;
           };
 
