@@ -63,7 +63,8 @@ impl EwsProvider {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("EWS request failed ({status}): {}", &text[..text.len().min(300)]);
+            let excerpt: String = text.chars().take(300).collect();
+            bail!("EWS request failed ({status}): {excerpt}");
         }
         Ok(text)
     }

@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
+    strip_html_tags,
 };
 
 pub const ZOHO_OAUTH_SCOPES: &str =
@@ -513,45 +514,6 @@ fn classify_zoho_folder(name: &str, folder_type: Option<&str>) -> (&'static str,
     } else {
         ("custom", 50)
     }
-}
-
-fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut in_style_or_script = false;
-    let lower = html.to_lowercase();
-    let bytes = html.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if lower[i..].starts_with("<style") || lower[i..].starts_with("<script") {
-            in_style_or_script = true;
-        }
-        if in_style_or_script {
-            if lower[i..].starts_with("</style>") {
-                in_style_or_script = false;
-                i += 8;
-                continue;
-            }
-            if lower[i..].starts_with("</script>") {
-                in_style_or_script = false;
-                i += 9;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        let ch = html[i..].chars().next().unwrap();
-        if ch == '<' {
-            in_tag = true;
-            out.push(' ');
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[async_trait]

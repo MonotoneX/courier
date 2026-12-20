@@ -86,3 +86,25 @@ pub trait MailProvider: Send + Sync {
         Ok(Vec::new())
     }
 }
+
+/// Strips HTML tags, `<style>`, `<script>`, and comments into normalized plain text
+/// using `html2text` (backed by `html5ever`).
+pub(crate) fn strip_html_tags(html: &str) -> String {
+    let text = html2text::config::plain_no_decorate()
+        .no_table_borders()
+        .no_link_wrapping()
+        .string_from_read(html.as_bytes(), 10_000)
+        .unwrap_or_default();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_html_tags;
+
+    #[test]
+    fn strip_html_tags_handles_unicode_entities_and_style_blocks() {
+        let html = "<html><STYLE>/* İstanbul 🎨 */ body { color: red; }</STYLE><!-- hidden --><p>İstanbul &amp; Ankara</p><SCRIPT>const s = '🔥';</SCRIPT><div>Merhaba</div></html>";
+        assert_eq!(strip_html_tags(html), "İstanbul & Ankara Merhaba");
+    }
+}
