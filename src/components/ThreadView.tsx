@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import {
   Archive,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Download,
@@ -19,6 +20,7 @@ import {
   Star,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "@/lib/ipc";
 import {
@@ -26,6 +28,7 @@ import {
   useAccounts,
   useAddTrustedSender,
   useArchiveThread,
+  useBulkThreadAction,
   useSettings,
   useThreadMessages,
   useToggleStarred,
@@ -292,8 +295,13 @@ export function ThreadView({
   overrideThread?: { accountId: string; threadId: string } | null;
 } = {}) {
   const storeSelectedThread = useUiStore((s) => s.selectedThread);
-  const selectedThread = overrideThread ?? storeSelectedThread;
+  const selectedThreads = useUiStore((s) => s.selectedThreads);
+  const isMultiSelecting = !overrideThread && selectedThreads.length > 1;
+  const selectedThread = isMultiSelecting
+    ? null
+    : (overrideThread ?? storeSelectedThread);
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
+  const clearSelection = useUiStore((s) => s.clearSelection);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
@@ -308,6 +316,7 @@ export function ThreadView({
   const toggleStarred = useToggleStarred();
   const archiveThread = useArchiveThread();
   const trashThread = useTrashThread();
+  const bulkThreadAction = useBulkThreadAction();
 
   const messagesQuery = useThreadMessages(
     selectedThread?.accountId ?? null,
@@ -362,6 +371,161 @@ export function ThreadView({
     setForceDarkMap({});
   }, [settings.theme, settings.emailDarkMode]);
 
+  if (isMultiSelecting) {
+    const count = selectedThreads.length;
+    const handleBulkUndo = (kind: "archive" | "trash") => {
+      const targets = [...selectedThreads];
+      scheduleUndoAction({
+        kind,
+        label:
+          kind === "archive"
+            ? `${targets.length} conversations archived`
+            : `${targets.length} conversations moved to Trash`,
+        threads: targets,
+        onCommit: () =>
+          bulkThreadAction.mutate(
+            { threads: targets, action: kind },
+            {
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                ),
+            },
+          ),
+      });
+      clearSelection();
+    };
+
+    const handleBulkDirect = (
+      action: "mark_read" | "mark_unread" | "star" | "unstar",
+    ) => {
+      bulkThreadAction.mutate(
+        { threads: [...selectedThreads], action },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
+    };
+
+    return (
+      <main className="flex flex-1 flex-col items-center justify-center bg-bg p-8 text-center">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-accent">
+          <CheckSquare className="h-5 w-5" />
+        </div>
+        <h3 className="mt-4 text-sm font-semibold text-fg">
+          {count} conversations selected
+        </h3>
+        <p className="mt-1 max-w-sm text-xs text-fg-muted">
+          Choose a bulk action below, or press a shortcut to apply it to all
+          selected conversations.
+        </p>
+
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleBulkUndo("archive")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+          >
+            <Archive className="h-3.5 w-3.5 text-fg-muted" />
+            Archive
+            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-[0.65rem] text-fg-muted">
+              e
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBulkUndo("trash")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger/50 hover:bg-danger/10"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Trash
+            <kbd className="ml-0.5 rounded border border-border bg-bg px-1 py-0.5 font-mono text-[0.65rem] text-fg-muted">
+              #
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBulkDirect("mark_read")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+          >
+            <MailOpen className="h-3.5 w-3.5 text-fg-muted" />
+            Mark read
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBulkDirect("mark_unread")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+          >
+            <Mail className="h-3.5 w-3.5 text-fg-muted" />
+            Mark unread
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBulkDirect("star")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+          >
+            <Star className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+            Star
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleBulkDirect("unstar")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+          >
+            <Star className="h-3.5 w-3.5 text-fg-muted" />
+            Unstar
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={clearSelection}
+          className="mt-4 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs text-fg-muted transition-colors hover:bg-surface hover:text-fg"
+        >
+          <X className="h-3.5 w-3.5" />
+          Clear selection
+        </button>
+
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3 text-[0.7rem] text-fg-muted">
+          <span>
+            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+              Ctrl+Click
+            </kbd>{" "}
+            toggle
+          </span>
+          <span>
+            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+              Shift+Click
+            </kbd>{" "}
+            range
+          </span>
+          <span>
+            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+              Ctrl+A
+            </kbd>{" "}
+            select all
+          </span>
+          <span>
+            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+              Esc
+            </kbd>{" "}
+            clear
+          </span>
+        </div>
+      </main>
+    );
+  }
+
   if (!selectedThread) {
     return (
       <main className="flex flex-1 flex-col items-center justify-center bg-bg p-8 text-center">
@@ -384,6 +548,12 @@ export function ThreadView({
               j / k
             </kbd>{" "}
             navigate
+          </span>
+          <span>
+            <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">
+              Ctrl / Shift+Click
+            </kbd>{" "}
+            multi-select
           </span>
           <span>
             <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-fg">

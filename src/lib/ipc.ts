@@ -4,6 +4,7 @@ import type {
   AccountUpdateRequest,
   AppSettings,
   AttachmentPreviewData,
+  BulkThreadAction,
   Contact,
   ContactInput,
   EwsConnectRequest,
@@ -17,6 +18,7 @@ import type {
   SearchQuery,
   SendMailRequest,
   SyncStatus,
+  ThreadRef,
   ThreadSummary,
   ZohoConnectRequest,
 } from "@/types/courier";
@@ -102,6 +104,8 @@ export const api = {
     invoke<void>("archive_thread", { accountId, threadId }),
   trashThread: (accountId: string, threadId: string) =>
     invoke<void>("trash_thread", { accountId, threadId }),
+  bulkThreadAction: (threads: ThreadRef[], action: BulkThreadAction) =>
+    invoke<number>("bulk_thread_action", { threads, action }),
   sendMail: (req: SendMailRequest) => invoke<void>("send_mail", { req }),
   downloadAttachment: (
     accountId: string,

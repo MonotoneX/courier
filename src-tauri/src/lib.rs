@@ -76,6 +76,7 @@ pub fn run(start_minimized: bool) {
             commands::set_thread_starred,
             commands::archive_thread,
             commands::trash_thread,
+            commands::bulk_thread_action,
             commands::send_mail,
             commands::download_attachment,
             commands::get_attachment_preview,

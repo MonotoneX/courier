@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -25,6 +25,7 @@ import {
   queryKeys,
   useAccounts,
   useArchiveThread,
+  useBulkThreadAction,
   useFolders,
   useLoadMoreMessages,
   useSearchThreads,
@@ -126,6 +127,7 @@ export function ThreadList() {
   const starredOnly = useUiStore((s) => s.starredOnly);
   const unifiedFilterAccountId = useUiStore((s) => s.unifiedFilterAccountId);
   const selectedThread = useUiStore((s) => s.selectedThread);
+  const selectedThreads = useUiStore((s) => s.selectedThreads);
   const searchText = useUiStore((s) => s.searchText);
   const fuzzySearch = useUiStore((s) => s.fuzzySearch);
   const composerOpen = useUiStore((s) => s.composerState.open);
@@ -137,10 +139,15 @@ export function ThreadList() {
     (s) => s.setUnifiedFilterAccountId,
   );
   const setSelectedThread = useUiStore((s) => s.setSelectedThread);
+  const toggleThreadSelection = useUiStore((s) => s.toggleThreadSelection);
+  const selectThreadRange = useUiStore((s) => s.selectThreadRange);
+  const selectAllThreads = useUiStore((s) => s.selectAllThreads);
+  const clearSelection = useUiStore((s) => s.clearSelection);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const setSearchText = useUiStore((s) => s.setSearchText);
   const toggleFuzzySearch = useUiStore((s) => s.toggleFuzzySearch);
   const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
+  const showToast = useUiStore((s) => s.showToast);
   const queryClient = useQueryClient();
 
   const [searchFocused, setSearchFocused] = useState(false);
@@ -206,6 +213,122 @@ export function ThreadList() {
   const toggleStarred = useToggleStarred();
   const archiveThread = useArchiveThread();
   const trashThread = useTrashThread();
+  const bulkThreadAction = useBulkThreadAction();
+
+  const isMultiSelecting = selectedThreads.length > 1;
+  const selectedKeySet = useMemo(
+    () => new Set(selectedThreads.map((t) => `${t.accountId}:${t.threadId}`)),
+    [selectedThreads],
+  );
+  const orderedThreadRefs = useMemo(
+    () =>
+      threads.map((t) => ({
+        accountId: t.accountId,
+        threadId: t.threadId,
+      })),
+    [threads],
+  );
+  const selectedThreadSummaries = useMemo(
+    () =>
+      isMultiSelecting
+        ? threads.filter((t) =>
+            selectedKeySet.has(`${t.accountId}:${t.threadId}`),
+          )
+        : [],
+    [isMultiSelecting, threads, selectedKeySet],
+  );
+  const anySelectedUnread = selectedThreadSummaries.some((t) => t.unread);
+  const allSelectedStarred =
+    selectedThreadSummaries.length > 0 &&
+    selectedThreadSummaries.every((t) => t.starred);
+
+  const runBulkArchive = useCallback(
+    (targets: Array<{ accountId: string; threadId: string }>) => {
+      if (targets.length === 0) return;
+      scheduleUndoAction({
+        kind: "archive",
+        label: `${targets.length} conversations archived`,
+        threads: targets,
+        onCommit: () =>
+          bulkThreadAction.mutate(
+            { threads: targets, action: "archive" },
+            {
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                ),
+            },
+          ),
+      });
+      clearSelection();
+    },
+    [scheduleUndoAction, bulkThreadAction, clearSelection, showToast],
+  );
+
+  const runBulkTrash = useCallback(
+    (targets: Array<{ accountId: string; threadId: string }>) => {
+      if (targets.length === 0) return;
+      scheduleUndoAction({
+        kind: "trash",
+        label: `${targets.length} conversations moved to Trash`,
+        threads: targets,
+        onCommit: () =>
+          bulkThreadAction.mutate(
+            { threads: targets, action: "trash" },
+            {
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                ),
+            },
+          ),
+      });
+      clearSelection();
+    },
+    [scheduleUndoAction, bulkThreadAction, clearSelection, showToast],
+  );
+
+  const runBulkUnread = useCallback(
+    (
+      targets: Array<{ accountId: string; threadId: string }>,
+      unread: boolean,
+    ) => {
+      if (targets.length === 0) return;
+      bulkThreadAction.mutate(
+        { threads: targets, action: unread ? "mark_unread" : "mark_read" },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
+    },
+    [bulkThreadAction, showToast],
+  );
+
+  const runBulkStarred = useCallback(
+    (
+      targets: Array<{ accountId: string; threadId: string }>,
+      starred: boolean,
+    ) => {
+      if (targets.length === 0) return;
+      bulkThreadAction.mutate(
+        { threads: targets, action: starred ? "star" : "unstar" },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
+    },
+    [bulkThreadAction, showToast],
+  );
 
   const headerTitle = useMemo(() => {
     if (isSearching) return "Search Results";
@@ -259,8 +382,23 @@ export function ThreadList() {
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isInputFocused()) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (threads.length > 0) {
+          e.preventDefault();
+          selectAllThreads(orderedThreadRefs);
+        }
+        return;
+      }
+
+      if (e.key === "Escape" && isMultiSelecting) {
+        e.preventDefault();
+        clearSelection();
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "/") {
         e.preventDefault();
@@ -278,28 +416,48 @@ export function ThreadList() {
           )
         : -1;
 
-      if (e.key === "j" || e.key === "ArrowDown") {
+      const keyLower = e.key.toLowerCase();
+
+      if (keyLower === "j" || e.key === "ArrowDown") {
         e.preventDefault();
         const nextIndex = Math.min(threads.length - 1, currentIndex + 1);
         const next = threads[nextIndex];
         if (next) {
-          setSelectedThread({
-            accountId: next.accountId,
-            threadId: next.threadId,
-          });
+          const ref = { accountId: next.accountId, threadId: next.threadId };
+          if (e.shiftKey) {
+            selectThreadRange(orderedThreadRefs, ref, false);
+          } else {
+            setSelectedThread(ref);
+          }
           virtualizer.scrollToIndex(nextIndex, { align: "auto" });
         }
-      } else if (e.key === "k" || e.key === "ArrowUp") {
+      } else if (keyLower === "k" || e.key === "ArrowUp") {
         e.preventDefault();
         const prevIndex =
           currentIndex <= 0 ? 0 : Math.max(0, currentIndex - 1);
         const prev = threads[prevIndex];
         if (prev) {
-          setSelectedThread({
-            accountId: prev.accountId,
-            threadId: prev.threadId,
-          });
+          const ref = { accountId: prev.accountId, threadId: prev.threadId };
+          if (e.shiftKey) {
+            selectThreadRange(orderedThreadRefs, ref, false);
+          } else {
+            setSelectedThread(ref);
+          }
           virtualizer.scrollToIndex(prevIndex, { align: "auto" });
+        }
+      } else if (isMultiSelecting) {
+        if (e.key === "e") {
+          e.preventDefault();
+          runBulkArchive(selectedThreads);
+        } else if (e.key === "#" || e.key === "Delete") {
+          e.preventDefault();
+          runBulkTrash(selectedThreads);
+        } else if (e.key === "s") {
+          e.preventDefault();
+          runBulkStarred(selectedThreads, !allSelectedStarred);
+        } else if (e.key === "u") {
+          e.preventDefault();
+          runBulkUnread(selectedThreads, !anySelectedUnread);
         }
       } else if (currentIndex >= 0) {
         const current = threads[currentIndex];
@@ -324,7 +482,7 @@ export function ThreadList() {
               ? { accountId: next.accountId, threadId: next.threadId }
               : null,
           );
-        } else if (e.key === "#") {
+        } else if (e.key === "#" || e.key === "Delete") {
           e.preventDefault();
           const target = {
             accountId: current.accountId,
@@ -369,14 +527,26 @@ export function ThreadList() {
     commandPaletteOpen,
     accountWizardOpen,
     threads,
+    orderedThreadRefs,
     selectedThread,
+    selectedThreads,
+    isMultiSelecting,
+    anySelectedUnread,
+    allSelectedStarred,
     setSelectedThread,
+    selectThreadRange,
+    selectAllThreads,
+    clearSelection,
     virtualizer,
     archiveThread,
     trashThread,
     toggleStarred,
     toggleUnread,
     scheduleUndoAction,
+    runBulkArchive,
+    runBulkTrash,
+    runBulkStarred,
+    runBulkUnread,
   ]);
 
   const insertOperator = (op: string) => {
@@ -388,15 +558,98 @@ export function ThreadList() {
 
   return (
     <section className="flex h-full w-[22rem] xl:w-[25rem] shrink-0 flex-col border-r border-border bg-bg">
-      {/* Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
-        <h2 className="truncate text-sm font-semibold tracking-tight text-fg">
-          {headerTitle}
-        </h2>
-        <span className="ml-2 shrink-0 font-mono text-xs text-fg-muted">
-          {threads.length}
-        </span>
-      </div>
+      {/* Header / Contextual Bulk Action Bar */}
+      {isMultiSelecting ? (
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-accent/30 bg-accent/10 px-2.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={clearSelection}
+              title="Clear selection (Esc)"
+              className="rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+            <span className="truncate text-xs font-semibold text-fg">
+              {selectedThreads.length} selected
+            </span>
+            {selectedThreads.length < threads.length && (
+              <button
+                type="button"
+                onClick={() => selectAllThreads(orderedThreadRefs)}
+                title="Select all loaded (Ctrl+A)"
+                className="rounded border border-border bg-surface px-1.5 py-0.5 text-[0.7rem] font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+              >
+                All
+              </button>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => runBulkArchive(selectedThreads)}
+              title="Archive selected (e)"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => runBulkTrash(selectedThreads)}
+              title="Move selected to Trash (# / Del)"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => runBulkUnread(selectedThreads, !anySelectedUnread)}
+              title={
+                anySelectedUnread
+                  ? "Mark selected as read (u)"
+                  : "Mark selected as unread (u)"
+              }
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            >
+              {anySelectedUnread ? (
+                <MailOpen className="h-3.5 w-3.5" />
+              ) : (
+                <Mail className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                runBulkStarred(selectedThreads, !allSelectedStarred)
+              }
+              title={
+                allSelectedStarred ? "Unstar selected (s)" : "Star selected (s)"
+              }
+              className={`rounded-md p-1.5 transition-colors hover:bg-surface-2 ${
+                allSelectedStarred
+                  ? "text-amber-500 dark:text-amber-400"
+                  : "text-fg-muted hover:text-fg"
+              }`}
+            >
+              <Star
+                className={`h-3.5 w-3.5 ${
+                  allSelectedStarred ? "fill-amber-400" : ""
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
+          <h2 className="truncate text-sm font-semibold tracking-tight text-fg">
+            {headerTitle}
+          </h2>
+          <span className="ml-2 shrink-0 font-mono text-xs text-fg-muted">
+            {threads.length}
+          </span>
+        </div>
+      )}
 
       {/* Search bar */}
       <div className="shrink-0 border-b border-border p-2.5">
@@ -685,9 +938,13 @@ export function ThreadList() {
               const thread = threads[vRow.index];
               if (!thread) return null;
 
-              const isSelected =
+              const rowKey = `${thread.accountId}:${thread.threadId}`;
+              const isFocused =
                 selectedThread?.accountId === thread.accountId &&
                 selectedThread?.threadId === thread.threadId;
+              const isMultiSelected =
+                isMultiSelecting && selectedKeySet.has(rowKey);
+              const isSelected = isMultiSelecting ? isMultiSelected : isFocused;
 
               const paddingY =
                 settings.density === "compact"
@@ -698,7 +955,7 @@ export function ThreadList() {
 
               return (
                 <div
-                  key={`${thread.accountId}:${thread.threadId}`}
+                  key={rowKey}
                   data-index={vRow.index}
                   ref={virtualizer.measureElement}
                   style={{
@@ -712,6 +969,7 @@ export function ThreadList() {
                   <div
                     role="button"
                     tabIndex={0}
+                    aria-selected={isSelected}
                     onMouseEnter={() => {
                       void queryClient.prefetchQuery({
                         queryKey: queryKeys.threadMessages(
@@ -727,20 +985,25 @@ export function ThreadList() {
                       });
                     }}
                     onClick={(e) => {
-                      if (e.ctrlKey || e.metaKey) {
-                        openThreadTab({
-                          accountId: thread.accountId,
-                          threadId: thread.threadId,
-                          title: decodeHtmlEntities(
-                            thread.subject || "(No subject)",
-                          ),
-                        });
-                        return;
-                      }
-                      setSelectedThread({
+                      const ref = {
                         accountId: thread.accountId,
                         threadId: thread.threadId,
-                      });
+                      };
+                      if (e.shiftKey) {
+                        e.preventDefault();
+                        selectThreadRange(
+                          orderedThreadRefs,
+                          ref,
+                          e.ctrlKey || e.metaKey,
+                        );
+                        return;
+                      }
+                      if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        toggleThreadSelection(ref);
+                        return;
+                      }
+                      setSelectedThread(ref);
                     }}
                     onAuxClick={(e) => {
                       if (e.button === 1) {
@@ -754,7 +1017,8 @@ export function ThreadList() {
                         });
                       }
                     }}
-                    onDoubleClick={() => {
+                    onDoubleClick={(e) => {
+                      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
                       openThreadTab({
                         accountId: thread.accountId,
                         threadId: thread.threadId,
@@ -772,15 +1036,23 @@ export function ThreadList() {
                         });
                       }
                     }}
-                    className={`group relative flex cursor-pointer flex-col gap-1 border-b border-border px-3.5 ${paddingY} transition-colors ${
-                      isSelected
-                        ? "bg-surface-2"
-                        : "bg-bg hover:bg-surface"
+                    className={`group relative flex cursor-pointer select-none flex-col gap-1 border-b border-border px-3.5 ${paddingY} transition-colors ${
+                      isMultiSelected
+                        ? isFocused
+                          ? "bg-accent/15"
+                          : "bg-accent/10"
+                        : isSelected
+                          ? "bg-surface-2"
+                          : "bg-bg hover:bg-surface"
                     }`}
                   >
                     {/* Left selection bar or subtle unified-inbox account stripe */}
                     {isSelected ? (
-                      <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />
+                      <span
+                        className={`absolute inset-y-0 left-0 bg-accent ${
+                          isMultiSelected ? "w-1" : "w-0.5"
+                        }`}
+                      />
                     ) : !selectedAccountId && accounts.length > 1 ? (
                       <span
                         className="absolute inset-y-2 left-0 w-0.5 rounded-r opacity-75"
@@ -825,10 +1097,15 @@ export function ThreadList() {
                             aria-label="Has attachments"
                           />
                         )}
-                        <span className="font-mono text-[0.75rem] tabular-nums text-fg-muted group-hover:hidden">
+                        <span
+                          className={`font-mono text-[0.75rem] tabular-nums text-fg-muted ${
+                            isMultiSelecting ? "" : "group-hover:hidden"
+                          }`}
+                        >
                           {formatShortDate(thread.lastMessageAt)}
                         </span>
-                        {/* Quick hover actions */}
+                        {/* Quick hover actions (hidden while multi-selecting) */}
+                        {!isMultiSelecting && (
                         <div className="hidden items-center gap-0.5 group-hover:flex">
                           <button
                             type="button"
@@ -900,6 +1177,7 @@ export function ThreadList() {
                             )}
                           </button>
                         </div>
+                        )}
                       </div>
                     </div>
 

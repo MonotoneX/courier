@@ -326,3 +326,21 @@ pub struct SyncStatus {
     pub last_error: Option<String>,
     pub unread_total: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRef {
+    pub account_id: String,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkThreadAction {
+    Archive,
+    Trash,
+    MarkRead,
+    MarkUnread,
+    Star,
+    Unstar,
+}

@@ -11,6 +11,7 @@ import { useUiStore } from "@/store/uiStore";
 import type {
   AccountUpdateRequest,
   AppSettings,
+  BulkThreadAction,
   ContactInput,
   EwsConnectRequest,
   GoogleConnectRequest,
@@ -20,6 +21,7 @@ import type {
   SearchQuery,
   SendMailRequest,
   SyncStatus,
+  ThreadRef,
   ThreadSummary,
   ZohoConnectRequest,
 } from "@/types/courier";
@@ -374,10 +376,9 @@ export function useTriggerSync() {
   });
 }
 
-function patchThreadLists(
+function patchThreadListsByKeys(
   qc: ReturnType<typeof useQueryClient>,
-  accountId: string,
-  threadId: string,
+  keys: Set<string>,
   updater: (t: ThreadSummary) => ThreadSummary | null,
 ) {
   const snapshots: Array<[QueryKey, ThreadSummary[] | undefined]> = [];
@@ -389,7 +390,7 @@ function patchThreadLists(
       snapshots.push([key, list]);
       const next: ThreadSummary[] = [];
       for (const item of list) {
-        if (item.accountId === accountId && item.threadId === threadId) {
+        if (keys.has(`${item.accountId}:${item.threadId}`)) {
           const updated = updater(item);
           if (updated) next.push(updated);
         } else {
@@ -401,6 +402,19 @@ function patchThreadLists(
   }
 
   return snapshots;
+}
+
+function patchThreadLists(
+  qc: ReturnType<typeof useQueryClient>,
+  accountId: string,
+  threadId: string,
+  updater: (t: ThreadSummary) => ThreadSummary | null,
+) {
+  return patchThreadListsByKeys(
+    qc,
+    new Set([`${accountId}:${threadId}`]),
+    updater,
+  );
 }
 
 export function useToggleUnread() {
@@ -512,6 +526,45 @@ export function useTrashThread() {
       void qc.invalidateQueries({ queryKey: ["threads"] });
       void qc.invalidateQueries({ queryKey: ["folders"] });
       void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useBulkThreadAction() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { threads: ThreadRef[]; action: BulkThreadAction }) =>
+      api.bulkThreadAction(vars.threads, vars.action),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const keys = new Set(
+        vars.threads.map((t) => `${t.accountId}:${t.threadId}`),
+      );
+      const snapshots = patchThreadListsByKeys(qc, keys, (t) => {
+        switch (vars.action) {
+          case "archive":
+          case "trash":
+            return null;
+          case "mark_read":
+            return { ...t, unread: false };
+          case "mark_unread":
+            return { ...t, unread: true };
+          case "star":
+            return { ...t, starred: true };
+          case "unstar":
+            return { ...t, starred: false };
+        }
+      });
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+      void qc.invalidateQueries({ queryKey: ["threadMessages"] });
     },
   });
 }

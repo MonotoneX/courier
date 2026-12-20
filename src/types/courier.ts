@@ -234,3 +234,16 @@ export interface SyncStatus {
   lastError: string | null;
   unreadTotal: number;
 }
+
+export interface ThreadRef {
+  accountId: string;
+  threadId: string;
+}
+
+export type BulkThreadAction =
+  | "archive"
+  | "trash"
+  | "mark_read"
+  | "mark_unread"
+  | "star"
+  | "unstar";

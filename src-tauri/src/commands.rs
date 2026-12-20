@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,10 +13,11 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, Contact, ContactInput,
-    EwsConnectRequest, Folder, GoogleConnectRequest, ImapConnectRequest, MessageDetail,
-    MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
-    SearchQuery, SendMailRequest, SyncStatus, ThreadSummary, ZohoConnectRequest,
+    Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
+    ContactInput, EwsConnectRequest, Folder, GoogleConnectRequest, ImapConnectRequest,
+    MessageDetail, MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus,
+    ProviderKind, SearchQuery, SendMailRequest, SyncStatus, ThreadRef, ThreadSummary,
+    ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
 use crate::providers::ews::EwsProvider;
@@ -989,6 +990,232 @@ pub async fn trash_thread(
     update_tray_unread(&app, unread_total);
     let _ = app.emit("mail:synced", ());
     Ok(())
+}
+
+#[tauri::command]
+pub async fn bulk_thread_action(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    threads: Vec<ThreadRef>,
+    action: BulkThreadAction,
+) -> AppResult<usize> {
+    if threads.is_empty() {
+        return Ok(0);
+    }
+
+    // Deduplicate while preserving order
+    let mut seen = HashSet::with_capacity(threads.len());
+    let unique_threads: Vec<ThreadRef> = threads
+        .into_iter()
+        .filter(|t| seen.insert((t.account_id.clone(), t.thread_id.clone())))
+        .collect();
+
+    enum RemoteOp {
+        SetUnread(String, bool),
+        SetStarred(String, bool),
+        Move {
+            remote_id: String,
+            target_folder_remote_id: String,
+        },
+        Delete {
+            remote_folder_id: String,
+            remote_id: String,
+        },
+    }
+
+    let mut remote_ops_by_account: HashMap<String, Vec<RemoteOp>> = HashMap::new();
+    let mut archive_folders: HashMap<String, Option<Folder>> = HashMap::new();
+    let mut trash_folders: HashMap<String, Option<Folder>> = HashMap::new();
+    let mut succeeded = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for target in &unique_threads {
+        let msgs = match state
+            .db
+            .get_thread_messages(&target.account_id, &target.thread_id)
+        {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(
+                    "Bulk action {:?}: failed to load thread {}:{} ({err})",
+                    action, target.account_id, target.thread_id
+                );
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+
+        let ops = remote_ops_by_account
+            .entry(target.account_id.clone())
+            .or_default();
+
+        match action {
+            BulkThreadAction::MarkRead | BulkThreadAction::MarkUnread => {
+                let unread = action == BulkThreadAction::MarkUnread;
+                if let Err(err) =
+                    state
+                        .db
+                        .set_thread_unread(&target.account_id, &target.thread_id, unread)
+                {
+                    last_error = Some(err.to_string());
+                    continue;
+                }
+                for m in msgs {
+                    ops.push(RemoteOp::SetUnread(m.remote_id, unread));
+                }
+                succeeded += 1;
+            }
+            BulkThreadAction::Star | BulkThreadAction::Unstar => {
+                let starred = action == BulkThreadAction::Star;
+                if let Err(err) =
+                    state
+                        .db
+                        .set_thread_starred(&target.account_id, &target.thread_id, starred)
+                {
+                    last_error = Some(err.to_string());
+                    continue;
+                }
+                for m in msgs {
+                    ops.push(RemoteOp::SetStarred(m.remote_id, starred));
+                }
+                succeeded += 1;
+            }
+            BulkThreadAction::Archive => {
+                let archive = if let Some(cached) = archive_folders.get(&target.account_id) {
+                    cached.clone()
+                } else {
+                    let found = state
+                        .db
+                        .find_folder_by_role(&target.account_id, "archive")
+                        .ok()
+                        .flatten();
+                    archive_folders.insert(target.account_id.clone(), found.clone());
+                    found
+                };
+
+                let Some(archive_folder) = archive else {
+                    last_error = Some("No Archive folder found for this account".into());
+                    continue;
+                };
+
+                if let Err(err) = state.db.move_thread_to_folder(
+                    &target.account_id,
+                    &target.thread_id,
+                    &archive_folder.id,
+                    &archive_folder.remote_id,
+                ) {
+                    last_error = Some(err.to_string());
+                    continue;
+                }
+                for m in msgs {
+                    ops.push(RemoteOp::Move {
+                        remote_id: m.remote_id,
+                        target_folder_remote_id: archive_folder.remote_id.clone(),
+                    });
+                }
+                succeeded += 1;
+            }
+            BulkThreadAction::Trash => {
+                let trash = if let Some(cached) = trash_folders.get(&target.account_id) {
+                    cached.clone()
+                } else {
+                    let found = state
+                        .db
+                        .find_folder_by_role(&target.account_id, "trash")
+                        .ok()
+                        .flatten();
+                    trash_folders.insert(target.account_id.clone(), found.clone());
+                    found
+                };
+
+                if let Some(trash_folder) = trash {
+                    if let Err(err) = state.db.move_thread_to_folder(
+                        &target.account_id,
+                        &target.thread_id,
+                        &trash_folder.id,
+                        &trash_folder.remote_id,
+                    ) {
+                        last_error = Some(err.to_string());
+                        continue;
+                    }
+                    for m in msgs {
+                        ops.push(RemoteOp::Move {
+                            remote_id: m.remote_id,
+                            target_folder_remote_id: trash_folder.remote_id.clone(),
+                        });
+                    }
+                } else {
+                    if let Err(err) = state
+                        .db
+                        .delete_thread_local(&target.account_id, &target.thread_id)
+                    {
+                        last_error = Some(err.to_string());
+                        continue;
+                    }
+                    for m in msgs {
+                        ops.push(RemoteOp::Delete {
+                            remote_folder_id: m.remote_folder_id,
+                            remote_id: m.remote_id,
+                        });
+                    }
+                }
+                succeeded += 1;
+            }
+        }
+    }
+
+    if succeeded == 0 {
+        if let Some(err) = last_error {
+            return Err(AppError::Message(err));
+        }
+        return Ok(0);
+    }
+
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+
+    // Propagate remote provider changes per account without blocking local UI responsiveness
+    for (account_id, ops) in remote_ops_by_account {
+        if ops.is_empty() {
+            continue;
+        }
+        if let Ok(Some(account)) = state.db.get_account(&account_id) {
+            if let Ok(provider) = state.provider_for(&account) {
+                for op in ops {
+                    let res = match op {
+                        RemoteOp::SetUnread(remote_id, unread) => {
+                            provider.set_unread(&remote_id, unread).await
+                        }
+                        RemoteOp::SetStarred(remote_id, starred) => {
+                            provider.set_starred(&remote_id, starred).await
+                        }
+                        RemoteOp::Move {
+                            remote_id,
+                            target_folder_remote_id,
+                        } => {
+                            provider
+                                .move_message(&remote_id, &target_folder_remote_id)
+                                .await
+                        }
+                        RemoteOp::Delete {
+                            remote_folder_id,
+                            remote_id,
+                        } => {
+                            provider
+                                .delete_message(&remote_folder_id, &remote_id)
+                                .await
+                        }
+                    };
+                    if let Err(err) = res {
+                        warn!("Bulk remote op {:?} failed: {err}", action);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(succeeded)
 }
 
 #[tauri::command]

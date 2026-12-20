@@ -80,8 +80,7 @@ export interface PendingUndoAction {
   id: string;
   kind: "archive" | "trash";
   label: string;
-  accountId: string;
-  threadId: string;
+  threads: SelectedThread[];
   expiresAt: number;
   totalSeconds: number;
   timerId: number;
@@ -146,6 +145,10 @@ function threadKey(accountId: string, threadId: string): string {
   return `${accountId}:${threadId}`;
 }
 
+function sameThread(a: SelectedThread, b: SelectedThread): boolean {
+  return a.accountId === b.accountId && a.threadId === b.threadId;
+}
+
 interface UiState {
   activeView: ActiveView;
   selectedAccountId: string | null;
@@ -154,6 +157,8 @@ interface UiState {
   starredOnly: boolean;
   unifiedFilterAccountId: string | null;
   selectedThread: SelectedThread | null;
+  selectedThreads: SelectedThread[];
+  selectionAnchor: SelectedThread | null;
   searchText: string;
   fuzzySearch: boolean;
   commandPaletteOpen: boolean;
@@ -190,6 +195,14 @@ interface UiState {
   ) => void;
   setUnifiedFilterAccountId: (accountId: string | null) => void;
   setSelectedThread: (thread: SelectedThread | null) => void;
+  toggleThreadSelection: (thread: SelectedThread) => void;
+  selectThreadRange: (
+    orderedThreads: SelectedThread[],
+    target: SelectedThread,
+    additive?: boolean,
+  ) => void;
+  selectAllThreads: (orderedThreads: SelectedThread[]) => void;
+  clearSelection: () => void;
   setSearchText: (text: string) => void;
   setFuzzySearch: (fuzzy: boolean) => void;
   toggleFuzzySearch: () => void;
@@ -203,8 +216,9 @@ interface UiState {
   scheduleUndoAction: (opts: {
     kind: "archive" | "trash";
     label: string;
-    accountId: string;
-    threadId: string;
+    accountId?: string;
+    threadId?: string;
+    threads?: SelectedThread[];
     durationSeconds?: number;
     onCommit: () => void;
   }) => void;
@@ -221,6 +235,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   starredOnly: false,
   unifiedFilterAccountId: null,
   selectedThread: null,
+  selectedThreads: [],
+  selectionAnchor: null,
   searchText: "",
   fuzzySearch: false,
   commandPaletteOpen: false,
@@ -241,6 +257,8 @@ export const useUiStore = create<UiState>((set, get) => ({
         return {
           ...snapped,
           ...snapped.pinnedMailState,
+          selectedThreads: [],
+          selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeView: "mail",
           activeTabId: "mail",
         };
@@ -304,6 +322,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           pinnedMailState: snapped.pinnedMailState,
           tabs: snapped.tabs,
           ...snapped.pinnedMailState,
+          selectedThreads: [],
+          selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeTabId: "mail",
           activeView: "mail",
         };
@@ -314,6 +334,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           pinnedMailState: snapped.pinnedMailState,
           tabs: snapped.tabs,
           ...snapped.pinnedMailState,
+          selectedThreads: [],
+          selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeTabId: "mail",
           activeView: "mail",
         };
@@ -328,6 +350,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           starredOnly: tab.starredOnly,
           unifiedFilterAccountId: tab.unifiedFilterAccountId,
           selectedThread: tab.selectedThread,
+          selectedThreads: [],
+          selectionAnchor: tab.selectedThread,
           searchText: tab.searchText,
           activeTabId: tab.id,
           activeView: "mail",
@@ -361,6 +385,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           pinnedMailState: snapped.pinnedMailState,
           tabs: nextTabs,
           ...snapped.pinnedMailState,
+          selectedThreads: [],
+          selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeTabId: "mail",
           activeView: "mail",
         };
@@ -375,6 +401,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           starredOnly: fallback.starredOnly,
           unifiedFilterAccountId: fallback.unifiedFilterAccountId,
           selectedThread: fallback.selectedThread,
+          selectedThreads: [],
+          selectionAnchor: fallback.selectedThread,
           searchText: fallback.searchText,
           activeTabId: fallback.id,
           activeView: "mail",
@@ -411,6 +439,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           pinnedMailState: snapped.pinnedMailState,
           tabs: snapped.tabs,
           ...snapped.pinnedMailState,
+          selectedThreads: [],
+          selectionAnchor: snapped.pinnedMailState.selectedThread,
           activeView: "mail",
           activeTabId: "mail",
         };
@@ -432,6 +462,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           starredOnly: existing.starredOnly,
           unifiedFilterAccountId: existing.unifiedFilterAccountId,
           selectedThread: existing.selectedThread,
+          selectedThreads: [],
+          selectionAnchor: existing.selectedThread,
           searchText: existing.searchText,
           activeView: "mail",
           activeTabId: existing.id,
@@ -465,6 +497,8 @@ export const useUiStore = create<UiState>((set, get) => ({
         starredOnly: newTab.starredOnly,
         unifiedFilterAccountId: newTab.unifiedFilterAccountId,
         selectedThread: newTab.selectedThread,
+        selectedThreads: [],
+        selectionAnchor: null,
         searchText: newTab.searchText,
         activeView: "mail",
         activeTabId: newTab.id,
@@ -489,6 +523,8 @@ export const useUiStore = create<UiState>((set, get) => ({
           starredOnly: existing.starredOnly,
           unifiedFilterAccountId: existing.unifiedFilterAccountId,
           selectedThread: existing.selectedThread,
+          selectedThreads: [],
+          selectionAnchor: existing.selectedThread,
           searchText: existing.searchText,
           activeView: "mail",
           activeTabId: existing.id,
@@ -524,9 +560,160 @@ export const useUiStore = create<UiState>((set, get) => ({
     }),
 
   setUnifiedFilterAccountId: (unifiedFilterAccountId) =>
-    set({ unifiedFilterAccountId }),
-  setSelectedThread: (selectedThread) => set({ selectedThread }),
-  setSearchText: (searchText) => set({ searchText }),
+    set({
+      unifiedFilterAccountId,
+      selectedThreads: [],
+      selectionAnchor: null,
+    }),
+  setSelectedThread: (selectedThread) =>
+    set({
+      selectedThread,
+      selectedThreads: [],
+      selectionAnchor: selectedThread,
+    }),
+  toggleThreadSelection: (thread) =>
+    set((state) => {
+      const pool =
+        state.selectedThreads.length > 0
+          ? state.selectedThreads
+          : state.selectedThread
+            ? [state.selectedThread]
+            : [];
+      const exists = pool.some((t) => sameThread(t, thread));
+      if (exists) {
+        const next = pool.filter((t) => !sameThread(t, thread));
+        if (next.length === 0) {
+          return {
+            selectedThreads: [],
+            selectedThread: null,
+            selectionAnchor: null,
+          };
+        }
+        if (next.length === 1) {
+          return {
+            selectedThreads: [],
+            selectedThread: next[0],
+            selectionAnchor: next[0],
+          };
+        }
+        const nextFocus =
+          state.selectedThread && sameThread(state.selectedThread, thread)
+            ? next[next.length - 1]
+            : state.selectedThread;
+        return {
+          selectedThreads: next,
+          selectedThread: nextFocus,
+          selectionAnchor: next[next.length - 1],
+        };
+      }
+
+      const next = [...pool, thread];
+      if (next.length === 1) {
+        return {
+          selectedThreads: [],
+          selectedThread: thread,
+          selectionAnchor: thread,
+        };
+      }
+      return {
+        selectedThreads: next,
+        selectedThread: thread,
+        selectionAnchor: thread,
+      };
+    }),
+  selectThreadRange: (orderedThreads, target, additive = false) =>
+    set((state) => {
+      const anchor = state.selectionAnchor ?? state.selectedThread;
+      if (!anchor) {
+        return {
+          selectedThreads: [],
+          selectedThread: target,
+          selectionAnchor: target,
+        };
+      }
+      const anchorIdx = orderedThreads.findIndex((t) => sameThread(t, anchor));
+      const targetIdx = orderedThreads.findIndex((t) => sameThread(t, target));
+      if (anchorIdx === -1 || targetIdx === -1) {
+        return {
+          selectedThreads: [],
+          selectedThread: target,
+          selectionAnchor: target,
+        };
+      }
+      const start = Math.min(anchorIdx, targetIdx);
+      const end = Math.max(anchorIdx, targetIdx);
+      const slice = orderedThreads.slice(start, end + 1);
+
+      let next: SelectedThread[];
+      if (additive) {
+        const existing =
+          state.selectedThreads.length > 0
+            ? state.selectedThreads
+            : state.selectedThread
+              ? [state.selectedThread]
+              : [];
+        const seen = new Set(
+          existing.map((t) => threadKey(t.accountId, t.threadId)),
+        );
+        next = [...existing];
+        for (const item of slice) {
+          const k = threadKey(item.accountId, item.threadId);
+          if (!seen.has(k)) {
+            seen.add(k);
+            next.push(item);
+          }
+        }
+      } else {
+        next = slice;
+      }
+
+      if (next.length <= 1) {
+        return {
+          selectedThreads: [],
+          selectedThread: next[0] ?? target,
+          selectionAnchor: anchor,
+        };
+      }
+      return {
+        selectedThreads: next,
+        selectedThread: target,
+        selectionAnchor: anchor,
+      };
+    }),
+  selectAllThreads: (orderedThreads) =>
+    set((state) => {
+      if (orderedThreads.length === 0) {
+        return {
+          selectedThreads: [],
+          selectedThread: null,
+          selectionAnchor: null,
+        };
+      }
+      if (orderedThreads.length === 1) {
+        return {
+          selectedThreads: [],
+          selectedThread: orderedThreads[0],
+          selectionAnchor: orderedThreads[0],
+        };
+      }
+      return {
+        selectedThreads: orderedThreads,
+        selectedThread: state.selectedThread ?? orderedThreads[0],
+        selectionAnchor: state.selectionAnchor ?? orderedThreads[0],
+      };
+    }),
+  clearSelection: () =>
+    set({
+      selectedThreads: [],
+      selectedThread: null,
+      selectionAnchor: null,
+    }),
+  setSearchText: (searchText) =>
+    set({
+      searchText,
+      selectedThreads: [],
+      selectionAnchor: null,
+    }),
   setFuzzySearch: (fuzzySearch) => set({ fuzzySearch }),
   toggleFuzzySearch: () => set((s) => ({ fuzzySearch: !s.fuzzySearch })),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
@@ -603,11 +790,20 @@ export const useUiStore = create<UiState>((set, get) => ({
     label,
     accountId,
     threadId,
+    threads,
     durationSeconds = 5,
     onCommit,
   }) => {
+    const targetThreads: SelectedThread[] =
+      threads && threads.length > 0
+        ? threads
+        : accountId && threadId
+          ? [{ accountId, threadId }]
+          : [];
+    if (targetThreads.length === 0) return;
+
     const id = `${kind}:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const key = threadKey(accountId, threadId);
+    const keys = targetThreads.map((t) => threadKey(t.accountId, t.threadId));
     const expiresAt = Date.now() + durationSeconds * 1000;
 
     const timerId = window.setTimeout(() => {
@@ -615,42 +811,50 @@ export const useUiStore = create<UiState>((set, get) => ({
         pendingUndoActions: state.pendingUndoActions.filter((a) => a.id !== id),
       }));
       onCommit();
-      // Keep key hidden briefly while mutation invalidates cache, then clear
+      // Keep keys hidden briefly while mutation invalidates cache, then clear
       window.setTimeout(() => {
         set((state) => {
           const nextHidden = { ...state.hiddenThreadKeys };
-          delete nextHidden[key];
+          for (const key of keys) {
+            delete nextHidden[key];
+          }
           return { hiddenThreadKeys: nextHidden };
         });
       }, 1500);
     }, durationSeconds * 1000);
 
-    set((state) => ({
-      pendingUndoActions: [
-        ...state.pendingUndoActions,
-        {
-          id,
-          kind,
-          label,
-          accountId,
-          threadId,
-          expiresAt,
-          totalSeconds: durationSeconds,
-          timerId,
-        },
-      ],
-      hiddenThreadKeys: { ...state.hiddenThreadKeys, [key]: true },
-    }));
+    set((state) => {
+      const nextHidden = { ...state.hiddenThreadKeys };
+      for (const key of keys) {
+        nextHidden[key] = true;
+      }
+      return {
+        pendingUndoActions: [
+          ...state.pendingUndoActions,
+          {
+            id,
+            kind,
+            label,
+            threads: targetThreads,
+            expiresAt,
+            totalSeconds: durationSeconds,
+            timerId,
+          },
+        ],
+        hiddenThreadKeys: nextHidden,
+      };
+    });
   },
 
   cancelUndoAction: (actionId) => {
     const action = get().pendingUndoActions.find((a) => a.id === actionId);
     if (!action) return;
     window.clearTimeout(action.timerId);
-    const key = threadKey(action.accountId, action.threadId);
     set((state) => {
       const nextHidden = { ...state.hiddenThreadKeys };
-      delete nextHidden[key];
+      for (const t of action.threads) {
+        delete nextHidden[threadKey(t.accountId, t.threadId)];
+      }
       return {
         pendingUndoActions: state.pendingUndoActions.filter(
           (a) => a.id !== actionId,
