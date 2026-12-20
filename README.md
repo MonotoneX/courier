@@ -52,20 +52,29 @@ On Nix, `nix develop` provides everything (and starts `zsh`).
 
 ### NixOS
 
-The flake currently provides a development shell; its default package is still
-experimental and does not build the frontend assets. To build and install a
-working app locally, use the development shell:
+To add Courier to a NixOS system using flakes, add the repository as an input
+in your system flake:
 
-```bash
-nix develop
-pnpm install
-pnpm tauri build
-install -Dm755 src-tauri/target/release/courier ~/.local/bin/courier
+```nix
+{
+  inputs.courier.url = "github:MonotoneX/courier";
+
+  outputs = { nixpkgs, courier, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      # Keep your existing system configuration here.
+      modules = [
+        ./configuration.nix
+        { environment.systemPackages = [ courier.packages.x86_64-linux.default ]; }
+      ];
+    };
+  };
+}
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. The Nix shell supplies the native
-WebKitGTK, GTK, AppIndicator, and OpenSSL dependencies. A complete Nix package
-is on the roadmap.
+Replace `my-host` and `x86_64-linux` with your hostname and system platform.
+Then rebuild with `sudo nixos-rebuild switch --flake .#my-host`. The flake's
+default package is experimental and does not currently build the frontend
+assets, so a complete installable Nix package is still on the roadmap.
 
 ### Build
 
