@@ -7,6 +7,7 @@ import { ThreadView } from "@/components/ThreadView";
 import { ContactsView } from "@/components/ContactsView";
 import { SettingsView } from "@/components/SettingsView";
 import { ComposerTab } from "@/components/ComposerModal";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { AccountWizard } from "@/components/AccountWizard";
 import { CommandPalette } from "@/components/CommandPalette";
 import {
@@ -149,10 +150,16 @@ export function App() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const activeTabId = useUiStore((s) => s.activeTabId);
   const tabs = useUiStore((s) => s.tabs);
+  const pendingCloseTabId = useUiStore((s) => s.pendingCloseTabId);
+  const confirmCloseTab = useUiStore((s) => s.confirmCloseTab);
+  const cancelCloseTab = useUiStore((s) => s.cancelCloseTab);
   const toastMessage = useUiStore((s) => s.toastMessage);
   const clearToast = useUiStore((s) => s.clearToast);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const pendingCloseTab = pendingCloseTabId
+    ? (tabs.find((t) => t.id === pendingCloseTabId) ?? null)
+    : null;
 
   // Apply theme, UI scale, font sizes to root document
   useEffect(() => {
@@ -222,7 +229,7 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") {
         if (store.activeTabId !== "mail") {
           e.preventDefault();
-          store.closeTab(store.activeTabId);
+          store.requestCloseTab(store.activeTabId);
         }
         return;
       }
@@ -241,7 +248,8 @@ export function App() {
         !isEditableTarget(e.target) &&
         !store.composerState.open &&
         !store.commandPaletteOpen &&
-        !store.accountWizardOpen
+        !store.accountWizardOpen &&
+        !store.pendingCloseTabId
       ) {
         e.preventDefault();
         store.openComposer({ mode: "new" });
@@ -307,6 +315,20 @@ export function App() {
       {/* Modals */}
       <CommandPalette />
       <AccountWizard />
+      <ConfirmDialog
+        open={pendingCloseTab !== null}
+        title="Discard unsaved email?"
+        description={
+          pendingCloseTab
+            ? `You have unsaved changes in "${pendingCloseTab.title}". Closing this tab will discard your draft.`
+            : "You have unsaved changes. Closing this tab will discard your draft."
+        }
+        confirmLabel="Discard & Close"
+        cancelLabel="Keep Editing"
+        tone="danger"
+        onConfirm={confirmCloseTab}
+        onCancel={cancelCloseTab}
+      />
 
       {/* Bottom-right notification stack */}
       <div className="pointer-events-none fixed bottom-3 left-3 right-3 z-50 flex flex-col items-end gap-2.5 sm:bottom-5 sm:left-auto sm:right-5">

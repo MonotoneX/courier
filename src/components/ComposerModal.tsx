@@ -25,6 +25,7 @@ import {
   useSettings,
 } from "@/lib/queries";
 import { escapeHtml, formatBytes } from "@/lib/format";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useUiStore, type ComposerState } from "@/store/uiStore";
 import type { Contact, OutboundAttachmentInput, SendMailRequest } from "@/types/courier";
 
@@ -146,7 +147,9 @@ export function ComposerTab({
   initial: Omit<ComposerState, "open">;
 }) {
   const closeTab = useUiStore((s) => s.closeTab);
+  const requestCloseTab = useUiStore((s) => s.requestCloseTab);
   const updateTabTitle = useUiStore((s) => s.updateTabTitle);
+  const setTabDirty = useUiStore((s) => s.setTabDirty);
   const showToast = useUiStore((s) => s.showToast);
   const pendingUndoSend = useUiStore((s) => s.pendingUndoSend);
   const setPendingUndoSend = useUiStore((s) => s.setPendingUndoSend);
@@ -158,6 +161,7 @@ export function ComposerTab({
 
   const fromSelectId = useId();
   const subjectInputId = useId();
+  const subjectInputRef = useRef<HTMLInputElement>(null);
   const [accountId, setAccountId] = useState<string>(
     initial.accountId || accounts[0]?.id || "",
   );
@@ -167,8 +171,14 @@ export function ComposerTab({
   const [showCcBcc, setShowCcBcc] = useState(Boolean(initial.cc || initial.bcc));
   const [subject, setSubject] = useState(initial.subject);
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
+  const [bodyDirty, setBodyDirty] = useState(false);
+  const [sendWarning, setSendWarning] = useState<
+    "subject-and-body" | "subject" | "body" | null
+  >(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const initializedRef = useRef(false);
+  const initialEditorHtmlRef = useRef("<p></p>");
+  const initialSigTextRef = useRef("");
 
   const editor = useEditor({
     extensions: [
@@ -181,6 +191,10 @@ export function ComposerTab({
       }),
     ],
     content: "",
+    onUpdate: ({ editor: ed }) => {
+      const nextDirty = ed.getHTML() !== initialEditorHtmlRef.current;
+      setBodyDirty((prev) => (prev === nextDirty ? prev : nextDirty));
+    },
   });
 
   // Initialize account and signature/quoted HTML once
@@ -198,9 +212,26 @@ export function ComposerTab({
       : "";
     const initialContent = `${sigHtml}${initial.quotedHtml || ""}`;
     if (initialContent) {
-      editor.commands.setContent(initialContent);
+      editor.commands.setContent(initialContent, false);
     }
+    initialEditorHtmlRef.current = editor.getHTML();
+    initialSigTextRef.current =
+      !initial.quotedHtml && sigHtml ? editor.getText().trim() : "";
+    setBodyDirty(false);
   }, [editor, accounts, initial]);
+
+  // Track whether user has entered data so closing the tab can prompt for confirmation
+  const isDirty =
+    bodyDirty ||
+    to.trim() !== initial.to.trim() ||
+    cc.trim() !== initial.cc.trim() ||
+    bcc.trim() !== initial.bcc.trim() ||
+    subject.trim() !== initial.subject.trim() ||
+    attachments.length > 0;
+
+  useEffect(() => {
+    setTabDirty(tabId, isDirty);
+  }, [tabId, isDirty, setTabDirty]);
 
   // Keep tab title synced with Subject (Zoho Mail style)
   useEffect(() => {
@@ -214,7 +245,8 @@ export function ComposerTab({
     updateTabTitle(tabId, trimmed || fallback);
   }, [subject, initial.mode, tabId, updateTabTitle]);
 
-  const closeThisTab = () => closeTab(tabId);
+  const forceCloseThisTab = () => closeTab(tabId);
+  const requestCloseThisTab = () => requestCloseTab(tabId);
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -272,7 +304,7 @@ export function ComposerTab({
     sendMail.mutate(req, {
       onSuccess: () => {
         showToast("Draft saved", "success");
-        closeThisTab();
+        forceCloseThisTab();
       },
       onError: (err) =>
         showToast(
@@ -282,10 +314,7 @@ export function ComposerTab({
     });
   };
 
-  const handleSend = () => {
-    const req = buildRequest(false);
-    if (!req) return;
-
+  const executeSend = (req: SendMailRequest) => {
     const delaySecs = settings.undoSendSeconds ?? 0;
 
     if (delaySecs > 0) {
@@ -318,14 +347,14 @@ export function ComposerTab({
         totalSeconds: delaySecs,
         timerId,
       });
-      closeThisTab();
+      forceCloseThisTab();
       return;
     }
 
     sendMail.mutate(req, {
       onSuccess: () => {
         showToast("Message sent", "success");
-        closeThisTab();
+        forceCloseThisTab();
       },
       onError: (err) =>
         showToast(
@@ -333,6 +362,53 @@ export function ComposerTab({
           "error",
         ),
     });
+  };
+
+  const handleSend = () => {
+    const req = buildRequest(false);
+    if (!req) return;
+
+    const missingSubject = !subject.trim();
+    const plainBody = (editor?.getText() ?? "").trim();
+    const missingBody =
+      !plainBody ||
+      (!initial.quotedHtml &&
+        initialSigTextRef.current.length > 0 &&
+        plainBody === initialSigTextRef.current);
+
+    if (missingSubject && missingBody) {
+      setSendWarning("subject-and-body");
+      return;
+    }
+    if (missingSubject) {
+      setSendWarning("subject");
+      return;
+    }
+    if (missingBody) {
+      setSendWarning("body");
+      return;
+    }
+
+    executeSend(req);
+  };
+
+  const handleConfirmSendAnyway = () => {
+    setSendWarning(null);
+    const req = buildRequest(false);
+    if (!req) return;
+    executeSend(req);
+  };
+
+  const handleCancelSendWarning = () => {
+    const kind = sendWarning;
+    setSendWarning(null);
+    window.setTimeout(() => {
+      if (kind === "subject" || kind === "subject-and-body") {
+        subjectInputRef.current?.focus();
+      } else if (kind === "body") {
+        editor?.commands.focus();
+      }
+    }, 0);
   };
 
   const setLink = () => {
@@ -378,7 +454,7 @@ export function ComposerTab({
         </h1>
         <button
           type="button"
-          onClick={closeThisTab}
+          onClick={requestCloseThisTab}
           title="Discard / close tab (Ctrl+W)"
           aria-label="Discard and close compose tab"
           className="rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
@@ -458,6 +534,7 @@ export function ComposerTab({
               Subject
             </label>
             <input
+              ref={subjectInputRef}
               id={subjectInputId}
               type="text"
               value={subject}
@@ -639,6 +716,29 @@ export function ComposerTab({
               </button>
             </div>
           </div>
+
+      <ConfirmDialog
+        open={sendWarning !== null}
+        title={
+          sendWarning === "subject-and-body"
+            ? "Send without subject and message?"
+            : sendWarning === "subject"
+              ? "Send without a subject?"
+              : "Send without a message?"
+        }
+        description={
+          sendWarning === "subject-and-body"
+            ? "This email has no subject and no message body. Are you sure you want to send it anyway?"
+            : sendWarning === "subject"
+              ? "This email has no subject. Are you sure you want to send it anyway?"
+              : "This email has no message body. Are you sure you want to send it anyway?"
+        }
+        confirmLabel="Send Anyway"
+        cancelLabel="Go Back"
+        tone="warning"
+        onConfirm={handleConfirmSendAnyway}
+        onCancel={handleCancelSendWarning}
+      />
     </div>
   );
 }

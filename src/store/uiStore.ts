@@ -36,6 +36,7 @@ export type OpenTab =
       kind: "compose";
       title: string;
       initial: Omit<ComposerState, "open">;
+      isDirty?: boolean;
     }
   | {
       id: string;
@@ -172,6 +173,7 @@ interface UiState {
   pinnedMailState: MailboxTabState;
   tabs: OpenTab[];
   activeTabId: string;
+  pendingCloseTabId: string | null;
 
   setActiveView: (view: ActiveView) => void;
   openThreadTab: (opts: {
@@ -180,8 +182,12 @@ interface UiState {
     title: string;
   }) => void;
   updateTabTitle: (tabId: string, title: string) => void;
+  setTabDirty: (tabId: string, isDirty: boolean) => void;
   setActiveTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
+  requestCloseTab: (tabId: string) => void;
+  confirmCloseTab: () => void;
+  cancelCloseTab: () => void;
   cycleTab: () => void;
   selectUnifiedView: (opts: {
     folderRole?: string | null;
@@ -253,6 +259,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   pinnedMailState: defaultPinnedMailState,
   tabs: [],
   activeTabId: "mail",
+  pendingCloseTabId: null,
 
   setActiveView: (activeView) =>
     set((state) => {
@@ -319,6 +326,19 @@ export const useUiStore = create<UiState>((set, get) => ({
       tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, title } : t)),
     })),
 
+  setTabDirty: (tabId, isDirty) =>
+    set((state) => {
+      const target = state.tabs.find((t) => t.id === tabId);
+      if (!target || target.kind !== "compose" || Boolean(target.isDirty) === isDirty) {
+        return state;
+      }
+      return {
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.kind === "compose" ? { ...t, isDirty } : t,
+        ),
+      };
+    }),
+
   setActiveTab: (tabId) =>
     set((state) => {
       if (tabId === state.activeTabId) return state;
@@ -382,14 +402,21 @@ export const useUiStore = create<UiState>((set, get) => ({
       const idx = snapped.tabs.findIndex((t) => t.id === tabId);
       if (idx === -1) return state;
       const nextTabs = snapped.tabs.filter((t) => t.id !== tabId);
+      const nextPendingCloseTabId =
+        state.pendingCloseTabId === tabId ? null : state.pendingCloseTabId;
       if (state.activeTabId !== tabId) {
-        return { pinnedMailState: snapped.pinnedMailState, tabs: nextTabs };
+        return {
+          pinnedMailState: snapped.pinnedMailState,
+          tabs: nextTabs,
+          pendingCloseTabId: nextPendingCloseTabId,
+        };
       }
       const fallback = nextTabs[idx - 1] ?? nextTabs[0];
       if (!fallback) {
         return {
           pinnedMailState: snapped.pinnedMailState,
           tabs: nextTabs,
+          pendingCloseTabId: nextPendingCloseTabId,
           ...snapped.pinnedMailState,
           selectedThreads: [],
           selectionAnchor: snapped.pinnedMailState.selectedThread,
@@ -401,6 +428,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         return {
           pinnedMailState: snapped.pinnedMailState,
           tabs: nextTabs,
+          pendingCloseTabId: nextPendingCloseTabId,
           selectedAccountId: fallback.selectedAccountId,
           selectedFolderId: fallback.selectedFolderId,
           selectedFolderRole: fallback.selectedFolderRole,
@@ -417,6 +445,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       return {
         pinnedMailState: snapped.pinnedMailState,
         tabs: nextTabs,
+        pendingCloseTabId: nextPendingCloseTabId,
         activeTabId: fallback.id,
         activeView:
           fallback.kind === "contacts"
@@ -426,6 +455,25 @@ export const useUiStore = create<UiState>((set, get) => ({
               : "mail",
       };
     }),
+
+  requestCloseTab: (tabId) => {
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.kind === "compose" && tab.isDirty) {
+      set({ pendingCloseTabId: tabId });
+      return;
+    }
+    state.closeTab(tabId);
+  },
+
+  confirmCloseTab: () => {
+    const tabId = get().pendingCloseTabId;
+    if (!tabId) return;
+    get().closeTab(tabId);
+  },
+
+  cancelCloseTab: () => set({ pendingCloseTabId: null }),
 
   cycleTab: () => {
     const state = get();

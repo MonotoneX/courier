@@ -116,7 +116,7 @@ export function TabBar() {
   const searchText = useUiStore((s) => s.searchText);
   const fuzzySearch = useUiStore((s) => s.fuzzySearch);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
-  const closeTab = useUiStore((s) => s.closeTab);
+  const requestCloseTab = useUiStore((s) => s.requestCloseTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const toggleMobileSidebar = useUiStore((s) => s.toggleMobileSidebar);
   const setSearchText = useUiStore((s) => s.setSearchText);
@@ -324,7 +324,7 @@ export function TabBar() {
               onAuxClick={(e) => {
                 if (e.button === 1) {
                   e.preventDefault();
-                  closeTab(tab.id);
+                  requestCloseTab(tab.id);
                 }
               }}
               className={`group flex h-8 max-w-[14rem] shrink-0 items-center rounded-md transition-colors ${
@@ -355,7 +355,7 @@ export function TabBar() {
               </button>
               <button
                 type="button"
-                onClick={() => closeTab(tab.id)}
+                onClick={() => requestCloseTab(tab.id)}
                 aria-label={`Close ${tab.title}`}
                 className="mr-1 rounded p-1 text-fg-muted/80 opacity-75 transition-opacity hover:bg-surface-2 hover:text-fg group-hover:opacity-100 focus-visible:opacity-100"
               >
