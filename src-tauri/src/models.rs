@@ -320,6 +320,15 @@ pub struct AttachmentPreviewData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalAttachmentFile {
+    pub filename: String,
+    pub content_type: String,
+    pub data_base64: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
     pub syncing: bool,
     pub last_synced_at: Option<i64>,

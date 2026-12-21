@@ -80,6 +80,7 @@ pub fn run(start_minimized: bool) {
             commands::send_mail,
             commands::download_attachment,
             commands::get_attachment_preview,
+            commands::read_attachment_file,
             commands::list_contacts,
             commands::save_contact,
             commands::delete_contact,

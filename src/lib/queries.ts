@@ -597,6 +597,12 @@ export function useSendMail() {
   });
 }
 
+export function useReadAttachmentFile() {
+  return useMutation({
+    mutationFn: (path: string) => api.readAttachmentFile(path),
+  });
+}
+
 export function useTauriSyncEvents() {
   const qc = useQueryClient();
 

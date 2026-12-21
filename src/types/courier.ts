@@ -228,6 +228,13 @@ export interface AttachmentPreviewData {
   cachedPath: string;
 }
 
+export interface LocalAttachmentFile {
+  filename: string;
+  contentType: string;
+  dataBase64: string;
+  sizeBytes: number;
+}
+
 export interface SyncStatus {
   syncing: boolean;
   lastSyncedAt: number | null;

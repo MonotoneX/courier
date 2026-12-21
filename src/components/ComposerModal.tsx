@@ -1,4 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+} from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Link from "@tiptap/extension-link";
@@ -14,6 +23,7 @@ import {
   Quote,
   Save,
   Send,
+  Upload,
   X,
 } from "lucide-react";
 import { api } from "@/lib/ipc";
@@ -21,6 +31,7 @@ import {
   DEFAULT_SETTINGS,
   useAccounts,
   useContacts,
+  useReadAttachmentFile,
   useSendMail,
   useSettings,
 } from "@/lib/queries";
@@ -153,11 +164,16 @@ export function ComposerTab({
   const showToast = useUiStore((s) => s.showToast);
   const pendingUndoSend = useUiStore((s) => s.pendingUndoSend);
   const setPendingUndoSend = useUiStore((s) => s.setPendingUndoSend);
+  const isActiveTab = useUiStore((s) => s.activeTabId === tabId);
+  const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
+  const accountWizardOpen = useUiStore((s) => s.accountWizardOpen);
+  const pendingCloseTabId = useUiStore((s) => s.pendingCloseTabId);
 
   const { data: accounts = [] } = useAccounts();
   const { data: contacts = [] } = useContacts("");
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const sendMail = useSendMail();
+  const { mutateAsync: readAttachmentFileAsync } = useReadAttachmentFile();
 
   const fromSelectId = useId();
   const subjectInputId = useId();
@@ -175,6 +191,8 @@ export function ComposerTab({
   const [sendWarning, setSendWarning] = useState<
     "subject-and-body" | "subject" | "body" | null
   >(null);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const initializedRef = useRef(false);
   const initialEditorHtmlRef = useRef("<p></p>");
@@ -268,6 +286,121 @@ export function ComposerTab({
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+  };
+
+  const handleAttachPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const next: AttachedFile[] = [];
+      for (const path of paths) {
+        try {
+          const att = await readAttachmentFileAsync(path);
+          next.push(att);
+        } catch (err) {
+          const fallbackName = path.split(/[\\/]/).pop() || path;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : typeof err === "string"
+                ? err
+                : `Could not read ${fallbackName}`;
+          showToast(msg, "error");
+        }
+      }
+      if (next.length > 0) {
+        setAttachments((prev) => [...prev, ...next]);
+      }
+    },
+    [readAttachmentFileAsync, showToast],
+  );
+
+  const canAcceptDrop =
+    isActiveTab &&
+    !commandPaletteOpen &&
+    !accountWizardOpen &&
+    pendingCloseTabId === null &&
+    sendWarning === null;
+
+  // Listen for native Tauri drag-and-drop file events while this compose tab is active
+  useEffect(() => {
+    if (!canAcceptDrop) {
+      dragDepthRef.current = 0;
+      setIsDragActive(false);
+      return;
+    }
+
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    async function subscribe() {
+      try {
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
+          if (cancelled) return;
+          const { type } = event.payload;
+          if (type === "enter" || type === "over") {
+            setIsDragActive(true);
+          } else if (type === "leave") {
+            setIsDragActive(false);
+          } else if (type === "drop") {
+            setIsDragActive(false);
+            void handleAttachPaths(event.payload.paths);
+          }
+        });
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // Running outside Tauri webview (e.g. plain Vite browser dev)
+      }
+    }
+
+    void subscribe();
+
+    return () => {
+      cancelled = true;
+      setIsDragActive(false);
+      unlisten?.();
+    };
+  }, [canAcceptDrop, handleAttachPaths]);
+
+  const hasDraggedFiles = (e: DragEvent) =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDragActive(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragActive(false);
+    if (!canAcceptDrop) return;
+    void handleAttachFiles(e.dataTransfer.files);
   };
 
   const buildRequest = (isDraft: boolean): SendMailRequest | null => {
@@ -439,14 +572,36 @@ export function ComposerTab({
 
   return (
     <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           handleSend();
         }
       }}
-      className="flex h-full min-h-0 flex-1 flex-col bg-bg focus:outline-none"
+      className="relative flex h-full min-h-0 flex-1 flex-col bg-bg focus:outline-none"
     >
+      {isDragActive && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-bg/80 p-6 backdrop-blur-[2px]"
+        >
+          <div className="flex flex-col items-center gap-2 rounded-xl border-2 border-dashed border-accent bg-surface/95 px-8 py-6 text-center shadow-2xl">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-surface-2 text-accent">
+              <Upload className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <p className="text-sm font-semibold text-fg">
+              Drop files to attach
+            </p>
+            <p className="text-xs text-fg-muted">
+              Release to add attachments to this message
+            </p>
+          </div>
+        </div>
+      )}
       {/* Header */}
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-surface px-3 sm:px-4">
         <h1 className="text-xs font-semibold tracking-tight text-fg">
@@ -685,6 +840,7 @@ export function ComposerTab({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
+                title="Attach files (or drag and drop anywhere)"
                 className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
               >
                 <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />

@@ -11,6 +11,7 @@ import type {
   Folder,
   GoogleConnectRequest,
   ImapConnectRequest,
+  LocalAttachmentFile,
   MessageDetail,
   MicrosoftConnectRequest,
   ProviderCredentialsInput,
@@ -135,6 +136,8 @@ export const api = {
       remoteAttachmentId,
       filename,
     }),
+  readAttachmentFile: (path: string) =>
+    invoke<LocalAttachmentFile>("read_attachment_file", { path }),
 
   // Contacts
   listContacts: (query?: string | null) =>

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,9 +16,9 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
     ContactInput, EwsConnectRequest, Folder, GoogleConnectRequest, ImapConnectRequest,
-    MessageDetail, MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus,
-    ProviderKind, SearchQuery, SendMailRequest, SyncStatus, ThreadRef, ThreadSummary,
-    ZohoConnectRequest,
+    LocalAttachmentFile, MessageDetail, MicrosoftConnectRequest, ProviderCredentialsInput,
+    ProviderCredentialsStatus, ProviderKind, SearchQuery, SendMailRequest, SyncStatus, ThreadRef,
+    ThreadSummary, ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
 use crate::providers::ews::EwsProvider;
@@ -1320,6 +1321,38 @@ pub async fn get_attachment_preview(
     })
 }
 
+fn read_local_attachment_file_sync(path: &Path) -> AppResult<LocalAttachmentFile> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| AppError::Message("Invalid file path".into()))?;
+
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Err(AppError::Message(format!("Cannot attach folder: {filename}")));
+    }
+
+    let bytes = fs::read(path)?;
+    let size_bytes = bytes.len() as u64;
+    let content_type = guess_mime_from_filename(&filename).to_string();
+
+    Ok(LocalAttachmentFile {
+        filename,
+        content_type,
+        data_base64: STANDARD.encode(&bytes),
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn read_attachment_file(path: String) -> AppResult<LocalAttachmentFile> {
+    tokio::task::spawn_blocking(move || read_local_attachment_file_sync(Path::new(&path)))
+        .await
+        .map_err(|err| AppError::Message(format!("Failed to read attachment: {err}")))?
+}
+
 // ---------- Contacts ----------
 
 #[tauri::command]
@@ -1358,4 +1391,44 @@ pub fn add_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> App
 #[tauri::command]
 pub fn remove_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> AppResult<()> {
     Ok(state.db.remove_trusted_sender(&email)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn read_local_attachment_file_reads_regular_file() {
+        let dir = env::temp_dir().join(format!("courier-att-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("report.pdf");
+        let payload = b"%PDF-1.7 sample bytes";
+        fs::write(&file_path, payload).unwrap();
+
+        let att = read_local_attachment_file_sync(&file_path).unwrap();
+        assert_eq!(att.filename, "report.pdf");
+        assert_eq!(att.content_type, "application/pdf");
+        assert_eq!(att.size_bytes, payload.len() as u64);
+        assert_eq!(STANDARD.decode(&att.data_base64).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_attachment_file_rejects_directory() {
+        let dir = env::temp_dir().join(format!("courier-att-dir-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = read_local_attachment_file_sync(&dir).unwrap_err();
+        assert!(err.to_string().contains("Cannot attach folder"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_attachment_file_rejects_missing_file() {
+        let missing = env::temp_dir().join(format!("courier-missing-{}.txt", Uuid::new_v4()));
+        assert!(read_local_attachment_file_sync(&missing).is_err());
+    }
 }
