@@ -19,7 +19,7 @@ use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    strip_html_tags,
+    extract_inline_data_images, strip_html_tags,
 };
 
 pub const GOOGLE_OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/contacts.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
@@ -609,19 +609,32 @@ fn build_rfc2822_message(from_address: &str, req: &SendMailRequest) -> Result<Ve
         }
     }
 
+    let (body_html, inline_images) = extract_inline_data_images(&req.body_html);
     let plain = req
         .body_text
         .clone()
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| strip_html_tags(&req.body_html));
-    let alt_body = MultiPart::alternative_plain_html(plain, req.body_html.clone());
+        .unwrap_or_else(|| strip_html_tags(&body_html));
+    let alt_body = MultiPart::alternative_plain_html(plain, body_html);
+
+    let body_part = if inline_images.is_empty() {
+        alt_body
+    } else {
+        let mut related = MultiPart::related().multipart(alt_body);
+        for img in inline_images {
+            let ct = ContentType::parse(&img.content_type)
+                .unwrap_or_else(|_| ContentType::parse("image/png").unwrap());
+            related = related.singlepart(Attachment::new_inline(img.content_id).body(img.data, ct));
+        }
+        related
+    };
 
     let email = if req.attachments.is_empty() {
         builder
-            .multipart(alt_body)
+            .multipart(body_part)
             .context("failed to build RFC 2822 message")?
     } else {
-        let mut mixed = MultiPart::mixed().multipart(alt_body);
+        let mut mixed = MultiPart::mixed().multipart(body_part);
         for att in &req.attachments {
             let bytes = STANDARD
                 .decode(&att.data_base64)

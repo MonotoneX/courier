@@ -124,6 +124,7 @@ export interface SendMailRequest {
   inReplyTo?: string | null;
   isDraft: boolean;
   attachments: OutboundAttachmentInput[];
+  draftId?: string | null;
 }
 
 export interface SearchQuery {
@@ -219,6 +220,8 @@ export interface AppSettings {
   closeToTray: boolean;
   undoSendSeconds: number;
   syncIntervalSecs: number;
+  quickSyncIntervalSecs: number;
+  warnMissingAttachment: boolean;
 }
 
 export interface AttachmentPreviewData {
@@ -254,3 +257,57 @@ export type BulkThreadAction =
   | "mark_unread"
   | "star"
   | "unstar";
+
+export interface LocalDraftInput {
+  draftId?: string | null;
+  accountId: string;
+  to: string;
+  cc?: string | null;
+  bcc?: string | null;
+  subject: string;
+  bodyHtml: string;
+  bodyText?: string | null;
+  inReplyTo?: string | null;
+  attachments: LocalAttachmentFile[];
+}
+
+export interface LocalDraftRecord {
+  draftId: string;
+  accountId: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  inReplyTo: string | null;
+  attachments: LocalAttachmentFile[];
+  updatedAt: number;
+}
+
+export interface ExportedAccountSettings {
+  email: string;
+  provider: ProviderKind;
+  displayName: string;
+  color: string;
+  syncWindowDays: number;
+  notificationsEnabled: boolean;
+  signature: string;
+  groupName: string;
+  sortOrder: number;
+}
+
+export interface SettingsExportBundle {
+  version: number;
+  exportedAt: number;
+  settings: AppSettings;
+  trustedSenders: string[];
+  accounts: ExportedAccountSettings[];
+}
+
+export interface SettingsImportResult {
+  settings: AppSettings;
+  trustedSendersImported: number;
+  accountsUpdated: number;
+  accountsSkipped: number;
+}

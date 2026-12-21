@@ -15,6 +15,7 @@ import {
   MailOpen,
   Moon,
   Paperclip,
+  Pencil,
   Reply,
   ReplyAll,
   ShieldCheck,
@@ -30,6 +31,7 @@ import {
   useAddTrustedSender,
   useArchiveThread,
   useBulkThreadAction,
+  useFolders,
   useSettings,
   useThreadMessages,
   useToggleStarred,
@@ -297,6 +299,9 @@ export function ThreadView({
 } = {}) {
   const storeSelectedThread = useUiStore((s) => s.selectedThread);
   const selectedThreads = useUiStore((s) => s.selectedThreads);
+  const selectedFolderId = useUiStore((s) => s.selectedFolderId);
+  const selectedFolderRole = useUiStore((s) => s.selectedFolderRole);
+  const starredOnly = useUiStore((s) => s.starredOnly);
   const isMultiSelecting = !overrideThread && selectedThreads.length > 1;
   const selectedThread = isMultiSelecting
     ? null
@@ -312,6 +317,7 @@ export function ThreadView({
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
+  const { data: folders = [] } = useFolders(selectedThread?.accountId ?? null);
   const { data: trustedSenders = [] } = useTrustedSenders();
   const addTrustedSender = useAddTrustedSender();
 
@@ -325,7 +331,47 @@ export function ThreadView({
     selectedThread?.accountId ?? null,
     selectedThread?.threadId ?? null,
   );
-  const messages = messagesQuery.data ?? [];
+  const rawMessages = messagesQuery.data ?? [];
+
+  // When viewing a non-Inbox folder (e.g. Sent, Drafts, Trash, Spam), show only
+  // messages belonging to that folder rather than received Inbox messages in the thread.
+  const messages = useMemo(() => {
+    if (overrideThread || starredOnly || rawMessages.length <= 1) {
+      return rawMessages;
+    }
+
+    if (selectedFolderId) {
+      const folder = folders.find((f) => f.id === selectedFolderId);
+      if (folder?.role === "inbox") {
+        return rawMessages;
+      }
+      const inFolder = rawMessages.filter((m) => m.folderId === selectedFolderId);
+      return inFolder.length > 0 ? inFolder : rawMessages;
+    }
+
+    if (selectedFolderRole && selectedFolderRole !== "inbox") {
+      const matchingFolderIds = new Set(
+        folders
+          .filter((f) => f.role === selectedFolderRole)
+          .map((f) => f.id),
+      );
+      if (matchingFolderIds.size > 0) {
+        const inRole = rawMessages.filter((m) =>
+          matchingFolderIds.has(m.folderId),
+        );
+        return inRole.length > 0 ? inRole : rawMessages;
+      }
+    }
+
+    return rawMessages;
+  }, [
+    overrideThread,
+    starredOnly,
+    rawMessages,
+    selectedFolderId,
+    selectedFolderRole,
+    folders,
+  ]);
 
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
   const [allowedOnceMap, setAllowedOnceMap] = useState<Record<string, boolean>>(
@@ -633,6 +679,58 @@ export function ThreadView({
   const receivingAccount = accounts.find(
     (a) => a.id === selectedThread.accountId,
   );
+  const isDraftThread = Boolean(
+    selectedThread.threadId.startsWith("local-draft:") ||
+      (latestMessage &&
+        folders.some(
+          (f) => f.id === latestMessage.folderId && f.role === "drafts",
+        )),
+  );
+
+  const handleEditDraft = async (msg: MessageDetail) => {
+    const localDraftId = msg.remoteId.startsWith("local-draft:")
+      ? msg.remoteId.slice("local-draft:".length)
+      : null;
+
+    if (localDraftId) {
+      try {
+        const record = await api.getLocalDraft(localDraftId);
+        if (record) {
+          openComposer({
+            mode: "draft",
+            draftId: record.draftId,
+            accountId: record.accountId,
+            to: record.to,
+            cc: record.cc,
+            bcc: record.bcc,
+            subject: record.subject === "(No subject)" ? "" : record.subject,
+            inReplyTo: record.inReplyTo,
+            initialBodyHtml: record.bodyHtml,
+            initialAttachments: record.attachments,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to opening from message details
+      }
+    }
+
+    openComposer({
+      mode: "draft",
+      draftId: localDraftId,
+      accountId: msg.accountId,
+      to: msg.toAddrs,
+      cc: msg.ccAddrs,
+      bcc: "",
+      subject: msg.subject === "(No subject)" ? "" : msg.subject,
+      inReplyTo: null,
+      initialBodyHtml:
+        msg.bodyHtml ??
+        (msg.bodyText
+          ? `<p>${escapeHtml(msg.bodyText).replaceAll("\n", "<br/>")}</p>`
+          : ""),
+    });
+  };
 
   const startReply = (mode: "reply" | "replyAll" | "forward", msg: MessageDetail) => {
     if (mode === "forward") {
@@ -781,7 +879,19 @@ export function ThreadView({
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
-          {latestMessage && (
+          {latestMessage && isDraftThread && (
+            <button
+              type="button"
+              onClick={() => void handleEditDraft(latestMessage)}
+              title="Continue editing draft"
+              aria-label="Edit draft"
+              className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg transition-opacity hover:opacity-90"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Edit Draft</span>
+            </button>
+          )}
+          {latestMessage && !isDraftThread && (
             <>
               <button
                 type="button"

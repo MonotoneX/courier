@@ -14,7 +14,7 @@ use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    strip_html_tags,
+    extract_inline_data_images, strip_html_tags,
 };
 
 pub const MS_OAUTH_SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send Contacts.Read";
@@ -846,12 +846,13 @@ impl MailProvider for MicrosoftProvider {
 
     async fn send_mail(&self, _from_address: &str, req: &SendMailRequest) -> Result<()> {
         let token = self.access_token().await?;
+        let (body_html, inline_images) = extract_inline_data_images(&req.body_html);
 
         let mut message = serde_json::json!({
             "subject": req.subject,
             "body": {
                 "contentType": "HTML",
-                "content": req.body_html,
+                "content": body_html,
             },
             "toRecipients": parse_recipient_list(&req.to),
         });
@@ -869,19 +870,28 @@ impl MailProvider for MicrosoftProvider {
                 obj.insert("bccRecipients".into(), serde_json::Value::Array(list));
             }
         }
-        if !req.attachments.is_empty() {
-            let atts: Vec<serde_json::Value> = req
-                .attachments
-                .iter()
-                .map(|att| {
+        if !req.attachments.is_empty() || !inline_images.is_empty() {
+            let mut atts: Vec<serde_json::Value> = inline_images
+                .into_iter()
+                .map(|img| {
                     serde_json::json!({
                         "@odata.type": "#microsoft.graph.fileAttachment",
-                        "name": att.filename,
-                        "contentType": att.content_type,
-                        "contentBytes": att.data_base64,
+                        "name": img.filename,
+                        "contentType": img.content_type,
+                        "contentId": img.content_id,
+                        "isInline": true,
+                        "contentBytes": STANDARD.encode(&img.data),
                     })
                 })
                 .collect();
+            for att in &req.attachments {
+                atts.push(serde_json::json!({
+                    "@odata.type": "#microsoft.graph.fileAttachment",
+                    "name": att.filename,
+                    "contentType": att.content_type,
+                    "contentBytes": att.data_base64,
+                }));
+            }
             obj.insert("attachments".into(), serde_json::Value::Array(atts));
         }
 

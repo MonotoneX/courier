@@ -7,6 +7,7 @@ import {
   ArrowUp,
   Check,
   Copy,
+  Download,
   FolderKanban,
   GripVertical,
   KeyRound,
@@ -20,13 +21,16 @@ import {
   Shield,
   Sun,
   Trash2,
+  Upload,
   UserCog,
   X,
 } from "lucide-react";
+import { api } from "@/lib/ipc";
 import {
   DEFAULT_SETTINGS,
   useAccounts,
   useDeleteAccount,
+  useImportSettings,
   useProviderCredentialsStatus,
   useRemoveTrustedSender,
   useReorderAccounts,
@@ -37,9 +41,15 @@ import {
   useUpdateAccount,
   useUpdateSettings,
 } from "@/lib/queries";
+import { SignatureEditor } from "@/components/SignatureEditor";
 import { formatRelativeTime } from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
-import type { Account, AppSettings, ProviderKind } from "@/types/courier";
+import type {
+  Account,
+  AppSettings,
+  ProviderKind,
+  SettingsExportBundle,
+} from "@/types/courier";
 
 const ACCOUNT_COLORS = [
   "#0070f3", // Blue
@@ -438,16 +448,15 @@ function AccountDetailEditor({
         />
       </div>
 
-      <label className="block space-y-1">
-        <span className="text-xs text-fg-muted">Email Signature</span>
-        <textarea
-          rows={3}
-          value={signature}
-          onChange={(e) => setSignature(e.target.value)}
-          placeholder="Best regards, ..."
-          className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
-        />
-      </label>
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-fg-muted">Email Signature</span>
+          <span className="text-xs text-fg-muted/80">
+            Supports bold, italic, links &amp; images
+          </span>
+        </div>
+        <SignatureEditor value={signature} onChange={setSignature} />
+      </div>
 
       {dirty && (
         <div className="flex justify-end gap-2 pt-1">
@@ -483,6 +492,7 @@ function AccountDetailEditor({
 export function SettingsView() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const updateSettings = useUpdateSettings();
+  const importSettings = useImportSettings();
   const { data: accounts = [] } = useAccounts();
   const reorderAccounts = useReorderAccounts();
   const { data: trustedSenders = [] } = useTrustedSenders();
@@ -508,6 +518,86 @@ export function SettingsView() {
   const [credClientId, setCredClientId] = useState("");
   const [credClientSecret, setCredClientSecret] = useState("");
   const [copiedUri, setCopiedUri] = useState(false);
+  const [exportingSettings, setExportingSettings] = useState(false);
+  const importFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportSettings = async () => {
+    setExportingSettings(true);
+    try {
+      const bundle = await api.exportSettings();
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `courier-settings-${dateStr}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Settings exported (secrets excluded)", "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to export settings",
+        "error",
+      );
+    } finally {
+      setExportingSettings(false);
+    }
+  };
+
+  const handleImportSettingsFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<SettingsExportBundle>;
+      if (!parsed || typeof parsed !== "object" || !parsed.settings) {
+        throw new Error("Invalid Courier settings file");
+      }
+      const bundle: SettingsExportBundle = {
+        version: typeof parsed.version === "number" ? parsed.version : 1,
+        exportedAt: typeof parsed.exportedAt === "number" ? parsed.exportedAt : 0,
+        settings: { ...DEFAULT_SETTINGS, ...parsed.settings },
+        trustedSenders: Array.isArray(parsed.trustedSenders)
+          ? parsed.trustedSenders
+          : [],
+        accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
+      };
+      const result = await importSettings.mutateAsync(bundle);
+      const parts: string[] = [];
+      if (result.accountsUpdated > 0) {
+        parts.push(
+          `${result.accountsUpdated} account${result.accountsUpdated === 1 ? "" : "s"} updated`,
+        );
+      }
+      if (result.trustedSendersImported > 0) {
+        parts.push(
+          `${result.trustedSendersImported} trusted sender${result.trustedSendersImported === 1 ? "" : "s"}`,
+        );
+      }
+      if (result.accountsSkipped > 0) {
+        parts.push(
+          `${result.accountsSkipped} unconnected account${result.accountsSkipped === 1 ? "" : "s"} skipped`,
+        );
+      }
+      showToast(
+        parts.length > 0
+          ? `Settings imported (${parts.join(", ")})`
+          : "Settings imported",
+        "success",
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to import settings file",
+        "error",
+      );
+    } finally {
+      if (importFileInputRef.current) {
+        importFileInputRef.current.value = "";
+      }
+    }
+  };
 
   const selectedEditAccount = useMemo(() => {
     if (accounts.length === 0) return null;
@@ -1275,6 +1365,25 @@ export function SettingsView() {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
+                      Warn About Missing Attachments
+                    </div>
+                    <div className="text-xs leading-relaxed text-fg-muted">
+                      Prompt before sending if your message mentions an attachment
+                      with no files attached
+                    </div>
+                  </div>
+                  <SettingSwitch
+                    checked={settings.warnMissingAttachment ?? true}
+                    onCheckedChange={(v) =>
+                      patchSettings({ warnMissingAttachment: v })
+                    }
+                    ariaLabel="Warn about missing attachments"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                  <div>
+                    <div className="text-xs font-semibold text-fg">
                       Undo Send Delay
                     </div>
                     <div className="text-xs leading-relaxed text-fg-muted">
@@ -1303,6 +1412,33 @@ export function SettingsView() {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
+                      Quick Inbox Check Interval
+                    </div>
+                    <div className="text-xs leading-relaxed text-fg-muted">
+                      Lightweight Inbox-only check between full folder syncs
+                    </div>
+                  </div>
+                  <select
+                    aria-label="Quick inbox check interval"
+                    value={settings.quickSyncIntervalSecs ?? 15}
+                    onChange={(e) =>
+                      patchSettings({
+                        quickSyncIntervalSecs: Number(e.target.value),
+                      })
+                    }
+                    className="rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent"
+                  >
+                    <option value={0}>Off</option>
+                    <option value={10}>Every 10 seconds</option>
+                    <option value={15}>Every 15 seconds</option>
+                    <option value={30}>Every 30 seconds</option>
+                    <option value={45}>Every 45 seconds</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                  <div>
+                    <div className="text-xs font-semibold text-fg">
                       Background Sync Interval
                     </div>
                     <div className="text-xs leading-relaxed text-fg-muted">
@@ -1324,6 +1460,50 @@ export function SettingsView() {
                     <option value={300}>Every 5 minutes</option>
                     <option value={600}>Every 10 minutes</option>
                   </select>
+                </div>
+              </div>
+
+              {/* Export / Import Settings */}
+              <div className="space-y-3 rounded-lg border border-border bg-surface p-4">
+                <div>
+                  <div className="text-xs font-semibold text-fg">
+                    Export &amp; Import Settings
+                  </div>
+                  <div className="mt-0.5 text-xs leading-relaxed text-fg-muted">
+                    Back up or restore app preferences, trusted senders, and
+                    per-account settings (signatures, colors, groups, sync
+                    windows). Passwords, OAuth tokens, and API credentials are
+                    never included.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportSettings()}
+                    disabled={exportingSettings}
+                    className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {exportingSettings ? "Exporting..." : "Export Settings"}
+                  </button>
+                  <input
+                    ref={importFileInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    className="hidden"
+                    onChange={(e) =>
+                      void handleImportSettingsFile(e.target.files?.[0])
+                    }
+                  />
+                  <button
+                    type="button"
+                    onClick={() => importFileInputRef.current?.click()}
+                    disabled={importSettings.isPending}
+                    className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 disabled:opacity-50"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    {importSettings.isPending ? "Importing..." : "Import Settings"}
+                  </button>
                 </div>
               </div>
 

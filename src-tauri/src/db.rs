@@ -9,8 +9,9 @@ use strsim::levenshtein;
 use uuid::Uuid;
 
 use crate::models::{
-    Account, AccountUpdateRequest, AttachmentMeta, Contact, ContactInput, Folder, MessageDetail,
-    ProviderKind, SearchQuery, ThreadSummary,
+    Account, AccountUpdateRequest, AttachmentMeta, Contact, ContactInput, Folder,
+    LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MessageDetail, ProviderKind,
+    SearchQuery, ThreadSummary,
 };
 
 pub struct Database {
@@ -165,6 +166,15 @@ impl Database {
             CREATE TABLE IF NOT EXISTS trusted_senders (
                 email TEXT PRIMARY KEY,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_drafts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                bcc_addrs TEXT NOT NULL DEFAULT '',
+                in_reply_to TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -542,6 +552,34 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
         Ok(())
+    }
+
+    /// Removes cached folders for `account_id` that no longer exist on the remote server.
+    /// Preserves the local fallback `"local-drafts"` folder if present.
+    pub fn prune_missing_folders(
+        &self,
+        account_id: &str,
+        valid_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, remote_id FROM folders WHERE account_id = ?1 AND remote_id != 'local-drafts'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![account_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut deleted = 0usize;
+        for (id, remote_id) in rows {
+            if !valid_remote_ids.contains(&remote_id) {
+                deleted += conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+            }
+        }
+        Ok(deleted)
     }
 
     pub fn count_folder_messages(&self, account_id: &str, folder_id: &str) -> Result<usize> {
@@ -1250,6 +1288,208 @@ impl Database {
         )?;
         Ok(())
     }
+
+    // ---------- Local Auto-Saved Drafts ----------
+
+    pub fn save_local_draft(&self, input: &LocalDraftInput) -> Result<LocalDraftRecord> {
+        let account = self
+            .get_account(&input.account_id)?
+            .context("account not found for draft")?;
+
+        let drafts_folder = match self.find_folder_by_role(&input.account_id, "drafts")? {
+            Some(f) => f,
+            None => {
+                let id = self.upsert_folder(&UpsertFolder {
+                    account_id: input.account_id.clone(),
+                    remote_id: "local-drafts".to_string(),
+                    name: "Drafts".to_string(),
+                    role: "drafts".to_string(),
+                    sort_order: 3,
+                })?;
+                self.get_folder(&id)?
+                    .context("failed to load created local drafts folder")?
+            }
+        };
+
+        let draft_id = input
+            .draft_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let now = Utc::now().timestamp();
+        let remote_id = format!("local-draft:{draft_id}");
+        let cc = input.cc.clone().unwrap_or_default();
+        let bcc = input.bcc.clone().unwrap_or_default();
+        let body_text = input.body_text.clone().unwrap_or_default();
+        let snippet: String = body_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        let subject = if input.subject.trim().is_empty() {
+            "(No subject)".to_string()
+        } else {
+            input.subject.clone()
+        };
+
+        self.upsert_message(&UpsertMessage {
+            account_id: input.account_id.clone(),
+            folder_id: drafts_folder.id,
+            remote_id: remote_id.clone(),
+            remote_folder_id: drafts_folder.remote_id,
+            thread_id: remote_id,
+            subject: subject.clone(),
+            from_name: if account.display_name.is_empty() {
+                "Draft".to_string()
+            } else {
+                account.display_name.clone()
+            },
+            from_email: account.email.clone(),
+            to_addrs: input.to.clone(),
+            cc_addrs: cc.clone(),
+            received_at: now,
+            unread: false,
+            starred: false,
+            has_attachments: !input.attachments.is_empty(),
+            snippet,
+            body_html: Some(input.body_html.clone()),
+            body_text: Some(body_text.clone()),
+        })?;
+
+        let attachments_json = serde_json::to_string(&input.attachments)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO local_drafts (id, account_id, bcc_addrs, in_reply_to, attachments_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
+                bcc_addrs = excluded.bcc_addrs,
+                in_reply_to = excluded.in_reply_to,
+                attachments_json = excluded.attachments_json,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                draft_id,
+                input.account_id,
+                bcc,
+                input.in_reply_to,
+                attachments_json,
+                now,
+            ],
+        )?;
+
+        Ok(LocalDraftRecord {
+            draft_id,
+            account_id: input.account_id.clone(),
+            to: input.to.clone(),
+            cc,
+            bcc,
+            subject,
+            body_html: input.body_html.clone(),
+            body_text,
+            in_reply_to: input.in_reply_to.clone(),
+            attachments: input.attachments.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_local_draft(&self, draft_id: &str) -> Result<Option<LocalDraftRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let remote_id = format!("local-draft:{draft_id}");
+        let row = conn
+            .query_row(
+                r#"
+                SELECT
+                    ld.id,
+                    ld.account_id,
+                    m.to_addrs,
+                    m.cc_addrs,
+                    ld.bcc_addrs,
+                    m.subject,
+                    COALESCE(m.body_html, ''),
+                    COALESCE(m.body_text, ''),
+                    ld.in_reply_to,
+                    ld.attachments_json,
+                    ld.updated_at
+                FROM local_drafts ld
+                JOIN messages m ON m.account_id = ld.account_id AND m.remote_id = ?2
+                WHERE ld.id = ?1
+                "#,
+                params![draft_id, remote_id],
+                |r| {
+                    let att_json: String = r.get(9)?;
+                    let attachments: Vec<LocalAttachmentFile> =
+                        serde_json::from_str(&att_json).unwrap_or_default();
+                    Ok(LocalDraftRecord {
+                        draft_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        to: r.get(2)?,
+                        cc: r.get(3)?,
+                        bcc: r.get(4)?,
+                        subject: r.get(5)?,
+                        body_html: r.get(6)?,
+                        body_text: r.get(7)?,
+                        in_reply_to: r.get(8)?,
+                        attachments,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_local_draft(&self, draft_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let remote_id = format!("local-draft:{draft_id}");
+        conn.execute("DELETE FROM local_drafts WHERE id = ?1", params![draft_id])?;
+        conn.execute(
+            "DELETE FROM messages WHERE remote_id = ?1",
+            params![remote_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes cached remote messages in `folder_id` that no longer exist on the server
+    /// (e.g. drafts that were sent or discarded remotely). Preserves `local-draft:*` rows.
+    pub fn prune_folder_remote_messages(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        valid_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, remote_id
+            FROM messages
+            WHERE account_id = ?1
+              AND folder_id = ?2
+              AND remote_id NOT LIKE 'local-draft:%'
+            "#,
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![account_id, folder_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut deleted = 0usize;
+        for (id, remote_id) in rows {
+            if !valid_remote_ids.contains(&remote_id) {
+                deleted += conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+            }
+        }
+        Ok(deleted)
+    }
 }
 
 fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -1518,5 +1758,215 @@ mod tests {
             .unwrap();
         assert_eq!(typo_fuzzy.len(), 1);
         assert_eq!(typo_fuzzy[0].thread_id, "t-1");
+    }
+
+    #[test]
+    fn local_draft_autosave_upserts_and_deletes_cleanly() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-draft".into(),
+                provider: ProviderKind::Google,
+                email: "writer@gmail.com".into(),
+                display_name: "Writer".into(),
+                color: "#0070f3".into(),
+                remote_account_id: "writer@gmail.com".into(),
+                dc: None,
+                provider_config: None,
+                sync_window_days: 90,
+                notifications_enabled: true,
+                signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+
+        // First auto-save creates a draft and ensures a Drafts folder exists
+        let first = db
+            .save_local_draft(&LocalDraftInput {
+                draft_id: None,
+                account_id: acc.id.clone(),
+                to: "alice@example.com".into(),
+                cc: None,
+                bcc: Some("secret@example.com".into()),
+                subject: "Quarterly Plan".into(),
+                body_html: "<p>Initial text</p>".into(),
+                body_text: Some("Initial text".into()),
+                in_reply_to: None,
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        // Second auto-save with the same draft_id updates in place without duplicating
+        let second = db
+            .save_local_draft(&LocalDraftInput {
+                draft_id: Some(first.draft_id.clone()),
+                account_id: acc.id.clone(),
+                to: "alice@example.com".into(),
+                cc: Some("bob@example.com".into()),
+                bcc: Some("secret@example.com".into()),
+                subject: "Quarterly Plan v2".into(),
+                body_html: "<p>Updated text</p>".into(),
+                body_text: Some("Updated text".into()),
+                in_reply_to: Some("<msg-1@example.com>".into()),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        assert_eq!(first.draft_id, second.draft_id);
+
+        let draft_threads = db
+            .list_threads(Some(&acc.id), None, Some("drafts"), false, true, 50, 0)
+            .unwrap();
+        assert_eq!(draft_threads.len(), 1);
+        assert_eq!(draft_threads[0].subject, "Quarterly Plan v2");
+
+        let loaded = db.get_local_draft(&first.draft_id).unwrap().unwrap();
+        assert_eq!(loaded.cc, "bob@example.com");
+        assert_eq!(loaded.bcc, "secret@example.com");
+        assert_eq!(loaded.in_reply_to.as_deref(), Some("<msg-1@example.com>"));
+        assert_eq!(loaded.body_html, "<p>Updated text</p>");
+
+        db.delete_local_draft(&first.draft_id).unwrap();
+        assert!(db.get_local_draft(&first.draft_id).unwrap().is_none());
+        let after_delete = db
+            .list_threads(Some(&acc.id), None, Some("drafts"), false, true, 50, 0)
+            .unwrap();
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn prune_folder_remote_messages_removes_stale_drafts_but_keeps_local_drafts() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-prune".into(),
+                provider: ProviderKind::Zoho,
+                email: "user@zoho.com".into(),
+                display_name: "User".into(),
+                color: "#0070f3".into(),
+                remote_account_id: "999".into(),
+                dc: Some("com".into()),
+                provider_config: None,
+                sync_window_days: 90,
+                notifications_enabled: true,
+                signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+        let drafts_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "f-drafts".into(),
+                name: "Drafts".into(),
+                role: "drafts".into(),
+                sort_order: 3,
+            })
+            .unwrap();
+
+        // Insert a stale remote draft (e.g. already sent on Zoho)
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: drafts_id.clone(),
+            remote_id: "remote-draft-1".into(),
+            remote_folder_id: "f-drafts".into(),
+            thread_id: "remote-draft-1".into(),
+            subject: "Already sent".into(),
+            from_name: "User".into(),
+            from_email: "user@zoho.com".into(),
+            to_addrs: "bob@example.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_700_000_000,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            snippet: String::new(),
+            body_html: Some("<p>Sent</p>".into()),
+            body_text: Some("Sent".into()),
+        })
+        .unwrap();
+
+        // Insert a local auto-saved draft
+        let local = db
+            .save_local_draft(&LocalDraftInput {
+                draft_id: None,
+                account_id: acc.id.clone(),
+                to: "carol@example.com".into(),
+                cc: None,
+                bcc: None,
+                subject: "WIP".into(),
+                body_html: "<p>WIP</p>".into(),
+                body_text: Some("WIP".into()),
+                in_reply_to: None,
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        // Remote server reports 0 drafts
+        let pruned = db
+            .prune_folder_remote_messages(&acc.id, &drafts_id, &HashSet::new())
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        // Only the local auto-saved draft remains
+        let remaining = db
+            .list_threads(Some(&acc.id), Some(&drafts_id), None, false, true, 50, 0)
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].thread_id, format!("local-draft:{}", local.draft_id));
+    }
+
+    #[test]
+    fn prune_missing_folders_deletes_removed_remote_folders() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-folder-prune".into(),
+                provider: ProviderKind::Zoho,
+                email: "folders@zoho.com".into(),
+                display_name: "Folders".into(),
+                color: "#0070f3".into(),
+                remote_account_id: "555".into(),
+                dc: Some("com".into()),
+                provider_config: None,
+                sync_window_days: 90,
+                notifications_enabled: true,
+                signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+
+        db.upsert_folder(&UpsertFolder {
+            account_id: acc.id.clone(),
+            remote_id: "f-inbox".into(),
+            name: "Inbox".into(),
+            role: "inbox".into(),
+            sort_order: 1,
+        })
+        .unwrap();
+        db.upsert_folder(&UpsertFolder {
+            account_id: acc.id.clone(),
+            remote_id: "f-mailspring".into(),
+            name: "Mailspring".into(),
+            role: "trash".into(),
+            sort_order: 6,
+        })
+        .unwrap();
+
+        let valid: HashSet<String> = ["f-inbox".to_string()].into_iter().collect();
+        let deleted = db.prune_missing_folders(&acc.id, &valid).unwrap();
+        assert_eq!(deleted, 1);
+
+        let remaining = db.list_folders(Some(&acc.id)).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].remote_id, "f-inbox");
     }
 }

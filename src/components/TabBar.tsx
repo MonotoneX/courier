@@ -116,6 +116,7 @@ export function TabBar() {
   const searchText = useUiStore((s) => s.searchText);
   const fuzzySearch = useUiStore((s) => s.fuzzySearch);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const pinTab = useUiStore((s) => s.pinTab);
   const requestCloseTab = useUiStore((s) => s.requestCloseTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const toggleMobileSidebar = useUiStore((s) => s.toggleMobileSidebar);
@@ -338,6 +339,12 @@ export function TabBar() {
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setActiveTab(tab.id)}
+                onDoubleClick={() => pinTab(tab.id)}
+                title={
+                  tab.preview
+                    ? `${tab.title} (preview — double-click to keep open)`
+                    : tab.title
+                }
                 className="flex h-full min-w-0 items-center gap-1.5 rounded-l-md pl-2.5 pr-1 text-xs"
               >
                 {tab.kind === "contacts" ? (
@@ -351,7 +358,11 @@ export function TabBar() {
                 ) : (
                   <Mail className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
                 )}
-                <span className="truncate">{tab.title}</span>
+                <span
+                  className={`truncate ${tab.preview ? "italic pr-1" : ""}`}
+                >
+                  {tab.title}
+                </span>
               </button>
               <button
                 type="button"

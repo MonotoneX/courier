@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { SendMailRequest } from "@/types/courier";
+import type { LocalAttachmentFile, SendMailRequest } from "@/types/courier";
 
 export type ActiveView = "mail" | "contacts" | "settings";
 
@@ -23,6 +23,7 @@ export type OpenTab =
       id: string;
       kind: "mailbox";
       title: string;
+      preview?: boolean;
     } & MailboxTabState)
   | {
       id: string;
@@ -30,6 +31,7 @@ export type OpenTab =
       title: string;
       accountId: string;
       threadId: string;
+      preview?: boolean;
     }
   | {
       id: string;
@@ -37,19 +39,22 @@ export type OpenTab =
       title: string;
       initial: Omit<ComposerState, "open">;
       isDirty?: boolean;
+      preview?: false;
     }
   | {
       id: string;
       kind: "contacts";
       title: string;
+      preview?: boolean;
     }
   | {
       id: string;
       kind: "settings";
       title: string;
+      preview?: boolean;
     };
 
-export type ComposerMode = "new" | "reply" | "replyAll" | "forward";
+export type ComposerMode = "new" | "reply" | "replyAll" | "forward" | "draft";
 
 export interface ComposerState {
   open: boolean;
@@ -61,6 +66,9 @@ export interface ComposerState {
   subject: string;
   inReplyTo: string | null;
   quotedHtml: string;
+  draftId?: string | null;
+  initialBodyHtml?: string;
+  initialAttachments?: LocalAttachmentFile[];
 }
 
 export interface ToastMessage {
@@ -150,6 +158,22 @@ function sameThread(a: SelectedThread, b: SelectedThread): boolean {
   return a.accountId === b.accountId && a.threadId === b.threadId;
 }
 
+function upsertPreviewTab(tabs: OpenTab[], nextTab: OpenTab): OpenTab[] {
+  const previewIdx = tabs.findIndex((t) => t.preview === true);
+  if (previewIdx === -1) {
+    return [...tabs, nextTab];
+  }
+  const copy = [...tabs];
+  copy[previewIdx] = nextTab;
+  return copy;
+}
+
+function promoteTabInList(tabs: OpenTab[], tabId: string): OpenTab[] {
+  const target = tabs.find((t) => t.id === tabId);
+  if (!target || !target.preview) return tabs;
+  return tabs.map((t) => (t.id === tabId ? { ...t, preview: false } : t));
+}
+
 interface UiState {
   activeView: ActiveView;
   selectedAccountId: string | null;
@@ -183,6 +207,7 @@ interface UiState {
   }) => void;
   updateTabTitle: (tabId: string, title: string) => void;
   setTabDirty: (tabId: string, isDirty: boolean) => void;
+  pinTab: (tabId: string) => void;
   setActiveTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   requestCloseTab: (tabId: string) => void;
@@ -279,14 +304,12 @@ export const useUiStore = create<UiState>((set, get) => ({
       const exists = snapped.tabs.some((t) => t.id === tabId);
       const nextTabs: OpenTab[] = exists
         ? snapped.tabs
-        : [
-            ...snapped.tabs,
-            {
-              id: tabId,
-              kind: activeView,
-              title: activeView === "contacts" ? "Contacts" : "Settings",
-            },
-          ];
+        : upsertPreviewTab(snapped.tabs, {
+            id: tabId,
+            kind: activeView,
+            title: activeView === "contacts" ? "Contacts" : "Settings",
+            preview: true,
+          });
       return {
         pinnedMailState: snapped.pinnedMailState,
         activeView,
@@ -337,6 +360,13 @@ export const useUiStore = create<UiState>((set, get) => ({
           t.id === tabId && t.kind === "compose" ? { ...t, isDirty } : t,
         ),
       };
+    }),
+
+  pinTab: (tabId) =>
+    set((state) => {
+      const nextTabs = promoteTabInList(state.tabs, tabId);
+      if (nextTabs === state.tabs) return state;
+      return { tabs: nextTabs };
     }),
 
   setActiveTab: (tabId) =>
@@ -535,6 +565,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         id: tabId,
         kind: "mailbox",
         title,
+        preview: true,
         selectedAccountId: null,
         selectedFolderId: null,
         selectedFolderRole: starredOnly ? null : folderRole,
@@ -546,7 +577,7 @@ export const useUiStore = create<UiState>((set, get) => ({
 
       return {
         pinnedMailState: snapped.pinnedMailState,
-        tabs: [...snapped.tabs, newTab],
+        tabs: upsertPreviewTab(snapped.tabs, newTab),
         selectedAccountId: newTab.selectedAccountId,
         selectedFolderId: newTab.selectedFolderId,
         selectedFolderRole: newTab.selectedFolderRole,
@@ -593,6 +624,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         id: tabId,
         kind: "mailbox",
         title: title || folderRole,
+        preview: true,
         selectedAccountId: accountId,
         selectedFolderId: folderId,
         selectedFolderRole: folderRole,
@@ -604,7 +636,7 @@ export const useUiStore = create<UiState>((set, get) => ({
 
       return {
         pinnedMailState: snapped.pinnedMailState,
-        tabs: [...snapped.tabs, newTab],
+        tabs: upsertPreviewTab(snapped.tabs, newTab),
         selectedAccountId: newTab.selectedAccountId,
         selectedFolderId: newTab.selectedFolderId,
         selectedFolderRole: newTab.selectedFolderRole,
@@ -619,19 +651,26 @@ export const useUiStore = create<UiState>((set, get) => ({
     }),
 
   setUnifiedFilterAccountId: (unifiedFilterAccountId) =>
-    set({
+    set((state) => ({
       unifiedFilterAccountId,
       selectedThreads: [],
       selectionAnchor: null,
-    }),
+      tabs: unifiedFilterAccountId
+        ? promoteTabInList(state.tabs, state.activeTabId)
+        : state.tabs,
+    })),
   setSelectedThread: (selectedThread) =>
-    set({
+    set((state) => ({
       selectedThread,
       selectedThreads: [],
       selectionAnchor: selectedThread,
-    }),
+      tabs: selectedThread
+        ? promoteTabInList(state.tabs, state.activeTabId)
+        : state.tabs,
+    })),
   toggleThreadSelection: (thread) =>
     set((state) => {
+      const promotedTabs = promoteTabInList(state.tabs, state.activeTabId);
       const pool =
         state.selectedThreads.length > 0
           ? state.selectedThreads
@@ -643,6 +682,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         const next = pool.filter((t) => !sameThread(t, thread));
         if (next.length === 0) {
           return {
+            tabs: promotedTabs,
             selectedThreads: [],
             selectedThread: null,
             selectionAnchor: null,
@@ -650,6 +690,7 @@ export const useUiStore = create<UiState>((set, get) => ({
         }
         if (next.length === 1) {
           return {
+            tabs: promotedTabs,
             selectedThreads: [],
             selectedThread: next[0],
             selectionAnchor: next[0],
@@ -660,6 +701,7 @@ export const useUiStore = create<UiState>((set, get) => ({
             ? next[next.length - 1]
             : state.selectedThread;
         return {
+          tabs: promotedTabs,
           selectedThreads: next,
           selectedThread: nextFocus,
           selectionAnchor: next[next.length - 1],
@@ -669,12 +711,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       const next = [...pool, thread];
       if (next.length === 1) {
         return {
+          tabs: promotedTabs,
           selectedThreads: [],
           selectedThread: thread,
           selectionAnchor: thread,
         };
       }
       return {
+        tabs: promotedTabs,
         selectedThreads: next,
         selectedThread: thread,
         selectionAnchor: thread,
@@ -768,11 +812,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       selectionAnchor: null,
     }),
   setSearchText: (searchText) =>
-    set({
+    set((state) => ({
       searchText,
       selectedThreads: [],
       selectionAnchor: null,
-    }),
+      tabs: searchText.trim().length > 0
+        ? promoteTabInList(state.tabs, state.activeTabId)
+        : state.tabs,
+    })),
   setFuzzySearch: (fuzzySearch) => set({ fuzzySearch }),
   toggleFuzzySearch: () => set((s) => ({ fuzzySearch: !s.fuzzySearch })),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
@@ -780,6 +827,20 @@ export const useUiStore = create<UiState>((set, get) => ({
   openComposer: (partial) =>
     set((state) => {
       const snapped = snapshotCurrentMailbox(state);
+      if (partial?.draftId) {
+        const existingTab = snapped.tabs.find(
+          (t) => t.kind === "compose" && t.initial.draftId === partial.draftId,
+        );
+        if (existingTab) {
+          return {
+            pinnedMailState: snapped.pinnedMailState,
+            tabs: snapped.tabs,
+            activeTabId: existingTab.id,
+            activeView: "mail",
+            mobileSidebarOpen: false,
+          };
+        }
+      }
       const initial: Omit<ComposerState, "open"> = {
         mode: partial?.mode ?? "new",
         accountId: partial?.accountId ?? null,
@@ -789,6 +850,9 @@ export const useUiStore = create<UiState>((set, get) => ({
         subject: partial?.subject ?? "",
         inReplyTo: partial?.inReplyTo ?? null,
         quotedHtml: partial?.quotedHtml ?? "",
+        draftId: partial?.draftId ?? null,
+        initialBodyHtml: partial?.initialBodyHtml,
+        initialAttachments: partial?.initialAttachments,
       };
       const id = `compose:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const title =
@@ -797,7 +861,9 @@ export const useUiStore = create<UiState>((set, get) => ({
           ? "Reply"
           : initial.mode === "forward"
             ? "Forward"
-            : "New Email");
+            : initial.mode === "draft"
+              ? "Draft"
+              : "New Email");
       return {
         pinnedMailState: snapped.pinnedMailState,
         tabs: [...snapped.tabs, { id, kind: "compose", title, initial }],

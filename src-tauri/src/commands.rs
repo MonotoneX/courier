@@ -15,10 +15,11 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
-    ContactInput, EwsConnectRequest, Folder, GoogleConnectRequest, ImapConnectRequest,
-    LocalAttachmentFile, MessageDetail, MicrosoftConnectRequest, ProviderCredentialsInput,
-    ProviderCredentialsStatus, ProviderKind, SearchQuery, SendMailRequest, SyncStatus, ThreadRef,
-    ThreadSummary, ZohoConnectRequest,
+    ContactInput, EwsConnectRequest, ExportedAccountSettings, Folder, GoogleConnectRequest,
+    ImapConnectRequest, LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MessageDetail,
+    MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
+    SearchQuery, SendMailRequest, SettingsExportBundle, SettingsImportResult, SyncStatus,
+    ThreadRef, ThreadSummary, ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
 use crate::providers::ews::EwsProvider;
@@ -43,6 +44,7 @@ pub struct AppState {
     pub sync_status: Mutex<SyncStatus>,
     providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
     exit_allowed: AtomicBool,
+    window_focused: AtomicBool,
 }
 
 impl AppState {
@@ -60,6 +62,7 @@ impl AppState {
             }),
             providers: Mutex::new(HashMap::new()),
             exit_allowed: AtomicBool::new(false),
+            window_focused: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +95,14 @@ impl AppState {
     pub fn is_exit_allowed(&self) -> bool {
         self.exit_allowed.load(Ordering::SeqCst)
     }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        self.window_focused.store(focused, Ordering::SeqCst);
+    }
+
+    pub fn is_window_focused(&self) -> bool {
+        self.window_focused.load(Ordering::SeqCst)
+    }
 }
 
 // ---------- Settings ----------
@@ -111,6 +122,111 @@ pub fn update_settings(
     *state.settings.lock().unwrap() = settings.clone();
     let _ = app.emit("settings:updated", settings.clone());
     Ok(settings)
+}
+
+#[tauri::command]
+pub fn export_settings(state: State<'_, Arc<AppState>>) -> AppResult<SettingsExportBundle> {
+    let settings = state.settings.lock().unwrap().clone();
+    let trusted_senders = state.db.list_trusted_senders()?;
+    let accounts = state
+        .db
+        .list_accounts()?
+        .into_iter()
+        .map(|acc| ExportedAccountSettings {
+            email: acc.email,
+            provider: acc.provider,
+            display_name: acc.display_name,
+            color: acc.color,
+            sync_window_days: acc.sync_window_days,
+            notifications_enabled: acc.notifications_enabled,
+            signature: acc.signature,
+            group_name: acc.group_name,
+            sort_order: acc.sort_order,
+        })
+        .collect();
+
+    Ok(SettingsExportBundle {
+        version: 1,
+        exported_at: Utc::now().timestamp(),
+        settings,
+        trusted_senders,
+        accounts,
+    })
+}
+
+fn sanitize_imported_settings(mut s: AppSettings) -> AppSettings {
+    if !matches!(s.theme.as_str(), "dark" | "light" | "system") {
+        s.theme = "dark".to_string();
+    }
+    if !matches!(s.density.as_str(), "compact" | "default" | "comfortable") {
+        s.density = "default".to_string();
+    }
+    s.ui_scale = s.ui_scale.clamp(0.85, 1.35);
+    s.ui_font_size = s.ui_font_size.clamp(12, 22);
+    s.reading_font_size = s.reading_font_size.clamp(12, 24);
+    s.undo_send_seconds = s.undo_send_seconds.min(30);
+    s.sync_interval_secs = s.sync_interval_secs.clamp(15, 3600);
+    if s.quick_sync_interval_secs > 0 {
+        s.quick_sync_interval_secs = s.quick_sync_interval_secs.clamp(5, 300);
+    }
+    s
+}
+
+#[tauri::command]
+pub fn import_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    bundle: SettingsExportBundle,
+) -> AppResult<SettingsImportResult> {
+    let sanitized = sanitize_imported_settings(bundle.settings);
+    save_settings(&state.paths, &sanitized)?;
+    *state.settings.lock().unwrap() = sanitized.clone();
+
+    let mut trusted_senders_imported = 0usize;
+    for email in &bundle.trusted_senders {
+        let trimmed = email.trim();
+        if trimmed.contains('@') && state.db.add_trusted_sender(trimmed).is_ok() {
+            trusted_senders_imported += 1;
+        }
+    }
+
+    let existing_accounts = state.db.list_accounts()?;
+    let existing_by_email: HashMap<String, Account> = existing_accounts
+        .into_iter()
+        .map(|a| (a.email.to_lowercase(), a))
+        .collect();
+
+    let mut accounts_updated = 0usize;
+    let mut accounts_skipped = 0usize;
+    for exported in &bundle.accounts {
+        if let Some(existing) = existing_by_email.get(&exported.email.trim().to_lowercase()) {
+            let req = AccountUpdateRequest {
+                account_id: existing.id.clone(),
+                display_name: Some(exported.display_name.clone()),
+                color: Some(exported.color.clone()),
+                sync_window_days: Some(exported.sync_window_days),
+                notifications_enabled: Some(exported.notifications_enabled),
+                signature: Some(exported.signature.clone()),
+                group_name: Some(exported.group_name.clone()),
+                sort_order: Some(exported.sort_order),
+            };
+            if state.db.update_account(&req).is_ok() {
+                accounts_updated += 1;
+            }
+        } else {
+            accounts_skipped += 1;
+        }
+    }
+
+    let _ = app.emit("settings:updated", sanitized.clone());
+    let _ = app.emit("mail:synced", ());
+
+    Ok(SettingsImportResult {
+        settings: sanitized,
+        trusted_senders_imported,
+        accounts_updated,
+        accounts_skipped,
+    })
 }
 
 // ---------- Accounts & OAuth ----------
@@ -805,10 +921,11 @@ pub async fn get_thread_messages(
         .iter()
         .enumerate()
         .filter(|(_, m)| {
-            m.body_html.is_none()
-                || m.body_html
-                    .as_deref()
-                    .is_some_and(|h| h.contains("ImageDisplay"))
+            !m.remote_id.starts_with("local-draft:")
+                && (m.body_html.is_none()
+                    || m.body_html
+                        .as_deref()
+                        .is_some_and(|h| h.contains("ImageDisplay")))
         })
         .map(|(i, _)| i)
         .collect();
@@ -949,6 +1066,11 @@ pub async fn trash_thread(
     account_id: String,
     thread_id: String,
 ) -> AppResult<()> {
+    if let Some(draft_id) = thread_id.strip_prefix("local-draft:") {
+        state.db.delete_local_draft(draft_id)?;
+        let _ = app.emit("mail:synced", ());
+        return Ok(());
+    }
     let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
     let trash = state.db.find_folder_by_role(&account_id, "trash")?;
 
@@ -1232,6 +1354,11 @@ pub async fn send_mail(
     let provider = state.provider_for(&account)?;
     provider.send_mail(&account.email, &req).await?;
 
+    // Clean up any associated auto-saved local draft once sent or saved remotely
+    if let Some(draft_id) = req.draft_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = state.db.delete_local_draft(draft_id);
+    }
+
     // Auto-add recipients to contacts
     for addr in req
         .to
@@ -1257,6 +1384,24 @@ pub async fn send_mail(
     }
 
     let _ = app.emit("mail:synced", ());
+
+    // Immediately sync this account in the background so the newly sent message
+    // (or remote draft) appears in Sent/Drafts right away without waiting for the
+    // periodic sync interval.
+    let app_clone = app.clone();
+    let st_clone = state.inner().clone();
+    let acc_clone = account.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        if let Err(err) = sync_account(&app_clone, &st_clone, &acc_clone).await {
+            warn!("Post-send sync failed for {}: {err}", acc_clone.email);
+        } else {
+            let unread = st_clone.db.total_unread_inbox().unwrap_or(0);
+            update_tray_unread(&app_clone, unread);
+            let _ = app_clone.emit("mail:synced", ());
+        }
+    });
+
     Ok(())
 }
 
@@ -1376,6 +1521,36 @@ pub fn delete_contact(state: State<'_, Arc<AppState>>, contact_id: String) -> Ap
     Ok(state.db.delete_contact(&contact_id)?)
 }
 
+#[tauri::command]
+pub fn save_local_draft(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: LocalDraftInput,
+) -> AppResult<LocalDraftRecord> {
+    let saved = state.db.save_local_draft(&input)?;
+    let _ = app.emit("mail:synced", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn get_local_draft(
+    state: State<'_, Arc<AppState>>,
+    draft_id: String,
+) -> AppResult<Option<LocalDraftRecord>> {
+    Ok(state.db.get_local_draft(&draft_id)?)
+}
+
+#[tauri::command]
+pub fn delete_local_draft(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    draft_id: String,
+) -> AppResult<()> {
+    state.db.delete_local_draft(&draft_id)?;
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
 // ---------- Privacy (Trusted Senders) ----------
 
 #[tauri::command]
@@ -1430,5 +1605,34 @@ mod tests {
     fn read_local_attachment_file_rejects_missing_file() {
         let missing = env::temp_dir().join(format!("courier-missing-{}.txt", Uuid::new_v4()));
         assert!(read_local_attachment_file_sync(&missing).is_err());
+    }
+
+    #[test]
+    fn sanitize_imported_settings_clamps_out_of_range_values() {
+        let raw = AppSettings {
+            theme: "invalid".into(),
+            email_dark_mode: false,
+            ui_scale: 9.0,
+            ui_font_size: 4,
+            reading_font_size: 99,
+            density: "huge".into(),
+            threaded_view: false,
+            block_remote_images: false,
+            notifications_muted: true,
+            close_to_tray: false,
+            undo_send_seconds: 999,
+            sync_interval_secs: 1,
+            quick_sync_interval_secs: 2,
+            warn_missing_attachment: true,
+        };
+        let clean = sanitize_imported_settings(raw);
+        assert_eq!(clean.theme, "dark");
+        assert_eq!(clean.density, "default");
+        assert_eq!(clean.ui_scale, 1.35);
+        assert_eq!(clean.ui_font_size, 12);
+        assert_eq!(clean.reading_font_size, 24);
+        assert_eq!(clean.undo_send_seconds, 30);
+        assert_eq!(clean.sync_interval_secs, 15);
+        assert_eq!(clean.quick_sync_interval_secs, 5);
     }
 }

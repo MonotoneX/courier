@@ -16,11 +16,28 @@ pub const TRAY_ID: &str = "courier-tray";
 static TRAY_ICON_NORMAL: &[u8] = include_bytes!("../icons/tray.png");
 static TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.png");
 
+pub fn is_main_window_focused(app: &AppHandle, state: &AppState) -> bool {
+    let Some(win) = app.get_webview_window("main") else {
+        return false;
+    };
+    let visible = win.is_visible().unwrap_or(true);
+    if !visible {
+        return false;
+    }
+    match win.is_focused() {
+        Ok(focused) => focused,
+        Err(_) => state.is_window_focused(),
+    }
+}
+
 pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        if let Some(state) = app.try_state::<Arc<AppState>>() {
+            state.set_window_focused(true);
+        }
         return Ok(());
     }
 
@@ -32,9 +49,23 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
         .center()
         .build()?;
 
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.set_window_focused(win.is_focused().unwrap_or(true));
+    }
+
     let app_handle = app.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    win.on_window_event(move |event| match event {
+        WindowEvent::Focused(focused) => {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                state.set_window_focused(*focused);
+            }
+        }
+        WindowEvent::Destroyed => {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                state.set_window_focused(false);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
             let close_to_tray = app_handle
                 .try_state::<Arc<AppState>>()
                 .map(|s| s.settings.lock().unwrap().close_to_tray)
@@ -45,6 +76,7 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
                 let _ = api;
             }
         }
+        _ => {}
     });
 
     Ok(())
@@ -52,6 +84,9 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
 
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        if let Some(state) = app.try_state::<Arc<AppState>>() {
+            state.set_window_focused(false);
+        }
         // Destroy WebView window on toggle-hide to free WebKitGTK RAM (~15-25 MB idle)
         let _ = win.destroy();
     } else if let Err(err) = show_or_create_main_window(app) {

@@ -6,6 +6,8 @@ pub mod zoho;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 
 use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 
@@ -116,13 +118,105 @@ pub(crate) fn strip_html_tags(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedInlineImage {
+    pub content_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+fn extension_for_image_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+/// Extracts `src="data:image/...;base64,..."` embedded images from outbound HTML,
+/// replacing each `data:` URI with `cid:<content_id>` and returning the decoded
+/// inline image parts so recipients (Gmail, Outlook, Apple Mail, Zoho, etc.) render them.
+pub(crate) fn extract_inline_data_images(html: &str) -> (String, Vec<ExtractedInlineImage>) {
+    let mut out = String::with_capacity(html.len());
+    let mut images: Vec<ExtractedInlineImage> = Vec::new();
+    let mut rest = html;
+    let mut counter: usize = 0;
+
+    while let Some(pos) = rest.find("data:image/") {
+        // Ensure we are inside a quoted attribute (e.g. src="data:image/..." or src='data:image/...')
+        let before = &rest[..pos];
+        let quote_char = before.chars().last().filter(|&c| c == '"' || c == '\'');
+        let Some(quote) = quote_char else {
+            out.push_str(&rest[..pos + "data:image/".len()]);
+            rest = &rest[pos + "data:image/".len()..];
+            continue;
+        };
+
+        let after_start = &rest[pos..];
+        let Some(end_rel) = after_start.find(quote) else {
+            out.push_str(rest);
+            rest = "";
+            break;
+        };
+
+        let data_uri = &after_start[..end_rel];
+        let parsed = data_uri
+            .strip_prefix("data:")
+            .and_then(|s| s.split_once(";base64,"))
+            .and_then(|(mime, b64)| {
+                let clean_b64: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = STANDARD.decode(&clean_b64).ok()?;
+                Some((mime.trim().to_string(), bytes))
+            });
+
+        if let Some((content_type, data)) = parsed {
+            counter += 1;
+            let ext = extension_for_image_mime(&content_type);
+            let filename = format!("inline-image-{counter}.{ext}");
+            let content_id = filename.clone();
+            out.push_str(before);
+            out.push_str("cid:");
+            out.push_str(&content_id);
+            images.push(ExtractedInlineImage {
+                content_id,
+                filename,
+                content_type,
+                data,
+            });
+            rest = &after_start[end_rel..];
+        } else {
+            out.push_str(&rest[..pos + end_rel]);
+            rest = &after_start[end_rel..];
+        }
+    }
+
+    out.push_str(rest);
+    (out, images)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::strip_html_tags;
+    use super::{extract_inline_data_images, strip_html_tags};
 
     #[test]
     fn strip_html_tags_handles_unicode_entities_and_style_blocks() {
         let html = "<html><STYLE>/* İstanbul 🎨 */ body { color: red; }</STYLE><!-- hidden --><p>İstanbul &amp; Ankara</p><SCRIPT>const s = '🔥';</SCRIPT><div>Merhaba</div></html>";
         assert_eq!(strip_html_tags(html), "İstanbul & Ankara Merhaba");
+    }
+
+    #[test]
+    fn extract_inline_data_images_rewrites_to_cid_and_decodes_bytes() {
+        let html = r#"<p>Sig</p><img alt="logo" src="data:image/png;base64,iVBORw0KGgo=" width="200">"#;
+        let (rewritten, images) = extract_inline_data_images(html);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].content_id, "inline-image-1.png");
+        assert_eq!(images[0].content_type, "image/png");
+        assert!(!images[0].data.is_empty());
+        assert!(rewritten.contains(r#"src="cid:inline-image-1.png""#));
+        assert!(!rewritten.contains("data:image/png"));
     }
 }

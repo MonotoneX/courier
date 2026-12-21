@@ -108,6 +108,10 @@ body {
   scrollbar-color: var(--border-strong) transparent;
 }
 
+.overflow-y-auto {
+  overscroll-behavior-y: contain;
+}
+
 *::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -216,6 +220,19 @@ mark.courier-mark,
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.ProseMirror img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  margin: 0.25em 0;
+}
+
+.signature-editor .ProseMirror {
+  min-height: 5.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
 }
 
 .ProseMirror p.is-editor-empty:first-child::before {

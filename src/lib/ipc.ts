@@ -12,12 +12,16 @@ import type {
   GoogleConnectRequest,
   ImapConnectRequest,
   LocalAttachmentFile,
+  LocalDraftInput,
+  LocalDraftRecord,
   MessageDetail,
   MicrosoftConnectRequest,
   ProviderCredentialsInput,
   ProviderCredentialsStatus,
   SearchQuery,
   SendMailRequest,
+  SettingsExportBundle,
+  SettingsImportResult,
   SyncStatus,
   ThreadRef,
   ThreadSummary,
@@ -29,6 +33,9 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) =>
     invoke<AppSettings>("update_settings", { settings }),
+  exportSettings: () => invoke<SettingsExportBundle>("export_settings"),
+  importSettings: (bundle: SettingsExportBundle) =>
+    invoke<SettingsImportResult>("import_settings", { bundle }),
 
   // Accounts & OAuth
   listAccounts: () => invoke<Account[]>("list_accounts"),
@@ -108,6 +115,12 @@ export const api = {
   bulkThreadAction: (threads: ThreadRef[], action: BulkThreadAction) =>
     invoke<number>("bulk_thread_action", { threads, action }),
   sendMail: (req: SendMailRequest) => invoke<void>("send_mail", { req }),
+  saveLocalDraft: (input: LocalDraftInput) =>
+    invoke<LocalDraftRecord>("save_local_draft", { input }),
+  getLocalDraft: (draftId: string) =>
+    invoke<LocalDraftRecord | null>("get_local_draft", { draftId }),
+  deleteLocalDraft: (draftId: string) =>
+    invoke<void>("delete_local_draft", { draftId }),
   downloadAttachment: (
     accountId: string,
     remoteFolderId: string,

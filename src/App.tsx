@@ -15,6 +15,7 @@ import {
   useSettings,
   useTauriSyncEvents,
 } from "@/lib/queries";
+import { installWebKitWheelBoost } from "@/lib/scrollBoost";
 import { useUiStore } from "@/store/uiStore";
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -150,6 +151,7 @@ export function App() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const activeTabId = useUiStore((s) => s.activeTabId);
   const tabs = useUiStore((s) => s.tabs);
+  const pinTab = useUiStore((s) => s.pinTab);
   const pendingCloseTabId = useUiStore((s) => s.pendingCloseTabId);
   const confirmCloseTab = useUiStore((s) => s.confirmCloseTab);
   const cancelCloseTab = useUiStore((s) => s.cancelCloseTab);
@@ -160,6 +162,8 @@ export function App() {
   const pendingCloseTab = pendingCloseTabId
     ? (tabs.find((t) => t.id === pendingCloseTabId) ?? null)
     : null;
+
+  useEffect(() => installWebKitWheelBoost(), []);
 
   // Apply theme, UI scale, font sizes to root document
   useEffect(() => {
@@ -291,8 +295,26 @@ export function App() {
             />
           )}
 
-          {activeTab?.kind === "contacts" && <ContactsView />}
-          {activeTab?.kind === "settings" && <SettingsView />}
+          {activeTab?.kind === "contacts" && (
+            <div
+              className="flex min-h-0 min-w-0 flex-1"
+              onMouseDown={() => {
+                if (activeTab.preview) pinTab(activeTab.id);
+              }}
+            >
+              <ContactsView />
+            </div>
+          )}
+          {activeTab?.kind === "settings" && (
+            <div
+              className="flex min-h-0 min-w-0 flex-1"
+              onMouseDown={() => {
+                if (activeTab.preview) pinTab(activeTab.id);
+              }}
+            >
+              <SettingsView />
+            </div>
+          )}
 
           {/* Keep all open Compose tabs mounted so drafts & editor state are preserved across tab switches */}
           {tabs

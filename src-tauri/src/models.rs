@@ -161,6 +161,8 @@ pub struct SendMailRequest {
     pub in_reply_to: Option<String>,
     pub is_draft: bool,
     pub attachments: Vec<OutboundAttachmentInput>,
+    #[serde(default)]
+    pub draft_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +290,8 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub undo_send_seconds: u32,
     pub sync_interval_secs: u64,
+    pub quick_sync_interval_secs: u64,
+    pub warn_missing_attachment: bool,
 }
 
 impl Default for AppSettings {
@@ -305,6 +309,8 @@ impl Default for AppSettings {
             close_to_tray: true,
             undo_send_seconds: 5,
             sync_interval_secs: 60,
+            quick_sync_interval_secs: 15,
+            warn_missing_attachment: true,
         }
     }
 }
@@ -352,4 +358,71 @@ pub enum BulkThreadAction {
     MarkUnread,
     Star,
     Unstar,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDraftInput {
+    pub draft_id: Option<String>,
+    pub account_id: String,
+    pub to: String,
+    pub cc: Option<String>,
+    pub bcc: Option<String>,
+    pub subject: String,
+    pub body_html: String,
+    pub body_text: Option<String>,
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<LocalAttachmentFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDraftRecord {
+    pub draft_id: String,
+    pub account_id: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body_html: String,
+    pub body_text: String,
+    pub in_reply_to: Option<String>,
+    pub attachments: Vec<LocalAttachmentFile>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedAccountSettings {
+    pub email: String,
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub color: String,
+    pub sync_window_days: i64,
+    pub notifications_enabled: bool,
+    pub signature: String,
+    pub group_name: String,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsExportBundle {
+    pub version: u32,
+    pub exported_at: i64,
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub trusted_senders: Vec<String>,
+    #[serde(default)]
+    pub accounts: Vec<ExportedAccountSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsImportResult {
+    pub settings: AppSettings,
+    pub trusted_senders_imported: usize,
+    pub accounts_updated: usize,
+    pub accounts_skipped: usize,
 }

@@ -12,6 +12,7 @@ use crate::models::{AttachmentMeta, ContactInput, EwsProviderConfig, SendMailReq
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
+    extract_inline_data_images,
 };
 
 #[derive(Debug, Clone)]
@@ -645,20 +646,27 @@ impl MailProvider for EwsProvider {
             .filter(|s| !s.is_empty())
             .map(|s| format!("<t:BccRecipients>{s}</t:BccRecipients>"))
             .unwrap_or_default();
-        let atts_xml = if req.attachments.is_empty() {
+        let (body_html, inline_images) = extract_inline_data_images(&req.body_html);
+        let atts_xml = if req.attachments.is_empty() && inline_images.is_empty() {
             String::new()
         } else {
-            let items: String = req
-                .attachments
-                .iter()
-                .map(|a| {
-                    format!(
-                        "<t:FileAttachment><t:Name>{}</t:Name><t:Content>{}</t:Content></t:FileAttachment>",
-                        xml_escape(&a.filename),
-                        a.data_base64
-                    )
-                })
-                .collect();
+            let mut items = String::new();
+            for img in inline_images {
+                items.push_str(&format!(
+                    "<t:FileAttachment><t:Name>{}</t:Name><t:ContentType>{}</t:ContentType><t:ContentId>{}</t:ContentId><t:IsInline>true</t:IsInline><t:Content>{}</t:Content></t:FileAttachment>",
+                    xml_escape(&img.filename),
+                    xml_escape(&img.content_type),
+                    xml_escape(&img.content_id),
+                    STANDARD.encode(&img.data)
+                ));
+            }
+            for a in &req.attachments {
+                items.push_str(&format!(
+                    "<t:FileAttachment><t:Name>{}</t:Name><t:Content>{}</t:Content></t:FileAttachment>",
+                    xml_escape(&a.filename),
+                    a.data_base64
+                ));
+            }
             format!("<t:Attachments>{items}</t:Attachments>")
         };
 
@@ -677,7 +685,7 @@ impl MailProvider for EwsProvider {
   </m:Items>
 </m:CreateItem>"#,
             xml_escape(&req.subject),
-            xml_escape(&req.body_html)
+            xml_escape(&body_html)
         );
 
         let _ = self.soap_request(&body).await?;

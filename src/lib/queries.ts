@@ -16,10 +16,12 @@ import type {
   EwsConnectRequest,
   GoogleConnectRequest,
   ImapConnectRequest,
+  LocalDraftInput,
   MicrosoftConnectRequest,
   ProviderCredentialsInput,
   SearchQuery,
   SendMailRequest,
+  SettingsExportBundle,
   SyncStatus,
   ThreadRef,
   ThreadSummary,
@@ -39,6 +41,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   closeToTray: true,
   undoSendSeconds: 5,
   syncIntervalSecs: 60,
+  quickSyncIntervalSecs: 15,
+  warnMissingAttachment: true,
 };
 
 export const queryKeys = {
@@ -51,6 +55,8 @@ export const queryKeys = {
     folderId?: string | null;
     folderRole?: string | null;
     starredOnly?: boolean;
+    limit?: number;
+    offset?: number;
   }) => ["threads", params] as const,
   search: (req: SearchQuery) => ["search", req] as const,
   threadMessages: (accountId: string, threadId: string) =>
@@ -86,6 +92,19 @@ export function useUpdateSettings() {
     },
     onSuccess: (saved) => {
       qc.setQueryData(queryKeys.settings, saved);
+    },
+  });
+}
+
+export function useImportSettings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (bundle: SettingsExportBundle) => api.importSettings(bundle),
+    onSuccess: (res) => {
+      qc.setQueryData(queryKeys.settings, res.settings);
+      void qc.invalidateQueries({ queryKey: queryKeys.trustedSenders });
+      void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
     },
   });
 }
@@ -272,6 +291,8 @@ export function useThreads(params: {
       folderId: params.folderId ?? null,
       folderRole: params.folderRole ?? null,
       starredOnly: params.starredOnly ?? false,
+      limit: params.limit ?? 100,
+      offset: params.offset ?? 0,
     }),
     queryFn: () => api.listThreads(params),
     staleTime: 10_000,
@@ -597,6 +618,29 @@ export function useSendMail() {
   });
 }
 
+export function useSaveLocalDraft() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: LocalDraftInput) => api.saveLocalDraft(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    },
+  });
+}
+
+export function useDeleteLocalDraft() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (draftId: string) => api.deleteLocalDraft(draftId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+    },
+  });
+}
+
 export function useReadAttachmentFile() {
   return useMutation({
     mutationFn: (path: string) => api.readAttachmentFile(path),
@@ -611,13 +655,18 @@ export function useTauriSyncEvents() {
     const unlisteners: UnlistenFn[] = [];
 
     async function subscribe() {
+      const invalidateMailboxQueries = () => {
+        void qc.invalidateQueries({ queryKey: ["threads"] });
+        void qc.invalidateQueries({ queryKey: ["folders"] });
+        void qc.invalidateQueries({ queryKey: ["search"] });
+        void qc.invalidateQueries({ queryKey: queryKeys.accounts });
+        void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+        void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+      };
+
       try {
         const u1 = await listen("mail:synced", () => {
-          void qc.invalidateQueries({ queryKey: ["threads"] });
-          void qc.invalidateQueries({ queryKey: ["folders"] });
-          void qc.invalidateQueries({ queryKey: queryKeys.accounts });
-          void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
-          void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+          invalidateMailboxQueries();
         });
         if (active) unlisteners.push(u1);
         else u1();
@@ -648,13 +697,32 @@ export function useTauriSyncEvents() {
 
         const u4 = await listen<SyncStatus>("sync:status", (event) => {
           if (event.payload) {
+            const prev = qc.getQueryData<SyncStatus>(queryKeys.syncStatus);
             qc.setQueryData(queryKeys.syncStatus, event.payload);
+            if (
+              !event.payload.syncing &&
+              (prev?.syncing ||
+                prev?.lastSyncedAt !== event.payload.lastSyncedAt ||
+                prev?.unreadTotal !== event.payload.unreadTotal)
+            ) {
+              invalidateMailboxQueries();
+            }
           } else {
             void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
           }
         });
         if (active) unlisteners.push(u4);
         else u4();
+
+        const u5 = await listen<AppSettings>("settings:updated", (event) => {
+          if (event.payload) {
+            qc.setQueryData(queryKeys.settings, event.payload);
+          } else {
+            void qc.invalidateQueries({ queryKey: queryKeys.settings });
+          }
+        });
+        if (active) unlisteners.push(u5);
+        else u5();
       } catch {
         // Running outside Tauri runtime (e.g. vite dev in browser)
       }

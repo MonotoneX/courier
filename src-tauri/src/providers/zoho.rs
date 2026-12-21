@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    strip_html_tags,
+    extract_inline_data_images, strip_html_tags,
 };
 
 pub const ZOHO_OAUTH_SCOPES: &str =
@@ -252,10 +252,12 @@ fn extract_img_srcs(html: &str) -> Vec<String> {
 struct UploadedAttachment {
     #[serde(rename = "storeName")]
     store_name: String,
-    #[serde(rename = "attachmentPath")]
+    #[serde(rename = "attachmentPath", default)]
     attachment_path: String,
     #[serde(rename = "attachmentName")]
     attachment_name: String,
+    #[serde(default, skip_serializing)]
+    url: Option<String>,
 }
 
 pub fn accounts_base_url(dc: &str) -> String {
@@ -420,14 +422,24 @@ impl ZohoProvider {
         &self,
         filename: &str,
         bytes: Vec<u8>,
+        is_inline: bool,
     ) -> Result<UploadedAttachment> {
         let token = self.access_token().await?;
-        let url = format!(
-            "{}/api/accounts/{}/messages/attachments?fileName={}",
-            mail_base_url(&self.dc),
-            self.remote_account_id,
-            urlencoding::encode(filename)
-        );
+        let url = if is_inline {
+            format!(
+                "{}/api/accounts/{}/messages/attachments?fileName={}&isInline=true",
+                mail_base_url(&self.dc),
+                self.remote_account_id,
+                urlencoding::encode(filename)
+            )
+        } else {
+            format!(
+                "{}/api/accounts/{}/messages/attachments?fileName={}",
+                mail_base_url(&self.dc),
+                self.remote_account_id,
+                urlencoding::encode(filename)
+            )
+        };
         let resp = self
             .http
             .post(&url)
@@ -679,6 +691,11 @@ impl MailProvider for ZohoProvider {
         for entry in data_arr {
             if let Ok(m) = serde_json::from_value::<ZohoMessageSummary>(entry.clone()) {
                 if !m.message_id.is_empty() {
+                    if let Some(fid) = m.folder_id.as_deref() {
+                        if !fid.is_empty() && fid != remote_folder_id {
+                            continue;
+                        }
+                    }
                     items.push(m);
                 }
             }
@@ -825,6 +842,7 @@ impl MailProvider for ZohoProvider {
                                 .eq_ignore_ascii_case(&cid_clean)
                         })
                         .unwrap_or(false)
+                        || a.attachment_name.eq_ignore_ascii_case(&cid_clean)
                         || file_opt
                             .as_deref()
                             .is_some_and(|f| a.attachment_name.eq_ignore_ascii_case(f))
@@ -1074,12 +1092,37 @@ impl MailProvider for ZohoProvider {
     }
 
     async fn send_mail(&self, from_address: &str, req: &SendMailRequest) -> Result<()> {
+        let (mut body_html, inline_images) = extract_inline_data_images(&req.body_html);
+        for img in inline_images {
+            let up = self
+                .upload_attachment(&img.filename, img.data, true)
+                .await?;
+            // Zoho Mail's composer embeds inline images via the `ImageSignature` URL
+            // returned by `isInline=true` upload (and must NOT include them in `attachments`,
+            // otherwise Zoho sends them as regular downloadable attachments).
+            let inline_src = up
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "/zm/ImageSignature?fileName={}&accountId={}&storeName={}&frm=c",
+                        urlencoding::encode(&up.attachment_name),
+                        urlencoding::encode(&self.remote_account_id),
+                        urlencoding::encode(&up.store_name),
+                    )
+                });
+            body_html = body_html.replace(&format!("cid:{}", img.content_id), &inline_src);
+        }
+
         let mut uploaded = Vec::with_capacity(req.attachments.len());
         for att in &req.attachments {
             let bytes = STANDARD
                 .decode(&att.data_base64)
                 .with_context(|| format!("invalid base64 for attachment {}", att.filename))?;
-            uploaded.push(self.upload_attachment(&att.filename, bytes).await?);
+            uploaded.push(self.upload_attachment(&att.filename, bytes, false).await?);
         }
 
         let token = self.access_token().await?;
@@ -1093,7 +1136,7 @@ impl MailProvider for ZohoProvider {
             "fromAddress": from_address,
             "toAddress": req.to,
             "subject": req.subject,
-            "content": req.body_html,
+            "content": body_html,
             "mailFormat": "html",
         });
         let obj = payload.as_object_mut().unwrap();

@@ -51,6 +51,8 @@ pub fn run(start_minimized: bool) {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::update_settings,
+            commands::export_settings,
+            commands::import_settings,
             commands::list_accounts,
             commands::update_account,
             commands::reorder_accounts,
@@ -78,6 +80,9 @@ pub fn run(start_minimized: bool) {
             commands::trash_thread,
             commands::bulk_thread_action,
             commands::send_mail,
+            commands::save_local_draft,
+            commands::get_local_draft,
+            commands::delete_local_draft,
             commands::download_attachment,
             commands::get_attachment_preview,
             commands::read_attachment_file,

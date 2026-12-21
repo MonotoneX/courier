@@ -24,7 +24,10 @@ use uuid::Uuid;
 
 use crate::models::{AttachmentMeta, ImapProviderConfig, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
-use crate::providers::{MailProvider, RemoteFolder, RemoteMessageBody, RemoteMessageSummary};
+use crate::providers::{
+    MailProvider, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
+    extract_inline_data_images,
+};
 
 pub const IMAP_ID_SEP: char = '\x1f';
 
@@ -745,7 +748,8 @@ impl MailProvider for ImapProvider {
             }
         }
 
-        let html_part = SinglePart::html(req.body_html.clone());
+        let (body_html, inline_images) = extract_inline_data_images(&req.body_html);
+        let html_part = SinglePart::html(body_html);
         let body_multi = if let Some(text) = &req.body_text {
             MultiPart::alternative()
                 .singlepart(SinglePart::plain(text.clone()))
@@ -754,10 +758,23 @@ impl MailProvider for ImapProvider {
             MultiPart::alternative().singlepart(html_part)
         };
 
-        let email = if req.attachments.is_empty() {
-            builder.multipart(body_multi)?
+        let body_part = if inline_images.is_empty() {
+            body_multi
         } else {
-            let mut mixed = MultiPart::mixed().multipart(body_multi);
+            let mut related = MultiPart::related().multipart(body_multi);
+            for img in inline_images {
+                let ct = ContentType::parse(&img.content_type)
+                    .unwrap_or_else(|_| ContentType::parse("image/png").unwrap());
+                related = related
+                    .singlepart(LettreAttachment::new_inline(img.content_id).body(img.data, ct));
+            }
+            related
+        };
+
+        let email = if req.attachments.is_empty() {
+            builder.multipart(body_part)?
+        } else {
+            let mut mixed = MultiPart::mixed().multipart(body_part);
             for att in &req.attachments {
                 let bytes = STANDARD
                     .decode(&att.data_base64)
