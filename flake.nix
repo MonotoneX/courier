@@ -73,7 +73,6 @@
           nativeBuildInputs = with pkgs; [
             pkg-config
             wrapGAppsHook3
-            makeWrapper
           ];
 
           buildInputs = runtimeLibs;
@@ -97,10 +96,14 @@
             Categories=Network;Email;
             StartupWMClass=courier
             EOF
+          '';
 
-            wrapProgram $out/bin/courier \
-              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
+          preFixup = ''
+            gappsWrapperArgs+=(
+              --argv0 courier
+              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
               --set-default WEBKIT_DISABLE_DMABUF_RENDERER 1
+            )
           '';
 
           meta = with pkgs.lib; {
