@@ -234,10 +234,10 @@ export function TabBar() {
             title="Toggle fuzzy search"
             aria-label="Toggle fuzzy search"
             aria-pressed={fuzzySearch}
-            className={`flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium transition-colors ${
+            className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium transition-colors ${
               fuzzySearch
-                ? "border-accent/50 bg-accent/15 text-accent"
-                : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg"
+                ? "bg-accent/20 text-accent"
+                : "bg-surface-2/70 text-fg-muted hover:bg-surface-2 hover:text-fg"
             }`}
           >
             <Sparkles className="h-3 w-3" aria-hidden="true" />
@@ -378,15 +378,14 @@ export function TabBar() {
       </div>
 
       {/* Close UI / Window button */}
-      <div className="h-4 w-px shrink-0 bg-border" aria-hidden="true" />
       <button
         type="button"
         onClick={() => void handleCloseWindow()}
         title="Close window"
         aria-label="Close window"
-        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-danger/15 hover:text-danger"
+        className="ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-2 text-fg transition-colors hover:bg-border-strong"
       >
-        <X className="h-4 w-4" aria-hidden="true" />
+        <X className="h-3 w-3" strokeWidth={2.5} aria-hidden="true" />
       </button>
     </div>
   );

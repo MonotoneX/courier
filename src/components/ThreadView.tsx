@@ -464,7 +464,7 @@ export function ThreadView({
       <main className="flex flex-1 flex-col items-center justify-center bg-bg p-6 sm:p-8 text-center">
         <div
           aria-hidden="true"
-          className="flex h-11 w-11 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-accent"
+          className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent/15 text-accent"
         >
           <CheckSquare className="h-5 w-5" />
         </div>
@@ -966,7 +966,7 @@ export function ThreadView({
             return (
               <article
                 key={msg.id}
-                className="overflow-hidden rounded-lg border border-border bg-surface/50"
+                className="@container overflow-hidden rounded-lg border border-border bg-surface/50"
               >
                 {/* Message header */}
                 <div
@@ -988,22 +988,22 @@ export function ThreadView({
                       }));
                     }
                   }}
-                  className="flex cursor-pointer flex-wrap items-start justify-between gap-3 px-3 py-3 transition-colors hover:bg-surface sm:flex-nowrap sm:px-4 sm:py-3.5"
+                  className="flex cursor-pointer flex-wrap items-start justify-between gap-x-3 gap-y-2 px-3 py-3 transition-colors hover:bg-surface sm:px-4 sm:py-3.5"
                 >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <div className="flex min-w-0 flex-1 basis-[16rem] items-start gap-3">
                     <div
                       aria-hidden="true"
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border-strong bg-surface-2 font-mono text-xs font-semibold text-fg"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-surface-2 font-mono text-xs font-semibold text-fg"
                     >
                       {getInitials(cleanSenderName, cleanSenderEmail)}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                        <span className="text-sm font-semibold text-fg">
+                        <span className="truncate text-sm font-semibold text-fg">
                           {cleanSenderName}
                         </span>
                         {cleanSenderEmail && (
-                          <span className="truncate font-mono text-xs text-fg-muted">
+                          <span className="max-w-full truncate font-mono text-xs text-fg-muted">
                             &lt;{cleanSenderEmail}&gt;
                           </span>
                         )}
@@ -1031,10 +1031,10 @@ export function ThreadView({
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:gap-2">
+                  <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
                     {(msg.hasAttachments || visibleAttachments.length > 0) && (
                       <span
-                        className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 dark:bg-sky-500/15 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 dark:text-sky-400"
+                        className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 dark:text-sky-400"
                         title="This message contains attachments"
                       >
                         <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />

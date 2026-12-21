@@ -16,6 +16,12 @@
     BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", "JetBrains Mono",
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Snap corner radii to integer px so WebKitGTK/Cairo avoids subpixel border aliasing */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
 }
 
 :root {

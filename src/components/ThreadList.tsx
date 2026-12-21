@@ -606,10 +606,10 @@ export function ThreadList() {
                         ? `Filtered to ${activeFilterAcc.displayName || activeFilterAcc.email}`
                         : `All accounts (${accounts.length})`
                     }
-                    className={`flex max-w-[9.5rem] items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors ${
+                    className={`flex max-w-[9.5rem] items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors ${
                       activeFilterAcc
-                        ? "border-accent/40 bg-accent/10 text-fg"
-                        : "border-border bg-surface text-fg-muted hover:border-border-strong hover:text-fg"
+                        ? "bg-accent/15 text-fg hover:bg-accent/20"
+                        : "bg-surface-2/70 text-fg-muted hover:bg-surface-2 hover:text-fg"
                     }`}
                   >
                     {activeFilterAcc ? (
