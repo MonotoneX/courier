@@ -3,7 +3,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -51,8 +50,16 @@ import {
   normalizeSignatureHtml,
 } from "@/lib/tiptapImage";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import {
+  formatRecipientList,
+  mergeRecipientsUnique,
+  parseRecipientList,
+  RecipientField,
+  type DraggedRecipientPayload,
+  type RecipientFieldId,
+} from "@/components/RecipientField";
 import { useUiStore, type ComposerState } from "@/store/uiStore";
-import type { Contact, OutboundAttachmentInput, SendMailRequest } from "@/types/courier";
+import type { OutboundAttachmentInput, SendMailRequest } from "@/types/courier";
 
 interface AttachedFile extends OutboundAttachmentInput {
   sizeBytes: number;
@@ -69,155 +76,6 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error("Read failed"));
     reader.readAsDataURL(file);
   });
-}
-
-function RecipientInput({
-  label,
-  value,
-  onChange,
-  contacts,
-  placeholder,
-  autoFocus,
-}: {
-  label: string;
-  value: string;
-  onChange: (val: string) => void;
-  contacts: Contact[];
-  placeholder?: string;
-  autoFocus?: boolean;
-}) {
-  const inputId = useId();
-  const listboxId = useId();
-  const [focused, setFocused] = useState(false);
-  const [highlightedIndex, setHighlightedIndex] = useState(0);
-  const [dismissedToken, setDismissedToken] = useState<string | null>(null);
-
-  const currentToken = useMemo(() => {
-    const parts = value.split(",");
-    return (parts[parts.length - 1] ?? "").trim().toLowerCase();
-  }, [value]);
-
-  const suggestions = useMemo(() => {
-    if (!focused || currentToken.length < 1 || dismissedToken === currentToken) {
-      return [];
-    }
-    return contacts
-      .filter(
-        (c) =>
-          c.email.toLowerCase().includes(currentToken) ||
-          c.name.toLowerCase().includes(currentToken),
-      )
-      .slice(0, 6);
-  }, [contacts, currentToken, dismissedToken, focused]);
-
-  const clampedIndex =
-    suggestions.length > 0 ? highlightedIndex % suggestions.length : 0;
-
-  useEffect(() => {
-    setHighlightedIndex(0);
-  }, [currentToken]);
-
-  const applySuggestion = (contact: Contact) => {
-    const parts = value.split(",");
-    parts[parts.length - 1] = contact.name
-      ? ` ${contact.name} <${contact.email}>`
-      : ` ${contact.email}`;
-    const joined = parts
-      .map((p) => p.trim())
-      .filter(Boolean)
-      .join(", ");
-    onChange(`${joined}, `);
-    setHighlightedIndex(0);
-    setDismissedToken(null);
-  };
-
-  return (
-    <div className="relative flex items-center border-b border-border px-3 py-2 focus-within:bg-surface/30 sm:px-4">
-      <label htmlFor={inputId} className="w-14 shrink-0 text-xs text-fg-muted">
-        {label}
-      </label>
-      <input
-        id={inputId}
-        type="text"
-        role="combobox"
-        aria-autocomplete="list"
-        aria-expanded={suggestions.length > 0}
-        aria-controls={suggestions.length > 0 ? listboxId : undefined}
-        aria-activedescendant={
-          suggestions.length > 0
-            ? `${listboxId}-opt-${clampedIndex}`
-            : undefined
-        }
-        value={value}
-        autoFocus={autoFocus}
-        onChange={(e) => {
-          setDismissedToken(null);
-          onChange(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (suggestions.length === 0) return;
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            setHighlightedIndex((i) => (i + 1) % suggestions.length);
-          } else if (e.key === "ArrowUp") {
-            e.preventDefault();
-            setHighlightedIndex(
-              (i) => (i - 1 + suggestions.length) % suggestions.length,
-            );
-          } else if (e.key === "Enter" || e.key === "Tab") {
-            const chosen = suggestions[clampedIndex];
-            if (chosen) {
-              e.preventDefault();
-              applySuggestion(chosen);
-            }
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            setDismissedToken(currentToken);
-          }
-        }}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setTimeout(() => setFocused(false), 120)}
-        placeholder={placeholder}
-        className="min-w-0 flex-1 bg-transparent text-xs text-fg placeholder:text-fg-muted/80 focus:outline-none"
-      />
-      {suggestions.length > 0 && (
-        <div
-          id={listboxId}
-          role="listbox"
-          aria-label={`${label} suggestions`}
-          className="absolute left-14 right-3 top-full z-30 mt-0.5 overflow-hidden rounded-md border border-border-strong bg-surface shadow-xl sm:left-16 sm:right-4"
-        >
-          {suggestions.map((c, idx) => {
-            const isHighlighted = idx === clampedIndex;
-            return (
-              <button
-                key={c.id}
-                id={`${listboxId}-opt-${idx}`}
-                type="button"
-                role="option"
-                aria-selected={isHighlighted}
-                onMouseEnter={() => setHighlightedIndex(idx)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applySuggestion(c);
-                }}
-                className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
-                  isHighlighted ? "bg-surface-2 text-fg" : "hover:bg-surface-2"
-                }`}
-              >
-                <span className="truncate font-medium text-fg">
-                  {c.name || c.email}
-                </span>
-                <span className="truncate font-mono text-xs text-fg-muted">
-                  {c.email}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function getComposerToolbarMask(editor: Editor | null): number {
@@ -421,6 +279,13 @@ export function ComposerTab({
   const [cc, setCc] = useState(initial.cc);
   const [bcc, setBcc] = useState(initial.bcc);
   const [showCcBcc, setShowCcBcc] = useState(Boolean(initial.cc || initial.bcc));
+  const [draggedRecipient, setDraggedRecipient] =
+    useState<DraggedRecipientPayload | null>(null);
+  const pendingRecipientDraftsRef = useRef<Record<RecipientFieldId, string>>({
+    to: "",
+    cc: "",
+    bcc: "",
+  });
   const [subject, setSubject] = useState(initial.subject);
   const [attachments, setAttachments] = useState<AttachedFile[]>(
     initial.initialAttachments ?? [],
@@ -861,21 +726,98 @@ export function ComposerTab({
     void handleAttachFiles(e.dataTransfer.files);
   };
 
+  const handleRecipientDraftChange = useCallback(
+    (fieldId: RecipientFieldId, draft: string) => {
+      pendingRecipientDraftsRef.current[fieldId] = draft;
+    },
+    [],
+  );
+
+  const handleDropRecipient = useCallback(
+    (
+      payload: DraggedRecipientPayload,
+      targetField: RecipientFieldId,
+      targetIndex?: number,
+    ) => {
+      const getVal = (f: RecipientFieldId) =>
+        f === "to" ? to : f === "cc" ? cc : bcc;
+      const setVal = (f: RecipientFieldId, val: string) => {
+        if (f === "to") setTo(val);
+        else if (f === "cc") setCc(val);
+        else setBcc(val);
+      };
+
+      const sourceChips = parseRecipientList(getVal(payload.sourceField));
+      const removed = sourceChips[payload.index];
+      if (!removed) {
+        setDraggedRecipient(null);
+        return;
+      }
+
+      if (payload.sourceField === targetField) {
+        const next = sourceChips.filter((_, i) => i !== payload.index);
+        const insertAt =
+          targetIndex !== undefined
+            ? targetIndex > payload.index
+              ? targetIndex - 1
+              : targetIndex
+            : next.length;
+        next.splice(Math.max(0, Math.min(next.length, insertAt)), 0, removed);
+        setVal(targetField, formatRecipientList(next));
+      } else {
+        const nextSource = sourceChips.filter((_, i) => i !== payload.index);
+        const targetChips = parseRecipientList(getVal(targetField));
+        const alreadyInTarget = targetChips.some(
+          (c) => c.email.toLowerCase() === removed.email.toLowerCase(),
+        );
+        let nextTarget = targetChips;
+        if (!alreadyInTarget) {
+          nextTarget = [...targetChips];
+          const insertAt =
+            targetIndex !== undefined ? targetIndex : nextTarget.length;
+          nextTarget.splice(
+            Math.max(0, Math.min(nextTarget.length, insertAt)),
+            0,
+            removed,
+          );
+        }
+        setVal(payload.sourceField, formatRecipientList(nextSource));
+        setVal(targetField, formatRecipientList(nextTarget));
+      }
+
+      setDraggedRecipient(null);
+    },
+    [to, cc, bcc],
+  );
+
   const buildRequest = (isDraft: boolean): SendMailRequest | null => {
     const resolvedAccountId = accountId || accounts[0]?.id;
     if (!resolvedAccountId) {
       showToast("Connect an email account before sending", "error");
       return null;
     }
-    if (!isDraft && !to.trim()) {
+    const resolveField = (committed: string, fieldId: RecipientFieldId) => {
+      const pending = pendingRecipientDraftsRef.current[fieldId].trim();
+      if (!pending) return committed.trim();
+      const merged = mergeRecipientsUnique(
+        parseRecipientList(committed),
+        parseRecipientList(pending),
+      );
+      return formatRecipientList(merged);
+    };
+    const resolvedTo = resolveField(to, "to");
+    const resolvedCc = resolveField(cc, "cc");
+    const resolvedBcc = resolveField(bcc, "bcc");
+
+    if (!isDraft && !resolvedTo) {
       showToast("Please specify at least one recipient", "error");
       return null;
     }
     return {
       accountId: resolvedAccountId,
-      to: to.trim(),
-      cc: cc.trim() ? cc.trim() : null,
-      bcc: bcc.trim() ? bcc.trim() : null,
+      to: resolvedTo,
+      cc: resolvedCc ? resolvedCc : null,
+      bcc: resolvedBcc ? resolvedBcc : null,
       subject: subject.trim() || "(No subject)",
       bodyHtml: editor?.getHTML() ?? "",
       bodyText: editor?.getText() ?? "",
@@ -1196,6 +1138,15 @@ export function ComposerTab({
               <button
                 type="button"
                 onClick={() => setShowCcBcc(true)}
+                onDragEnter={() => {
+                  if (draggedRecipient) setShowCcBcc(true);
+                }}
+                onDragOver={(e) => {
+                  if (draggedRecipient) {
+                    e.preventDefault();
+                    setShowCcBcc(true);
+                  }
+                }}
                 className="ml-2 shrink-0 rounded px-1.5 py-0.5 text-xs text-fg-muted hover:bg-surface-2 hover:text-fg"
               >
                 Cc / Bcc
@@ -1204,30 +1155,48 @@ export function ComposerTab({
           </div>
 
           {/* Recipients */}
-          <RecipientInput
+          <RecipientField
+            fieldId="to"
             label="To"
             value={to}
             onChange={setTo}
+            onDraftChange={handleRecipientDraftChange}
             contacts={contacts}
             placeholder="recipient@example.com"
             autoFocus={initial.mode === "new" || initial.mode === "forward"}
+            draggedRecipient={draggedRecipient}
+            onDragStartRecipient={setDraggedRecipient}
+            onDragEndRecipient={() => setDraggedRecipient(null)}
+            onDropRecipient={handleDropRecipient}
           />
 
           {showCcBcc && (
             <>
-              <RecipientInput
+              <RecipientField
+                fieldId="cc"
                 label="Cc"
                 value={cc}
                 onChange={setCc}
+                onDraftChange={handleRecipientDraftChange}
                 contacts={contacts}
                 placeholder="cc@example.com"
+                draggedRecipient={draggedRecipient}
+                onDragStartRecipient={setDraggedRecipient}
+                onDragEndRecipient={() => setDraggedRecipient(null)}
+                onDropRecipient={handleDropRecipient}
               />
-              <RecipientInput
+              <RecipientField
+                fieldId="bcc"
                 label="Bcc"
                 value={bcc}
                 onChange={setBcc}
+                onDraftChange={handleRecipientDraftChange}
                 contacts={contacts}
                 placeholder="bcc@example.com"
+                draggedRecipient={draggedRecipient}
+                onDragStartRecipient={setDraggedRecipient}
+                onDragEndRecipient={() => setDraggedRecipient(null)}
+                onDropRecipient={handleDropRecipient}
               />
             </>
           )}
