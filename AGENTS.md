@@ -6,7 +6,7 @@ Courier is a lightweight email client (Tauri v2, Rust, React 19, SQLite). Keep e
 
 - **Backend data**: Route Rust/SQLite reads and mutations through TanStack Query in `src/lib/queries.ts` backed by typed `invoke()` wrappers in `src/lib/ipc.ts` and shared DTOs in `src/types/courier.ts` / `src-tauri/src/models.rs`.
 - **UI-only state**: Keep ephemeral workspace state (tabs, VS Code-style preview tab, selection, multi-select, search text/fuzzy toggle, modals, toasts, undo-send and undo-action timers) in Zustand (`src/store/uiStore.ts`). Compose tabs (`ComposerTab` in `src/components/ComposerModal.tsx`) stay mounted while hidden in `src/App.tsx` so TipTap state survives tab switches.
-- **Backend → Frontend events**: Emit Tauri events from Rust (`mail:synced`, `sync:status`, `mail:open-thread`, `ui:compose`, `settings:updated`) and reconcile caches or UI state inside `useTauriSyncEvents` in `src/lib/queries.ts`.
+- **Backend → Frontend events**: Emit Tauri events from Rust (`mail:synced`, `sync:status`, `mail:open-thread`, `ui:compose`, `settings:updated`) and reconcile caches or UI state inside `useTauriSyncEvents` in `src/lib/queries.ts`. When the WebView is cold-starting (destroy-on-close), queue `ui:compose` / `mail:open-thread` in `AppState` and drain them via `take_pending_ui_events` once listeners attach.
 - **Adding a Tauri command**: Register it in `tauri::generate_handler![]` in `src-tauri/src/lib.rs`, expose it in `src/lib/ipc.ts`, and wrap it in a hook in `src/lib/queries.ts`.
 
 ## Lifecycle & Desktop/Wayland
@@ -17,7 +17,7 @@ Courier is a lightweight email client (Tauri v2, Rust, React 19, SQLite). Keep e
 
 ## Providers, Sync & Secrets
 
-- **Provider contract & cache**: Implement `MailProvider` (`src-tauri/src/providers/mod.rs`) for every mail backend (`Zoho`, `Google`, `Microsoft365`, `ExchangeEws`, `Imap`) and wire it into `build_provider` (`src-tauri/src/sync.rs`). `AppState::provider_for` caches `Arc<dyn MailProvider>` per account to keep OAuth access tokens in memory; call `evict_provider` or `evict_all_providers` whenever credentials or accounts change.
+- **Provider contract & cache**: Implement `MailProvider` (`src-tauri/src/providers/mod.rs`) for every mail backend (`Zoho`, `Google`, `Microsoft365`, `ExchangeEws`, `Imap`) and wire it into `build_provider` (`src-tauri/src/sync.rs`). Use `build_http_client` for consistent connect/request timeouts, pass `with_account_id` on OAuth providers so rotated refresh tokens persist back to the keyring, and call `evict_provider` / `evict_all_providers` whenever credentials or accounts change.
 - **Secret storage**: Store OAuth client IDs/secrets, refresh tokens, and passwords exclusively in the OS keyring via `src-tauri/src/secrets.rs` (service `dev.courier.mail`). Keep `courier.db`, `settings.json`, and settings exports credential-free.
 - **Zoho Mail (`src-tauri/src/providers/zoho.rs`)**: Uses Zoho's native REST API (`Zoho-oauthtoken` header), 1-indexed pagination (`start=1`), null-safe deserializers (`de_string_or_null` / `de_opt_string`), and authenticated inline `cid:` image resolution to `data:` URIs.
 - **IMAP (`src-tauri/src/providers/imap.rs`)**: Encodes message `remote_id` as `folder\x1fuid` so folder moves and UID lookups stay unambiguous across mailboxes; `rename_folder` returns `Some(new_remote_id)`.
@@ -33,7 +33,7 @@ Courier is a lightweight email client (Tauri v2, Rust, React 19, SQLite). Keep e
 - **Design tokens (`src/index.css`)**: Style with the monochrome CSS variables (`--bg`, `--surface`, `--surface-2`, `--border`, `--border-strong`, `--fg`, `--fg-muted`, `--accent`, `--danger`), integer-px `--radius-*` tokens (prevents WebKitGTK/Cairo subpixel border aliasing), and bundled `@fontsource-variable/geist` / `@fontsource-variable/geist-mono` (`src/main.tsx`).
 - **Typography & WebKitGTK performance**: Preserve `html { font-size: calc(var(--ui-font-size) * var(--ui-scale) * 1.25); }` (125% re-baselined as 100%) and `-webkit-font-smoothing: auto` on `body`. Keep tall scrollable email containers and preview modals free of `box-shadow` and `backdrop-blur` (WebKitGTK software compositing drops to ~5 FPS). Use pointer events rather than HTML5 drag-and-drop for Wayland-reliable reordering.
 - **HTML email rendering (`src/components/ThreadView.tsx`, `src/lib/emailTheme.ts`)**: Sanitize HTML with DOMPurify, block remote images unless the sender is in `trusted_senders`, apply smart dark-mode adaptation (`emailTheme.ts`, enabled by default via `emailDarkMode` with per-message light-paper toggle), and render inside isolated Shadow DOM (`ShadowEmailBody`).
-- **Editor & scrolling**: Keep TipTap `shouldRerenderOnTransaction: false` (`ComposerModal.tsx`, `SignatureEditor.tsx`) with bitmask toolbar state so typing stays zero-lag. `src/lib/scrollBoost.ts` installs the app-wide `requestAnimationFrame` wheel smoother.
+- **Editor & scrolling**: Keep TipTap `shouldRerenderOnTransaction: false` (`ComposerModal.tsx`, `SignatureEditor.tsx`) with bitmask toolbar state so typing stays zero-lag. `src/lib/scrollBoost.ts` installs the `requestAnimationFrame` wheel smoother on Linux/WebKitGTK only.
 
 ## Context Pointers
 
