@@ -3,6 +3,8 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Command,
   FileText,
   Folder as FolderIcon,
@@ -154,9 +156,23 @@ export function Sidebar() {
     showToast(`Switched to ${nextTheme} mode`);
   };
 
-  const [collapsedAccounts, setCollapsedAccounts] = useState<
+  const [expandedAccounts, setExpandedAccounts] = useState<
     Record<string, boolean>
   >({});
+
+  const anyAccountExpanded = accounts.some((a) => expandedAccounts[a.id]);
+
+  const handleToggleAllAccounts = () => {
+    if (anyAccountExpanded) {
+      setExpandedAccounts({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const acc of accounts) {
+        next[acc.id] = true;
+      }
+      setExpandedAccounts(next);
+    }
+  };
 
   const foldersByAccount = new Map<string, Folder[]>();
   let unifiedInboxUnread = 0;
@@ -370,6 +386,29 @@ export function Sidebar() {
             <span className="text-xs font-semibold uppercase tracking-widest text-fg-muted">
               Accounts
             </span>
+            {accounts.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleAllAccounts}
+                title={
+                  anyAccountExpanded
+                    ? "Collapse all accounts"
+                    : "Expand all accounts"
+                }
+                aria-label={
+                  anyAccountExpanded
+                    ? "Collapse all accounts"
+                    : "Expand all accounts"
+                }
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                {anyAccountExpanded ? (
+                  <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            )}
           </div>
 
           {accounts.length === 0 ? (
@@ -398,7 +437,7 @@ export function Sidebar() {
                   )}
                   {items.map((account) => {
                     const folders = foldersByAccount.get(account.id) ?? [];
-                    const isCollapsed = collapsedAccounts[account.id] ?? false;
+                    const isCollapsed = !(expandedAccounts[account.id] ?? false);
                     const inboxUnread =
                       folders.find((f) => f.role === "inbox")?.unreadCount ?? 0;
 
@@ -409,7 +448,7 @@ export function Sidebar() {
                             type="button"
                             aria-expanded={!isCollapsed}
                             onClick={() =>
-                              setCollapsedAccounts((prev) => ({
+                              setExpandedAccounts((prev) => ({
                                 ...prev,
                                 [account.id]: !prev[account.id],
                               }))
