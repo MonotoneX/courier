@@ -1,7 +1,30 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { Download, FileText, X } from "lucide-react";
+import {
+  Download,
+  ExternalLink,
+  FileText,
+  Image as ImageIcon,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import type { AttachmentPreviewData } from "@/types/courier";
+
+export interface InlineImagePreviewData {
+  kind: "inline-image";
+  filename: string;
+  contentType: string;
+  src: string;
+}
+
+export type PreviewModalData = AttachmentPreviewData | InlineImagePreviewData;
+
+function isInlineImagePreview(
+  preview: PreviewModalData,
+): preview is InlineImagePreviewData {
+  return "kind" in preview && preview.kind === "inline-image";
+}
 
 const PREVIEWABLE_EXTENSIONS = new Set([
   "png",
@@ -61,9 +84,9 @@ export function isWebviewPreviewable(
 }
 
 interface AttachmentPreviewModalProps {
-  preview: AttachmentPreviewData | null;
+  preview: PreviewModalData | null;
   onClose: () => void;
-  onOpenExternal: () => void;
+  onOpenExternal?: () => void;
 }
 
 export function AttachmentPreviewModal({
@@ -71,10 +94,34 @@ export function AttachmentPreviewModal({
   onClose,
   onOpenExternal,
 }: AttachmentPreviewModalProps) {
-  const { blobUrl, textContent, kind } = useMemo(() => {
+  const [actualSize, setActualSize] = useState(false);
+
+  useEffect(() => {
+    setActualSize(false);
+  }, [preview]);
+
+  const { blobUrl, imageSrc, textContent, kind, isRemoteInline } = useMemo(() => {
     if (!preview) {
-      return { blobUrl: null, textContent: null, kind: "other" as const };
+      return {
+        blobUrl: null,
+        imageSrc: null,
+        textContent: null,
+        kind: "other" as const,
+        isRemoteInline: false,
+      };
     }
+
+    if (isInlineImagePreview(preview)) {
+      const isRemote = /^https?:\/\//i.test(preview.src);
+      return {
+        blobUrl: null,
+        imageSrc: preview.src,
+        textContent: null,
+        kind: "image" as const,
+        isRemoteInline: isRemote,
+      };
+    }
+
     const ct = preview.contentType.toLowerCase();
     const binary = atob(preview.dataBase64);
     const bytes = new Uint8Array(binary.length);
@@ -88,25 +135,61 @@ export function AttachmentPreviewModal({
       ct === "application/xml"
     ) {
       const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-      return { blobUrl: null, textContent: text, kind: "text" as const };
+      return {
+        blobUrl: null,
+        imageSrc: null,
+        textContent: text,
+        kind: "text" as const,
+        isRemoteInline: false,
+      };
     }
 
     const blob = new Blob([bytes], { type: preview.contentType });
     const url = URL.createObjectURL(blob);
 
     if (ct.startsWith("image/")) {
-      return { blobUrl: url, textContent: null, kind: "image" as const };
+      return {
+        blobUrl: url,
+        imageSrc: url,
+        textContent: null,
+        kind: "image" as const,
+        isRemoteInline: false,
+      };
     }
     if (ct === "application/pdf") {
-      return { blobUrl: url, textContent: null, kind: "pdf" as const };
+      return {
+        blobUrl: url,
+        imageSrc: null,
+        textContent: null,
+        kind: "pdf" as const,
+        isRemoteInline: false,
+      };
     }
     if (ct.startsWith("video/")) {
-      return { blobUrl: url, textContent: null, kind: "video" as const };
+      return {
+        blobUrl: url,
+        imageSrc: null,
+        textContent: null,
+        kind: "video" as const,
+        isRemoteInline: false,
+      };
     }
     if (ct.startsWith("audio/")) {
-      return { blobUrl: url, textContent: null, kind: "audio" as const };
+      return {
+        blobUrl: url,
+        imageSrc: null,
+        textContent: null,
+        kind: "audio" as const,
+        isRemoteInline: false,
+      };
     }
-    return { blobUrl: url, textContent: null, kind: "other" as const };
+    return {
+      blobUrl: url,
+      imageSrc: null,
+      textContent: null,
+      kind: "other" as const,
+      isRemoteInline: false,
+    };
   }, [preview]);
 
   useEffect(() => {
@@ -118,15 +201,28 @@ export function AttachmentPreviewModal({
   return (
     <Dialog.Root open={!!preview} onOpenChange={(open) => !open && onClose()}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
+        {/* Avoid backdrop-blur and box-shadow on the full-screen preview modal:
+            under WebKitGTK software compositing (WEBKIT_DISABLE_DMABUF_RENDERER=1),
+            they force full-viewport CPU repaints on every PDF scroll frame. */}
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/80" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed inset-2 z-50 flex flex-col overflow-hidden rounded-xl border border-border-strong bg-bg shadow-2xl focus:outline-none sm:inset-6"
+          className="fixed inset-2 z-50 flex flex-col overflow-hidden rounded-xl border border-border-strong bg-bg focus:outline-none sm:inset-6"
         >
           {/* Header */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2.5 sm:px-4 sm:py-3">
             <div className="flex min-w-0 items-center gap-2">
-              <FileText className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              {kind === "image" ? (
+                <ImageIcon
+                  className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400"
+                  aria-hidden="true"
+                />
+              ) : (
+                <FileText
+                  className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400"
+                  aria-hidden="true"
+                />
+              )}
               <Dialog.Title className="truncate text-sm font-semibold text-fg">
                 {preview?.filename}
               </Dialog.Title>
@@ -138,14 +234,45 @@ export function AttachmentPreviewModal({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={onOpenExternal}
-                className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                Open / Download
-              </button>
+              {kind === "image" && imageSrc && (
+                <button
+                  type="button"
+                  onClick={() => setActualSize((v) => !v)}
+                  title={actualSize ? "Fit to window" : "View actual size"}
+                  className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+                >
+                  {actualSize ? (
+                    <>
+                      <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Fit</span>
+                    </>
+                  ) : (
+                    <>
+                      <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>100%</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {onOpenExternal && (
+                <button
+                  type="button"
+                  onClick={onOpenExternal}
+                  className="flex items-center gap-1.5 rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2"
+                >
+                  {isRemoteInline ? (
+                    <>
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      Open in Browser
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      Open / Download
+                    </>
+                  )}
+                </button>
+              )}
               <Dialog.Close asChild>
                 <button
                   type="button"
@@ -159,12 +286,23 @@ export function AttachmentPreviewModal({
           </div>
 
           {/* Body */}
-          <div className="flex flex-1 items-center justify-center overflow-auto bg-bg p-4">
-            {kind === "image" && blobUrl && (
+          <div
+            className={`flex flex-1 overflow-auto bg-bg p-4 ${
+              kind === "image" && actualSize
+                ? "items-start justify-start"
+                : "items-center justify-center"
+            }`}
+          >
+            {kind === "image" && imageSrc && (
               <img
-                src={blobUrl}
-                alt={preview?.filename ?? "Attachment"}
-                className="max-h-full max-w-full rounded-md object-contain shadow-lg"
+                src={imageSrc}
+                alt={preview?.filename ?? "Image preview"}
+                onClick={() => setActualSize((v) => !v)}
+                className={
+                  actualSize
+                    ? "max-w-none cursor-zoom-out rounded-md"
+                    : "max-h-full max-w-full cursor-zoom-in rounded-md object-contain"
+                }
               />
             )}
 

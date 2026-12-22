@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import DOMPurify from "dompurify";
 import {
   Archive,
@@ -54,6 +55,8 @@ import {
 import {
   AttachmentPreviewModal,
   isWebviewPreviewable,
+  type InlineImagePreviewData,
+  type PreviewModalData,
 } from "@/components/AttachmentPreviewModal";
 import {
   adaptEmailHtmlForTheme,
@@ -72,7 +75,6 @@ import { useIsDarkTheme } from "@/lib/theme";
 import { useUiStore } from "@/store/uiStore";
 import type {
   AttachmentMeta,
-  AttachmentPreviewData,
   MessageDetail,
 } from "@/types/courier";
 
@@ -145,6 +147,52 @@ function isRichStyledHtml(html: string): boolean {
   );
 }
 
+function deriveInlineImageMeta(img: HTMLImageElement): {
+  filename: string;
+  contentType: string;
+} {
+  const src = img.currentSrc || img.getAttribute("src") || "";
+  let contentType = "image/*";
+  let ext = "png";
+
+  const dataMatch = src.match(/^data:(image\/[a-z0-9.+-]+);/i);
+  if (dataMatch) {
+    contentType = dataMatch[1].toLowerCase();
+    const subtype = contentType.split("/")[1]?.split("+")[0] ?? "png";
+    ext = subtype === "jpeg" ? "jpg" : subtype;
+  } else {
+    try {
+      const url = new URL(src);
+      const seg = url.pathname.split("/").filter(Boolean).pop();
+      if (seg) {
+        const cleanSeg = decodeURIComponent(seg);
+        const dotIdx = cleanSeg.lastIndexOf(".");
+        if (dotIdx > 0 && dotIdx < cleanSeg.length - 1) {
+          const parsedExt = cleanSeg.slice(dotIdx + 1).toLowerCase();
+          if (/^[a-z0-9]{2,5}$/.test(parsedExt)) {
+            ext = parsedExt;
+            contentType = `image/${parsedExt === "jpg" ? "jpeg" : parsedExt}`;
+          }
+          return { filename: cleanSeg, contentType };
+        }
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
+  const alt = (img.getAttribute("alt") ?? "").trim();
+  if (alt && alt !== "[Remote image blocked]" && alt.length <= 80) {
+    const safeAlt = alt.replace(/[/\\:*?"<>|]+/g, "-").trim();
+    if (safeAlt) {
+      const hasExt = /\.[a-z0-9]{2,5}$/i.test(safeAlt);
+      return { filename: hasExt ? safeAlt : `${safeAlt}.${ext}`, contentType };
+    }
+  }
+
+  return { filename: `inline-image.${ext}`, contentType };
+}
+
 /**
  * Renders DOMPurify-sanitized HTML email inside an isolated Shadow DOM root.
  * Avoids WebKitGTK's software-composited iframe scroll jitter (especially with
@@ -156,13 +204,17 @@ function ShadowEmailBody({
   renderDark,
   framedLight,
   readingFontSize,
+  onPreviewInlineImage,
 }: {
   sanitizedHtml: string;
   renderDark: boolean;
   framedLight: boolean;
   readingFontSize: number;
+  onPreviewInlineImage?: (img: InlineImagePreviewData) => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const onPreviewRef = useRef(onPreviewInlineImage);
+  onPreviewRef.current = onPreviewInlineImage;
   const adaptedHtml = useMemo(
     () => adaptEmailHtmlForTheme(sanitizedHtml, renderDark),
     [sanitizedHtml, renderDark],
@@ -207,6 +259,13 @@ function ShadowEmailBody({
     max-width: 100%;
     height: auto;
   }
+  .email-root img[data-courier-previewable="true"] {
+    cursor: zoom-in;
+    transition: opacity 120ms ease;
+  }
+  .email-root img[data-courier-previewable="true"]:hover {
+    opacity: 0.92;
+  }
   .email-root pre, .email-root code {
     font-family: "Geist Mono Variable", "Geist Mono", ui-monospace, monospace;
     font-size: 0.9em;
@@ -222,6 +281,24 @@ function ShadowEmailBody({
   .email-root hr { border: none; border-top: 1px solid ${border}; }
 </style><div class="email-root">${adaptedHtml}</div>`;
 
+    const isPreviewableImage = (img: HTMLImageElement): boolean => {
+      const src = img.getAttribute("src")?.trim();
+      if (!src) return false;
+      if (img.closest("a[href]")) return false;
+      const w = img.naturalWidth || img.clientWidth;
+      const h = img.naturalHeight || img.clientHeight;
+      return w >= 32 && h >= 32;
+    };
+
+    const markIfPreviewable = (img: HTMLImageElement) => {
+      if (isPreviewableImage(img)) {
+        img.setAttribute("data-courier-previewable", "true");
+        if (!img.getAttribute("title")) {
+          img.setAttribute("title", "Click to preview image");
+        }
+      }
+    };
+
     // Ensure all links open externally and images decode asynchronously
     shadow.querySelectorAll("a").forEach((a) => {
       a.setAttribute("target", "_blank");
@@ -230,7 +307,30 @@ function ShadowEmailBody({
     shadow.querySelectorAll("img").forEach((img) => {
       img.setAttribute("decoding", "async");
       img.setAttribute("loading", "lazy");
+      if (img.complete) {
+        markIfPreviewable(img);
+      } else {
+        img.addEventListener("load", () => markIfPreviewable(img), { once: true });
+      }
     });
+
+    const handleShadowClick = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLImageElement)) return;
+      if (!isPreviewableImage(target)) return;
+      const src = target.currentSrc || target.getAttribute("src") || "";
+      if (!src) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const { filename, contentType } = deriveInlineImageMeta(target);
+      onPreviewRef.current?.({
+        kind: "inline-image",
+        filename,
+        contentType,
+        src,
+      });
+    };
+    shadow.addEventListener("click", handleShadowClick);
 
     // Normalize tiny inline body font sizes (e.g. Zoho webmail's hardcoded `10pt` / `13px`)
     // so they respect Courier's Reading Pane Font Size and match replies.
@@ -266,6 +366,10 @@ function ShadowEmailBody({
         }
       });
     }
+
+    return () => {
+      shadow.removeEventListener("click", handleShadowClick);
+    };
   }, [adaptedHtml, renderDark, readingFontSize]);
 
   return (
@@ -379,13 +483,37 @@ export function ThreadView({
   );
   const [forceDarkMap, setForceDarkMap] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [previewData, setPreviewData] = useState<AttachmentPreviewData | null>(
+  const [previewData, setPreviewData] = useState<PreviewModalData | null>(
     null,
   );
   const [previewTarget, setPreviewTarget] = useState<{
     msg: MessageDetail;
     att: AttachmentMeta;
   } | null>(null);
+  const handlePreviewInlineImage = useCallback((img: InlineImagePreviewData) => {
+    setPreviewTarget(null);
+    setPreviewData(img);
+  }, []);
+  const attachmentSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const scrollToAttachments = useCallback(
+    (msgId: string, currentlyExpanded: boolean) => {
+      const scrollNow = () => {
+        attachmentSectionRefs.current[msgId]?.scrollIntoView({
+          behavior: "smooth",
+          block: "end",
+        });
+      };
+      if (!currentlyExpanded) {
+        setExpandedMap((prev) => ({ ...prev, [msgId]: true }));
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(scrollNow);
+        });
+      } else {
+        scrollNow();
+      }
+    },
+    [],
+  );
   const autoMarkedRef = useRef<string | null>(null);
 
   const threadKey = selectedThread
@@ -1143,9 +1271,15 @@ export function ThreadView({
 
                   <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
                     {(msg.hasAttachments || visibleAttachments.length > 0) && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 dark:text-sky-400"
-                        title="This message contains attachments"
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          scrollToAttachments(msg.id, isExpanded);
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-xs font-medium tabular-nums text-sky-600 transition-colors hover:bg-sky-500/25 dark:text-sky-400"
+                        title="Jump to attachments"
+                        aria-label="Jump to attachments"
                       >
                         <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />
                         <span>
@@ -1153,7 +1287,7 @@ export function ThreadView({
                             ? visibleAttachments.length
                             : "Attachment"}
                         </span>
-                      </span>
+                      </button>
                     )}
                     <span
                       className="font-mono text-xs tabular-nums text-fg-muted"
@@ -1292,6 +1426,7 @@ export function ThreadView({
                           renderDark={renderDark}
                           framedLight={framedLight}
                           readingFontSize={settings.readingFontSize}
+                          onPreviewInlineImage={handlePreviewInlineImage}
                         />
                       ) : (
                         <pre
@@ -1307,7 +1442,12 @@ export function ThreadView({
 
                     {/* Attachments */}
                     {visibleAttachments.length > 0 && (
-                      <div className="border-t border-border bg-surface/50 px-4 py-3">
+                      <div
+                        ref={(el) => {
+                          attachmentSectionRefs.current[msg.id] = el;
+                        }}
+                        className="border-t border-border bg-surface/50 px-4 py-3"
+                      >
                         <div className="mb-2 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
                           <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>
@@ -1391,6 +1531,21 @@ export function ThreadView({
         onOpenExternal={() => {
           if (previewTarget) {
             void handleDownloadAttachment(previewTarget.msg, previewTarget.att);
+            return;
+          }
+          if (previewData && "kind" in previewData && previewData.kind === "inline-image") {
+            if (/^https?:\/\//i.test(previewData.src)) {
+              void openUrl(previewData.src).catch(() =>
+                showToast("Could not open image URL", "error"),
+              );
+            } else {
+              const link = document.createElement("a");
+              link.href = previewData.src;
+              link.download = previewData.filename;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+            }
           }
         }}
       />
