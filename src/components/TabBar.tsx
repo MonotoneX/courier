@@ -164,6 +164,14 @@ export function TabBar() {
   };
 
   const handleCloseWindow = async () => {
+    const dirtyCompose = tabs.find(
+      (t) => t.kind === "compose" && t.isDirty,
+    );
+    if (dirtyCompose) {
+      setActiveTab(dirtyCompose.id);
+      requestCloseTab(dirtyCompose.id);
+      return;
+    }
     try {
       await getCurrentWindow().close();
     } catch {
@@ -186,7 +194,14 @@ export function TabBar() {
       </button>
 
       {/* Global Search Bar (left of tabs) */}
-      <div className="relative w-44 shrink-0 sm:w-56 md:w-64 lg:w-72">
+      <div
+        className="relative w-48 shrink-0 sm:w-64 md:w-72 lg:w-80"
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setSearchFocused(false);
+          }
+        }}
+      >
         <div
           className={`flex h-8 items-center gap-1.5 rounded-md border bg-bg px-2 transition-colors ${
             searchFocused
@@ -205,12 +220,12 @@ export function TabBar() {
             value={searchText}
             onChange={(e) => handleSearchChange(e.target.value)}
             onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 if (searchText) {
                   setSearchText("");
                 } else {
+                  setSearchFocused(false);
                   searchInputRef.current?.blur();
                 }
               }
@@ -248,8 +263,7 @@ export function TabBar() {
 
         {/* Floating search operator suggestions when focused */}
         {searchFocused && (
-          <Tooltip.Provider delayDuration={150}>
-            <div className="absolute left-0 top-full z-50 mt-1.5 w-[min(25rem,90vw)] rounded-lg border border-border-strong bg-surface p-2.5 shadow-2xl">
+            <div className="absolute left-0 top-full z-50 mt-1.5 w-[min(25rem,90vw)] rounded-lg border border-border-strong bg-surface p-2.5">
               <div className="mb-1.5 text-xs font-medium text-fg-muted">
                 Search operators
               </div>
@@ -289,7 +303,6 @@ export function TabBar() {
                 ))}
               </div>
             </div>
-          </Tooltip.Provider>
         )}
       </div>
 

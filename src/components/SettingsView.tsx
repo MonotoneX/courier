@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "@/lib/ipc";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   DEFAULT_SETTINGS,
   useAccounts,
@@ -244,8 +245,29 @@ function AccountDetailEditor({
     );
   };
 
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+
   return (
     <div className="rounded-lg border border-border bg-surface p-4 space-y-4">
+      <ConfirmDialog
+        open={confirmRemoveOpen}
+        title={`Remove ${account.email}?`}
+        description="Local cached messages and settings for this account will be deleted from Courier. Your mail on the server will not be affected."
+        confirmLabel="Remove Account"
+        tone="danger"
+        onCancel={() => setConfirmRemoveOpen(false)}
+        onConfirm={() => {
+          setConfirmRemoveOpen(false);
+          deleteAccount.mutate(account.id, {
+            onSuccess: () => showToast("Account removed"),
+            onError: (err) =>
+              showToast(
+                err instanceof Error ? err.message : "Failed to remove account",
+                "error",
+              ),
+          });
+        }}
+      />
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <span
@@ -270,6 +292,11 @@ function AccountDetailEditor({
             onClick={() =>
               triggerSync.mutate(account.id, {
                 onSuccess: () => showToast(`Syncing ${account.email}`),
+                onError: (err) =>
+                  showToast(
+                    err instanceof Error ? err.message : "Sync failed",
+                    "error",
+                  ),
               })
             }
             disabled={triggerSync.isPending}
@@ -280,17 +307,7 @@ function AccountDetailEditor({
           </button>
           <button
             type="button"
-            onClick={() => {
-              if (
-                window.confirm(
-                  `Remove ${account.email} from Courier? Local cached messages for this account will be deleted.`,
-                )
-              ) {
-                deleteAccount.mutate(account.id, {
-                  onSuccess: () => showToast("Account removed"),
-                });
-              }
-            }}
+            onClick={() => setConfirmRemoveOpen(true)}
             className="rounded-md border border-border bg-bg p-1.5 text-fg-muted hover:border-danger/50 hover:text-danger"
             title="Remove Account"
             aria-label={`Remove account ${account.email}`}
@@ -829,7 +846,13 @@ export function SettingsView() {
                   min={0.85}
                   max={1.35}
                   step={0.05}
-                  onValueChange={([v]) =>
+                  onValueChange={([v]) => {
+                    document.documentElement.style.setProperty(
+                      "--ui-scale",
+                      String(Number(v.toFixed(2))),
+                    );
+                  }}
+                  onValueCommit={([v]) =>
                     patchSettings({ uiScale: Number(v.toFixed(2)) })
                   }
                   className="relative flex h-5 w-full touch-none items-center select-none"
@@ -881,7 +904,13 @@ export function SettingsView() {
                     min={13}
                     max={22}
                     step={1}
-                    onValueChange={([v]) => patchSettings({ uiFontSize: v })}
+                    onValueChange={([v]) => {
+                      document.documentElement.style.setProperty(
+                        "--ui-font-size",
+                        `${v}px`,
+                      );
+                    }}
+                    onValueCommit={([v]) => patchSettings({ uiFontSize: v })}
                     className="relative flex h-5 w-full touch-none items-center select-none"
                   >
                     <Slider.Track className="relative h-1 w-full grow rounded-full bg-border-strong">
@@ -908,7 +937,13 @@ export function SettingsView() {
                     min={12}
                     max={24}
                     step={1}
-                    onValueChange={([v]) =>
+                    onValueChange={([v]) => {
+                      document.documentElement.style.setProperty(
+                        "--reading-font-size",
+                        `${v}px`,
+                      );
+                    }}
+                    onValueCommit={([v]) =>
                       patchSettings({ readingFontSize: v })
                     }
                     className="relative flex h-5 w-full touch-none items-center select-none"

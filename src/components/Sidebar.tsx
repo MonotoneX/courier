@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   Archive,
   ChevronDown,
@@ -68,6 +69,7 @@ const UNIFIED_ITEMS = [
   { id: "sent", label: "Sent", role: "sent", starredOnly: false, icon: Send },
   { id: "drafts", label: "Drafts", role: "drafts", starredOnly: false, icon: FileText },
   { id: "archive", label: "Archive", role: "archive", starredOnly: false, icon: Archive },
+  { id: "spam", label: "Spam", role: "spam", starredOnly: false, icon: ShieldAlert },
   { id: "trash", label: "Trash", role: "trash", starredOnly: false, icon: Trash2 },
 ] as const;
 
@@ -132,14 +134,18 @@ export function Sidebar() {
     );
   };
 
+  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<Folder | null>(
+    null,
+  );
+
   const handleDeleteFolder = (folder: Folder) => {
-    if (
-      !window.confirm(
-        `Delete custom folder "${folder.name}" from the server? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    setPendingDeleteFolder(folder);
+  };
+
+  const confirmDeleteFolder = () => {
+    if (!pendingDeleteFolder) return;
+    const folder = pendingDeleteFolder;
+    setPendingDeleteFolder(null);
     deleteFolder.mutate(folder.id, {
       onSuccess: () => showToast(`Deleted folder "${folder.name}"`, "success"),
       onError: (err) =>
@@ -158,7 +164,25 @@ export function Sidebar() {
 
   const [expandedAccounts, setExpandedAccounts] = useState<
     Record<string, boolean>
-  >({});
+  >(() => {
+    try {
+      const saved = window.localStorage.getItem("courier:expandedAccounts");
+      return saved ? (JSON.parse(saved) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "courier:expandedAccounts",
+        JSON.stringify(expandedAccounts),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [expandedAccounts]);
 
   const anyAccountExpanded = accounts.some((a) => expandedAccounts[a.id]);
 
@@ -387,27 +411,38 @@ export function Sidebar() {
               Accounts
             </span>
             {accounts.length > 0 && (
-              <button
-                type="button"
-                onClick={handleToggleAllAccounts}
-                title={
-                  anyAccountExpanded
-                    ? "Collapse all accounts"
-                    : "Expand all accounts"
-                }
-                aria-label={
-                  anyAccountExpanded
-                    ? "Collapse all accounts"
-                    : "Expand all accounts"
-                }
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
-              >
-                {anyAccountExpanded ? (
-                  <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-              </button>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAccountWizardOpen(true)}
+                  title="Add email account"
+                  aria-label="Add email account"
+                  className="flex items-center rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleAllAccounts}
+                  title={
+                    anyAccountExpanded
+                      ? "Collapse all accounts"
+                      : "Expand all accounts"
+                  }
+                  aria-label={
+                    anyAccountExpanded
+                      ? "Collapse all accounts"
+                      : "Expand all accounts"
+                  }
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                >
+                  {anyAccountExpanded ? (
+                    <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             )}
           </div>
 
@@ -660,6 +695,19 @@ export function Sidebar() {
         </div>
       </div>
     </aside>
+    <ConfirmDialog
+      open={pendingDeleteFolder !== null}
+      title={
+        pendingDeleteFolder
+          ? `Delete folder "${pendingDeleteFolder.name}"?`
+          : "Delete folder?"
+      }
+      description="This custom folder will be permanently deleted from the server. This cannot be undone."
+      confirmLabel="Delete Folder"
+      tone="danger"
+      onCancel={() => setPendingDeleteFolder(null)}
+      onConfirm={confirmDeleteFolder}
+    />
     </>
   );
 }

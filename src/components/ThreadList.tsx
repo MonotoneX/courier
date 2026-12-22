@@ -121,15 +121,25 @@ export function ThreadList() {
     offset: 0,
   });
 
+  const [debouncedSearch, setDebouncedSearch] = useState(searchText.trim());
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchText.trim());
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
   const searchQuery = useSearchThreads(
     {
-      query: searchText.trim(),
+      query: debouncedSearch,
       accountId: effectiveAccountId,
+      folderId: selectedFolderId,
       folderRole: selectedFolderRole,
       fuzzy: fuzzySearch,
       limit: 100,
     },
-    isSearching,
+    debouncedSearch.length > 0,
   );
 
   const rawThreads: ThreadSummary[] = isSearching
@@ -479,7 +489,7 @@ export function ThreadList() {
     runBulkUnread,
   ]);
 
-  const hideOnMobile = Boolean(selectedThread) || isMultiSelecting;
+  const hideOnMobile = Boolean(selectedThread);
   const activeFilterAcc = !selectedAccountId
     ? (accounts.find((a) => a.id === unifiedFilterAccountId) ?? null)
     : null;

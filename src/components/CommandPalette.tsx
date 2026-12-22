@@ -1,16 +1,22 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { Command } from "cmdk";
 import {
+  Archive,
+  FileText,
   Inbox,
+  Monitor,
   Moon,
   PenSquare,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Settings,
+  ShieldAlert,
   Sparkles,
   Star,
   Sun,
+  Trash2,
   Users,
   ZoomIn,
   ZoomOut,
@@ -52,10 +58,10 @@ export function CommandPalette() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-[10%] z-50 w-[min(34rem,94vw)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-strong bg-surface shadow-2xl focus:outline-none sm:top-[18%]"
+          className="fixed left-1/2 top-[10%] z-50 w-[min(34rem,94vw)] -translate-x-1/2 overflow-hidden rounded-xl border border-border-strong bg-surface focus:outline-none sm:top-[18%]"
         >
           <Dialog.Title className="sr-only">Command Palette</Dialog.Title>
           <Command className="flex flex-col">
@@ -96,6 +102,11 @@ export function CommandPalette() {
                     runAndClose(() =>
                       triggerSync.mutate(null, {
                         onSuccess: () => showToast("Sync started"),
+                        onError: (err) =>
+                          showToast(
+                            err instanceof Error ? err.message : "Sync failed",
+                            "error",
+                          ),
                       }),
                     )
                   }
@@ -162,6 +173,66 @@ export function CommandPalette() {
                 </Command.Item>
 
                 <Command.Item
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "sent", label: "Sent" }),
+                    )
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <Send className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Sent
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "drafts", label: "Drafts" }),
+                    )
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <FileText className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Drafts
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "archive", label: "Archive" }),
+                    )
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <Archive className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Archive
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "spam", label: "Spam" }),
+                    )
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Spam
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "trash", label: "Trash" }),
+                    )
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Trash
+                </Command.Item>
+
+                <Command.Item
                   onSelect={() => runAndClose(() => setActiveView("contacts"))}
                   className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
                 >
@@ -200,6 +271,19 @@ export function CommandPalette() {
                     <Moon className="h-3.5 w-3.5 text-fg-muted" />
                   )}
                   Toggle Theme ({isDarkTheme ? "Light" : "Dark"})
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() =>
+                    runAndClose(() => {
+                      updateSettings.mutate({ ...settings, theme: "system" });
+                      showToast("Switched to System theme");
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <Monitor className="h-3.5 w-3.5 text-fg-muted" />
+                  Use System Theme
                 </Command.Item>
 
                 <Command.Item

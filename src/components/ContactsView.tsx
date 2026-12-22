@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   ArrowLeft,
   Building2,
@@ -44,7 +45,17 @@ export function ContactsView() {
   const showToast = useUiStore((s) => s.showToast);
 
   const [query, setQuery] = useState("");
-  const { data: contacts = [], isLoading } = useContacts(query.trim() || null);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query.trim());
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const { data: contacts = [], isLoading } = useContacts(debouncedQuery || null);
   const saveContact = useSaveContact();
   const deleteContact = useDeleteContact();
 
@@ -114,6 +125,12 @@ export function ContactsView() {
 
   const handleDelete = () => {
     if (!form.id) return;
+    setConfirmDeleteOpen(true);
+  };
+
+  const confirmDeleteContact = () => {
+    if (!form.id) return;
+    setConfirmDeleteOpen(false);
     deleteContact.mutate(form.id, {
       onSuccess: () => {
         showToast("Contact deleted");
@@ -399,6 +416,15 @@ export function ContactsView() {
           </form>
         )}
       </main>
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title={`Delete ${form.name || form.email || "contact"}?`}
+        description="This contact will be permanently removed from your local address book."
+        confirmLabel="Delete Contact"
+        tone="danger"
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={confirmDeleteContact}
+      />
     </div>
   );
 }

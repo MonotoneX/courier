@@ -454,8 +454,15 @@ export function AccountWizard() {
       showToast("Enter your Proton email and Bridge password", "error");
       return;
     }
-    if (!Number.isFinite(iPort) || iPort <= 0 || !Number.isFinite(sPort) || sPort <= 0) {
-      showToast("Enter valid IMAP and SMTP port numbers", "error");
+    if (
+      !Number.isInteger(iPort) ||
+      iPort < 1 ||
+      iPort > 65535 ||
+      !Number.isInteger(sPort) ||
+      sPort < 1 ||
+      sPort > 65535
+    ) {
+      showToast("Enter valid IMAP and SMTP port numbers (1–65535)", "error");
       return;
     }
     connectImap.mutate(
@@ -506,8 +513,15 @@ export function AccountWizard() {
       showToast("Fill in email, password, IMAP host, and SMTP host", "error");
       return;
     }
-    if (!Number.isFinite(iPort) || iPort <= 0 || !Number.isFinite(sPort) || sPort <= 0) {
-      showToast("Enter valid IMAP and SMTP port numbers", "error");
+    if (
+      !Number.isInteger(iPort) ||
+      iPort < 1 ||
+      iPort > 65535 ||
+      !Number.isInteger(sPort) ||
+      sPort < 1 ||
+      sPort > 65535
+    ) {
+      showToast("Enter valid IMAP and SMTP port numbers (1–65535)", "error");
       return;
     }
     connectImap.mutate(
