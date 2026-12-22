@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import {
+  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -295,6 +296,7 @@ export function useThreads(params: {
       offset: params.offset ?? 0,
     }),
     queryFn: () => api.listThreads(params),
+    placeholderData: keepPreviousData,
     staleTime: 10_000,
   });
 }

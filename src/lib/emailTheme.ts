@@ -523,11 +523,47 @@ export function adaptBorderColor(color: RgbaColor): RgbaColor {
 const COLOR_TOKEN_RE =
   /(#[0-9a-fA-F]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|\b[a-zA-Z]{3,20}\b)/g;
 
+function splitCssDeclarations(declarations: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+
+  for (let i = 0; i < declarations.length; i++) {
+    const ch = declarations[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+    } else if (ch === "(" && !inSingle && !inDouble) {
+      parenDepth += 1;
+      current += ch;
+    } else if (ch === ")" && !inSingle && !inDouble && parenDepth > 0) {
+      parenDepth -= 1;
+      current += ch;
+    } else if (ch === ";" && !inSingle && !inDouble && parenDepth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
 function replaceColorsInValue(
   value: string,
   mapper: (c: RgbaColor) => RgbaColor,
 ): string {
-  return value.replace(COLOR_TOKEN_RE, (token) => {
+  return value.replace(COLOR_TOKEN_RE, (token, _group, offset: number, src: string) => {
+    // Do not corrupt CSS custom property names such as `var(--white)`
+    if (offset >= 2 && src.slice(offset - 2, offset) === "--") {
+      return token;
+    }
     // Avoid parsing CSS keywords like "solid", "dashed", "none", "repeat", "linear", "top", "left"
     const parsed = parseColor(token);
     if (!parsed) return token;
@@ -552,7 +588,7 @@ function transformCssDeclarations(
   declarations: string,
   effectiveBg: RgbaColor,
 ): { css: string; nextBg: RgbaColor } {
-  const parts = declarations.split(";");
+  const parts = splitCssDeclarations(declarations);
   const parsedDecls: Array<{
     raw: string;
     prop: string;
@@ -838,5 +874,8 @@ export function adaptEmailHtmlForTheme(
     }
   }
 
-  return doc.body.innerHTML;
+  const headStyles = Array.from(doc.head.querySelectorAll("style"))
+    .map((el) => el.outerHTML)
+    .join("");
+  return `${headStyles}${doc.body.innerHTML}`;
 }

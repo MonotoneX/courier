@@ -332,6 +332,8 @@ export function ComposerTab({
 
   const scheduleAutoSave = useCallback(() => {
     if (!initializedRef.current) return;
+    // Mark draft as dirty immediately so closing within the 1.5s debounce window prompts/protects edits
+    setDraftSaveState((prev) => (prev === "saved" ? "idle" : prev));
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
     }
@@ -813,6 +815,18 @@ export function ComposerTab({
       showToast("Please specify at least one recipient", "error");
       return null;
     }
+    if (!isDraft) {
+      const allChips = [
+        ...parseRecipientList(resolvedTo),
+        ...parseRecipientList(resolvedCc),
+        ...parseRecipientList(resolvedBcc),
+      ];
+      const invalid = allChips.find((c) => !c.valid);
+      if (invalid) {
+        showToast(`Invalid email address: ${invalid.email}`, "error");
+        return null;
+      }
+    }
     return {
       accountId: resolvedAccountId,
       to: resolvedTo,
@@ -854,6 +868,10 @@ export function ComposerTab({
         showToast("Please select an image file", "error");
         return;
       }
+      if (file.size > 4 * 1024 * 1024) {
+        showToast("Inline image must be under 4 MB", "error");
+        return;
+      }
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = typeof reader.result === "string" ? reader.result : "";
@@ -890,7 +908,14 @@ export function ComposerTab({
       // Flush any previous pending undo send immediately
       if (pendingUndoSend) {
         window.clearTimeout(pendingUndoSend.timerId);
-        void api.sendMail(pendingUndoSend.req).catch(() => {});
+        void api.sendMail(pendingUndoSend.req).catch((err) => {
+          useUiStore
+            .getState()
+            .showToast(
+              err instanceof Error ? err.message : "Failed to send message",
+              "error",
+            );
+        });
       }
 
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -898,14 +923,19 @@ export function ComposerTab({
         const current = useUiStore.getState().pendingUndoSend;
         if (current?.id === id) {
           useUiStore.getState().setPendingUndoSend(null);
-          sendMail.mutate(req, {
-            onSuccess: () => showToast("Message sent", "success"),
-            onError: (err) =>
-              showToast(
-                err instanceof Error ? err.message : "Failed to send message",
-                "error",
-              ),
-          });
+          void api
+            .sendMail(req)
+            .then(() => {
+              useUiStore.getState().showToast("Message sent", "success");
+            })
+            .catch((err) => {
+              useUiStore
+                .getState()
+                .showToast(
+                  err instanceof Error ? err.message : "Failed to send message",
+                  "error",
+                );
+            });
         }
       }, delaySecs * 1000);
 

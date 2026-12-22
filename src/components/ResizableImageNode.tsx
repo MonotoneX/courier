@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 
 const WIDTH_PRESETS: Array<{ label: string; value: string | null }> = [
@@ -15,7 +15,14 @@ export const ResizableImageNode = memo(function ResizableImageNode({
   updateAttributes,
 }: NodeViewProps) {
   const imgRef = useRef<HTMLImageElement>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
   const [draggingWidth, setDraggingWidth] = useState<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+    };
+  }, []);
 
   const src = String(node.attrs.src ?? "");
   const alt = node.attrs.alt ? String(node.attrs.alt) : "";
@@ -59,6 +66,13 @@ export const ResizableImageNode = memo(function ResizableImageNode({
       setDraggingWidth(next);
     };
 
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      cleanupDragRef.current = null;
+    };
+
     const onPointerUp = (upEvent: PointerEvent) => {
       const deltaX = upEvent.clientX - startX;
       const finalWidth = Math.round(
@@ -66,11 +80,11 @@ export const ResizableImageNode = memo(function ResizableImageNode({
       );
       setDraggingWidth(null);
       updateAttributes({ width: `${finalWidth}px` });
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      cleanup();
     };
 
+    cleanupDragRef.current?.();
+    cleanupDragRef.current = cleanup;
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);

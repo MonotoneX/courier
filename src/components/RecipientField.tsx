@@ -72,7 +72,9 @@ export function parseRecipientChip(token: string): RecipientChip {
   const email = parsed.email.trim();
   const name = parsed.name.trim();
   const valid = EMAIL_RE.test(email);
-  const raw = name ? `${name} <${email}>` : email;
+  const formattedName =
+    name && /[,;"]/.test(name) ? `"${name.replace(/"/g, "")}"` : name;
+  const raw = formattedName ? `${formattedName} <${email}>` : email;
   return { raw, name, email, valid };
 }
 
@@ -175,6 +177,16 @@ export function RecipientField({
 
   const clampedIndex =
     suggestions.length > 0 ? highlightedIndex % suggestions.length : 0;
+
+  const blurTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setHighlightedIndex(0);
@@ -464,9 +476,19 @@ export function RecipientField({
               removeChip(chips.length - 1);
             }
           }}
-          onFocus={() => setFocused(true)}
+          onFocus={() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+              blurTimerRef.current = null;
+            }
+            setFocused(true);
+          }}
           onBlur={() => {
-            window.setTimeout(() => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+            }
+            blurTimerRef.current = window.setTimeout(() => {
+              blurTimerRef.current = null;
               setFocused(false);
             }, 120);
             if (draft.trim()) {

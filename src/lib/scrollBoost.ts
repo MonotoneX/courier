@@ -54,6 +54,15 @@ function prefersReducedMotion(): boolean {
 }
 
 export function installWebKitWheelBoost(): () => void {
+  // Only boost discrete mouse-wheel scrolling on Linux/WebKitGTK; macOS and Windows
+  // WebViews already provide native smooth/inertial wheel scrolling.
+  const isLinux =
+    typeof navigator !== "undefined" &&
+    /linux/i.test(`${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`);
+  if (!isLinux) {
+    return () => {};
+  }
+
   const states = new WeakMap<HTMLElement, ScrollAnimState>();
   const activeElements = new Set<HTMLElement>();
 

@@ -70,6 +70,18 @@ export function SignatureEditor({
       const nextMask = getSignatureToolbarMask(ed);
       setToolbarMask((prev) => (prev === nextMask ? prev : nextMask));
     },
+    onBlur: ({ editor: ed }) => {
+      if (updateTimerRef.current !== null) {
+        window.clearTimeout(updateTimerRef.current);
+        updateTimerRef.current = null;
+        const html = ed.getHTML();
+        const next = isRichHtmlEmpty(html) ? "" : html;
+        if (next !== lastEmittedRef.current) {
+          lastEmittedRef.current = next;
+          onChange(next);
+        }
+      }
+    },
     onUpdate: ({ editor: ed }) => {
       const nextMask = getSignatureToolbarMask(ed);
       setToolbarMask((prev) => (prev === nextMask ? prev : nextMask));
@@ -86,13 +98,25 @@ export function SignatureEditor({
     },
   });
 
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
   useEffect(() => {
     return () => {
       if (updateTimerRef.current !== null) {
         window.clearTimeout(updateTimerRef.current);
+        updateTimerRef.current = null;
+        if (editor && !editor.isDestroyed) {
+          const html = editor.getHTML();
+          const next = isRichHtmlEmpty(html) ? "" : html;
+          if (next !== lastEmittedRef.current) {
+            lastEmittedRef.current = next;
+            onChangeRef.current(next);
+          }
+        }
       }
     };
-  }, []);
+  }, [editor]);
 
   // Sync external resets (e.g. clicking Reset or switching accounts)
   useEffect(() => {

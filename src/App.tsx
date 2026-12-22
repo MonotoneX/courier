@@ -60,14 +60,21 @@ function UndoSendBanner() {
     const { req } = pendingUndoSend;
     setPendingUndoSend(null);
     openComposer({
-      mode: "new",
+      mode: req.draftId ? "draft" : "new",
       accountId: req.accountId,
       to: req.to,
       cc: req.cc ?? "",
       bcc: req.bcc ?? "",
       subject: req.subject,
       inReplyTo: req.inReplyTo ?? null,
-      quotedHtml: req.bodyHtml,
+      initialBodyHtml: req.bodyHtml,
+      initialAttachments: req.attachments.map((a) => ({
+        filename: a.filename,
+        contentType: a.contentType,
+        dataBase64: a.dataBase64,
+        sizeBytes: Math.floor((a.dataBase64.length * 3) / 4),
+      })),
+      draftId: req.draftId ?? null,
     });
     showToast("Sending cancelled");
   };
@@ -240,17 +247,18 @@ export function App() {
 
       if (e.ctrlKey && e.key === "Tab") {
         e.preventDefault();
-        store.cycleTab();
+        store.cycleTab(e.shiftKey ? -1 : 1);
         return;
       }
 
+      const currentTab = store.tabs.find((t) => t.id === store.activeTabId);
       if (
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
         e.key.toLowerCase() === "c" &&
         !isEditableTarget(e.target) &&
-        !store.composerState.open &&
+        currentTab?.kind !== "compose" &&
         !store.commandPaletteOpen &&
         !store.accountWizardOpen &&
         !store.pendingCloseTabId

@@ -156,6 +156,7 @@ export function handleTipTapImagePaste(
       tr: { replaceSelectionWith: (node: unknown) => unknown };
     };
     dispatch: (tr: unknown) => void;
+    isDestroyed?: boolean;
   },
   event: ClipboardEvent,
   opts?: { maxBytes?: number; onError?: (msg: string) => void },
@@ -179,6 +180,7 @@ export function handleTipTapImagePaste(
     }
     const reader = new FileReader();
     reader.onload = () => {
+      if (view.isDestroyed) return;
       const dataUrl = typeof reader.result === "string" ? reader.result : "";
       const imageNode = view.state.schema.nodes.image;
       if (dataUrl && imageNode) {

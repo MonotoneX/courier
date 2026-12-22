@@ -382,10 +382,10 @@ export function ThreadList() {
         } else if (e.key === "#" || e.key === "Delete") {
           e.preventDefault();
           runBulkTrash(selectedThreads);
-        } else if (e.key === "s") {
+        } else if (e.key.toLowerCase() === "s") {
           e.preventDefault();
           runBulkStarred(selectedThreads, !allSelectedStarred);
-        } else if (e.key === "u") {
+        } else if (e.key.toLowerCase() === "u") {
           e.preventDefault();
           runBulkUnread(selectedThreads, !anySelectedUnread);
         }
@@ -393,7 +393,7 @@ export function ThreadList() {
         const current = threads[currentIndex];
         if (!current) return;
 
-        if (e.key === "e") {
+        if (e.key.toLowerCase() === "e") {
           e.preventDefault();
           const target = {
             accountId: current.accountId,
@@ -412,7 +412,7 @@ export function ThreadList() {
               ? { accountId: next.accountId, threadId: next.threadId }
               : null,
           );
-        } else if (e.key === "#" || e.key === "Delete") {
+        } else if (e.key === "#" || e.key === "Delete" || e.key === "Backspace") {
           e.preventDefault();
           const target = {
             accountId: current.accountId,
@@ -431,14 +431,14 @@ export function ThreadList() {
               ? { accountId: next.accountId, threadId: next.threadId }
               : null,
           );
-        } else if (e.key === "s") {
+        } else if (e.key.toLowerCase() === "s") {
           e.preventDefault();
           toggleStarred.mutate({
             accountId: current.accountId,
             threadId: current.threadId,
             starred: !current.starred,
           });
-        } else if (e.key === "u") {
+        } else if (e.key.toLowerCase() === "u") {
           e.preventDefault();
           toggleUnread.mutate({
             accountId: current.accountId,
@@ -714,7 +714,7 @@ export function ThreadList() {
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
           if (distFromBottom > 180) return;
 
-          if (threads.length >= localLimit) {
+          if (rawThreads.length >= localLimit) {
             setLocalLimit((prev) => prev + 100);
           } else if (!reachedRemoteEnd && accounts.length > 0) {
             loadMoreMessages.mutate(

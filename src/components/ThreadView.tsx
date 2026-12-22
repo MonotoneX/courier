@@ -360,6 +360,26 @@ function ShadowEmailBody({
 
     const handleShadowClick = (e: Event) => {
       const target = e.target;
+      if (target instanceof Element) {
+        const anchor = target.closest("a[href]");
+        if (anchor) {
+          const href = anchor.getAttribute("href")?.trim();
+          if (href) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (href.toLowerCase().startsWith("mailto:")) {
+              const rawTo = decodeURIComponent(href.slice(7).split("?")[0] ?? "");
+              useUiStore.getState().openComposer({
+                mode: "new",
+                to: rawTo,
+              });
+            } else if (/^https?:\/\//i.test(href)) {
+              void openUrl(href);
+            }
+          }
+          return;
+        }
+      }
       if (!(target instanceof HTMLImageElement)) return;
       if (!isPreviewableImage(target)) return;
       const src = target.currentSrc || target.getAttribute("src") || "";
@@ -566,7 +586,11 @@ export function ThreadView({
 
   // Auto mark-as-read when opening an unread thread
   useEffect(() => {
-    if (!selectedThread || !threadKey || messages.length === 0) return;
+    if (!selectedThread || !threadKey) {
+      autoMarkedRef.current = null;
+      return;
+    }
+    if (messages.length === 0) return;
     if (autoMarkedRef.current === threadKey) return;
     autoMarkedRef.current = threadKey;
 
@@ -1111,7 +1135,7 @@ export function ThreadView({
                 threadId: target.threadId,
                 onCommit: () => archiveThread.mutate(target),
               });
-              setSelectedThread(null);
+              handleCloseThread();
             }}
             title="Archive (e)"
             aria-label="Archive conversation"
@@ -1134,7 +1158,7 @@ export function ThreadView({
                 threadId: target.threadId,
                 onCommit: () => trashThread.mutate(target),
               });
-              setSelectedThread(null);
+              handleCloseThread();
             }}
             title="Trash (#)"
             aria-label="Move conversation to Trash"
@@ -1203,6 +1227,22 @@ export function ThreadView({
           <div className="space-y-3">
             <div className="h-20 animate-pulse rounded-lg border border-border bg-surface" />
             <div className="h-72 animate-pulse rounded-lg border border-border bg-surface" />
+          </div>
+        ) : messagesQuery.error ? (
+          <div className="flex flex-col items-center gap-2 rounded-lg border border-danger/30 bg-danger/5 p-6 text-center text-xs text-fg">
+            <p className="font-medium text-danger">Failed to load conversation</p>
+            <p className="text-fg-muted">
+              {messagesQuery.error instanceof Error
+                ? messagesQuery.error.message
+                : String(messagesQuery.error)}
+            </p>
+            <button
+              type="button"
+              onClick={() => void messagesQuery.refetch()}
+              className="mt-1 rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-fg hover:bg-surface-2"
+            >
+              Retry
+            </button>
           </div>
         ) : messages.length === 0 ? (
           <div className="rounded-lg border border-border bg-surface p-6 text-center text-xs text-fg-muted">

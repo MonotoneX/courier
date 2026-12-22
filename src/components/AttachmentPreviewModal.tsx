@@ -100,10 +100,10 @@ export function AttachmentPreviewModal({
     setActualSize(false);
   }, [preview]);
 
-  const { blobUrl, imageSrc, textContent, kind, isRemoteInline } = useMemo(() => {
+  const { blob, imageSrc, textContent, kind, isRemoteInline } = useMemo(() => {
     if (!preview) {
       return {
-        blobUrl: null,
+        blob: null as Blob | null,
         imageSrc: null,
         textContent: null,
         kind: "other" as const,
@@ -114,7 +114,7 @@ export function AttachmentPreviewModal({
     if (isInlineImagePreview(preview)) {
       const isRemote = /^https?:\/\//i.test(preview.src);
       return {
-        blobUrl: null,
+        blob: null as Blob | null,
         imageSrc: preview.src,
         textContent: null,
         kind: "image" as const,
@@ -123,20 +123,68 @@ export function AttachmentPreviewModal({
     }
 
     const ct = preview.contentType.toLowerCase();
-    const binary = atob(preview.dataBase64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
+    const ext = preview.filename.toLowerCase().split(".").pop() ?? "";
+    const textExts = new Set([
+      "txt",
+      "md",
+      "markdown",
+      "json",
+      "xml",
+      "csv",
+      "log",
+      "yaml",
+      "yml",
+      "toml",
+      "ini",
+      "conf",
+      "cfg",
+      "sh",
+      "bash",
+      "zsh",
+      "py",
+      "rs",
+      "ts",
+      "tsx",
+      "js",
+      "jsx",
+      "css",
+      "html",
+      "htm",
+      "sql",
+      "nix",
+      "go",
+      "c",
+      "h",
+      "cpp",
+      "java",
+    ]);
+
+    let bytes: Uint8Array;
+    try {
+      const binary = atob(preview.dataBase64);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+    } catch {
+      return {
+        blob: null as Blob | null,
+        imageSrc: null,
+        textContent: null,
+        kind: "other" as const,
+        isRemoteInline: false,
+      };
     }
 
     if (
       ct.startsWith("text/") ||
       ct === "application/json" ||
-      ct === "application/xml"
+      ct === "application/xml" ||
+      ((ct === "application/octet-stream" || ct === "") && textExts.has(ext))
     ) {
       const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
       return {
-        blobUrl: null,
+        blob: null as Blob | null,
         imageSrc: null,
         textContent: text,
         kind: "text" as const,
@@ -144,21 +192,22 @@ export function AttachmentPreviewModal({
       };
     }
 
-    const blob = new Blob([bytes], { type: preview.contentType });
-    const url = URL.createObjectURL(blob);
+    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+      type: preview.contentType || "application/octet-stream",
+    });
 
     if (ct.startsWith("image/")) {
       return {
-        blobUrl: url,
-        imageSrc: url,
+        blob,
+        imageSrc: null,
         textContent: null,
         kind: "image" as const,
         isRemoteInline: false,
       };
     }
-    if (ct === "application/pdf") {
+    if (ct === "application/pdf" || ext === "pdf") {
       return {
-        blobUrl: url,
+        blob,
         imageSrc: null,
         textContent: null,
         kind: "pdf" as const,
@@ -167,7 +216,7 @@ export function AttachmentPreviewModal({
     }
     if (ct.startsWith("video/")) {
       return {
-        blobUrl: url,
+        blob,
         imageSrc: null,
         textContent: null,
         kind: "video" as const,
@@ -176,7 +225,7 @@ export function AttachmentPreviewModal({
     }
     if (ct.startsWith("audio/")) {
       return {
-        blobUrl: url,
+        blob,
         imageSrc: null,
         textContent: null,
         kind: "audio" as const,
@@ -184,7 +233,7 @@ export function AttachmentPreviewModal({
       };
     }
     return {
-      blobUrl: url,
+      blob,
       imageSrc: null,
       textContent: null,
       kind: "other" as const,
@@ -192,11 +241,21 @@ export function AttachmentPreviewModal({
     };
   }, [preview]);
 
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
   useEffect(() => {
+    if (!blob) {
+      setBlobUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
     return () => {
-      if (blobUrl) URL.revokeObjectURL(blobUrl);
+      URL.revokeObjectURL(url);
     };
-  }, [blobUrl]);
+  }, [blob]);
+
+  const resolvedImageSrc = imageSrc ?? (kind === "image" ? blobUrl : null);
 
   return (
     <Dialog.Root open={!!preview} onOpenChange={(open) => !open && onClose()}>
@@ -293,9 +352,9 @@ export function AttachmentPreviewModal({
                 : "items-center justify-center"
             }`}
           >
-            {kind === "image" && imageSrc && (
+            {kind === "image" && resolvedImageSrc && (
               <img
-                src={imageSrc}
+                src={resolvedImageSrc}
                 alt={preview?.filename ?? "Image preview"}
                 onClick={() => setActualSize((v) => !v)}
                 className={
@@ -330,6 +389,24 @@ export function AttachmentPreviewModal({
 
             {kind === "audio" && blobUrl && (
               <audio src={blobUrl} controls className="w-full max-w-md" />
+            )}
+
+            {kind === "other" && preview && (
+              <div className="flex flex-col items-center gap-3 text-center text-sm text-fg-muted">
+                <p className="font-medium text-fg">{preview.filename}</p>
+                <p className="text-xs">
+                  Preview is not available for this file type ({preview.contentType || "unknown"}).
+                </p>
+                {onOpenExternal && (
+                  <button
+                    type="button"
+                    onClick={onOpenExternal}
+                    className="rounded-md bg-fg px-3 py-1.5 text-xs font-medium text-bg hover:opacity-90"
+                  >
+                    Open in Default App
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </Dialog.Content>

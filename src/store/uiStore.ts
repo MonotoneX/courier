@@ -213,7 +213,7 @@ interface UiState {
   requestCloseTab: (tabId: string) => void;
   confirmCloseTab: () => void;
   cancelCloseTab: () => void;
-  cycleTab: () => void;
+  cycleTab: (delta?: number) => void;
   selectUnifiedView: (opts: {
     folderRole?: string | null;
     starredOnly?: boolean;
@@ -505,12 +505,13 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   cancelCloseTab: () => set({ pendingCloseTabId: null }),
 
-  cycleTab: () => {
+  cycleTab: (delta = 1) => {
     const state = get();
     const allIds = ["mail", ...state.tabs.map((t) => t.id)];
     if (allIds.length <= 1) return;
     const cur = allIds.indexOf(state.activeTabId);
-    const nextId = allIds[(cur + 1) % allIds.length] ?? "mail";
+    const nextIdx = (cur + delta + allIds.length) % allIds.length;
+    const nextId = allIds[nextIdx] ?? "mail";
     state.setActiveTab(nextId);
   },
 
@@ -643,6 +644,8 @@ export const useUiStore = create<UiState>((set, get) => ({
         starredOnly: newTab.starredOnly,
         unifiedFilterAccountId: newTab.unifiedFilterAccountId,
         selectedThread: newTab.selectedThread,
+        selectedThreads: [],
+        selectionAnchor: null,
         searchText: newTab.searchText,
         activeView: "mail",
         activeTabId: newTab.id,

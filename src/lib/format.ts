@@ -21,10 +21,16 @@ export function formatShortDate(ts: number): string {
     });
   }
 
-  const diffDays = Math.floor(
-    (now.getTime() - date.getTime()) / (1000 * 60 * 60 * 24),
+  const yesterday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - 1,
   );
-  if (diffDays === 1) {
+  if (
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate()
+  ) {
     return "Yesterday";
   }
 
@@ -90,11 +96,15 @@ export function decodeHtmlEntities(input: string): string {
     .replace(/&nbsp;/gi, " ")
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : _;
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : _;
     })
     .replace(/&amp;/gi, "&");
 }
@@ -144,8 +154,30 @@ export function parseEmailAddress(raw: string): ParsedAddress {
 
 export function parseEmailList(raw: string): ParsedAddress[] {
   if (!raw.trim()) return [];
-  return raw
-    .split(/[,;]+/)
+  const parts: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let inAngles = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (ch === "<" && !inQuotes) {
+      inAngles = true;
+      current += ch;
+    } else if (ch === ">" && !inQuotes) {
+      inAngles = false;
+      current += ch;
+    } else if ((ch === "," || ch === ";") && !inQuotes && !inAngles) {
+      if (current.trim()) parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts
     .map((part) => parseEmailAddress(part))
     .filter((item) => item.email.length > 0);
 }
