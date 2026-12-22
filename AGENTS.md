@@ -20,13 +20,13 @@ Courier is a lightweight email client (Tauri v2, Rust, React 19, SQLite). Keep e
 - **Provider contract & cache**: Implement `MailProvider` (`src-tauri/src/providers/mod.rs`) for every mail backend (`Zoho`, `Google`, `Microsoft365`, `ExchangeEws`, `Imap`) and wire it into `build_provider` (`src-tauri/src/sync.rs`). Use `build_http_client` for consistent connect/request timeouts, pass `with_account_id` on OAuth providers so rotated refresh tokens persist back to the keyring, and call `evict_provider` / `evict_all_providers` whenever credentials or accounts change.
 - **Secret storage**: Store OAuth client IDs/secrets, refresh tokens, and passwords exclusively in the OS keyring via `src-tauri/src/secrets.rs` (service `dev.courier.mail`). Keep `courier.db`, `settings.json`, and settings exports credential-free.
 - **Zoho Mail (`src-tauri/src/providers/zoho.rs`)**: Uses Zoho's native REST API (`Zoho-oauthtoken` header), 1-indexed pagination (`start=1`), null-safe deserializers (`de_string_or_null` / `de_opt_string`), and authenticated inline `cid:` image resolution to `data:` URIs.
-- **IMAP (`src-tauri/src/providers/imap.rs`)**: Encodes message `remote_id` as `folder\x1fuid` so folder moves and UID lookups stay unambiguous across mailboxes; `rename_folder` returns `Some(new_remote_id)`.
+- **IMAP (`src-tauri/src/providers/imap.rs`)**: Encodes message `remote_id` as `folder\x1fuid` so folder moves and UID lookups stay unambiguous across mailboxes; `rename_folder` returns `Some(new_remote_id)`. IMAP accounts also run per-account `IDLE` watchers (`spawn_imap_idle_watchers` in `src-tauri/src/sync.rs`) for real-time INBOX push.
 
 ## Database, Drafts & Search
 
 - **SQLite & FTS5 (`src-tauri/src/db.rs`)**: Keep WAL mode enabled and maintain `messages_fts` alongside `messages_fts_vocab` (`fts5vocab`) via SQLite triggers on `messages`.
 - **Fuzzy search & CTE materialization**: Expand fuzzy query terms against `messages_fts_vocab` via `strsim::levenshtein` before FTS5 `MATCH`, and keep `WITH matched AS MATERIALIZED (...)` before `GROUP BY` whenever querying FTS5 auxiliaries (`bm25()`, `snippet()`).
-- **Local drafts sentinel**: Auto-saved local drafts live in `local_drafts` paired with synthetic `messages` rows (`remote_id = "local-draft:{uuid}"`, fallback folder `"local-drafts"`). Handle this sentinel explicitly in thread/message mutations so local drafts stay local.
+- **Local drafts & queues**: Auto-saved local drafts live in `local_drafts` paired with synthetic `messages` rows (`remote_id = "local-draft:{uuid}"`, fallback folder `"local-drafts"`). Handle this sentinel explicitly in thread/message mutations so local drafts stay local. Offline sends (`outbox_queue`), failed remote mutations (`pending_remote_ops`), snoozed threads (`snoozed_threads`), scheduled sends (`scheduled_sends`), and inbox filters (`mail_rules`) are persisted in SQLite and processed by `src-tauri/src/sync.rs`.
 
 ## UI, Rendering & WebKitGTK
 
