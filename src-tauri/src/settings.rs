@@ -49,7 +49,13 @@ impl AppPaths {
 pub fn load_settings(paths: &AppPaths) -> AppSettings {
     let path = paths.settings_path();
     match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!("Failed to parse settings.json, falling back to defaults: {err}");
+                AppSettings::default()
+            }
+        },
         Err(_) => AppSettings::default(),
     }
 }
@@ -57,6 +63,8 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
 pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<()> {
     let path = paths.settings_path();
     let json = serde_json::to_string_pretty(settings)?;
-    fs::write(&path, json).context("failed to write settings.json")?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json).context("failed to write temporary settings.json.tmp")?;
+    fs::rename(&tmp_path, &path).context("failed to atomically replace settings.json")?;
     Ok(())
 }

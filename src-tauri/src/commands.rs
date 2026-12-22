@@ -36,7 +36,14 @@ use crate::secrets::{
 };
 use crate::settings::{AppPaths, save_settings};
 use crate::sync::{build_provider, sync_account, sync_all_accounts};
-use crate::tray::update_tray_unread;
+use crate::tray::{update_tray_mute_label, update_tray_unread};
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUiEvents {
+    pub open_thread: Option<ThreadRef>,
+    pub open_compose: bool,
+}
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -44,6 +51,9 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub sync_status: Mutex<SyncStatus>,
     providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
+    syncing_accounts: Mutex<HashSet<String>>,
+    pending_open_thread: Mutex<Option<ThreadRef>>,
+    pending_compose: AtomicBool,
     exit_allowed: AtomicBool,
     window_focused: AtomicBool,
 }
@@ -62,8 +72,42 @@ impl AppState {
                 unread_total,
             }),
             providers: Mutex::new(HashMap::new()),
+            syncing_accounts: Mutex::new(HashSet::new()),
+            pending_open_thread: Mutex::new(None),
+            pending_compose: AtomicBool::new(false),
             exit_allowed: AtomicBool::new(false),
             window_focused: AtomicBool::new(false),
+        }
+    }
+
+    pub fn try_begin_account_sync(&self, account_id: &str) -> bool {
+        self.syncing_accounts
+            .lock()
+            .unwrap()
+            .insert(account_id.to_string())
+    }
+
+    pub fn end_account_sync(&self, account_id: &str) {
+        self.syncing_accounts.lock().unwrap().remove(account_id);
+    }
+
+    pub fn set_pending_open_thread(&self, account_id: String, thread_id: String) {
+        *self.pending_open_thread.lock().unwrap() = Some(ThreadRef {
+            account_id,
+            thread_id,
+        });
+    }
+
+    pub fn set_pending_compose(&self, pending: bool) {
+        self.pending_compose.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn take_pending_ui_events(&self) -> PendingUiEvents {
+        let open_thread = self.pending_open_thread.lock().unwrap().take();
+        let open_compose = self.pending_compose.swap(false, Ordering::SeqCst);
+        PendingUiEvents {
+            open_thread,
+            open_compose,
         }
     }
 
@@ -114,15 +158,22 @@ pub fn get_settings(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
 }
 
 #[tauri::command]
+pub fn take_pending_ui_events(state: State<'_, Arc<AppState>>) -> PendingUiEvents {
+    state.take_pending_ui_events()
+}
+
+#[tauri::command]
 pub fn update_settings(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> AppResult<AppSettings> {
-    save_settings(&state.paths, &settings)?;
-    *state.settings.lock().unwrap() = settings.clone();
-    let _ = app.emit("settings:updated", settings.clone());
-    Ok(settings)
+    let sanitized = sanitize_imported_settings(settings);
+    save_settings(&state.paths, &sanitized)?;
+    *state.settings.lock().unwrap() = sanitized.clone();
+    update_tray_mute_label(sanitized.notifications_muted);
+    let _ = app.emit("settings:updated", sanitized.clone());
+    Ok(sanitized)
 }
 
 #[tauri::command]
@@ -182,6 +233,7 @@ pub fn import_settings(
     let sanitized = sanitize_imported_settings(bundle.settings);
     save_settings(&state.paths, &sanitized)?;
     *state.settings.lock().unwrap() = sanitized.clone();
+    update_tray_mute_label(sanitized.notifications_muted);
 
     let mut trusted_senders_imported = 0usize;
     for email in &bundle.trusted_senders {
@@ -923,21 +975,26 @@ pub async fn get_thread_messages(
     thread_id: String,
 ) -> AppResult<Vec<MessageDetail>> {
     let mut messages = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let account_opt = state.db.get_account(&account_id)?;
+    let is_zoho = account_opt
+        .as_ref()
+        .is_some_and(|a| a.provider == ProviderKind::Zoho);
     let missing_indices: Vec<usize> = messages
         .iter()
         .enumerate()
         .filter(|(_, m)| {
             !m.remote_id.starts_with("local-draft:")
-                && (m.body_html.is_none()
-                    || m.body_html
-                        .as_deref()
-                        .is_some_and(|h| h.contains("ImageDisplay")))
+                && ((m.body_html.is_none() && m.body_text.is_none())
+                    || (is_zoho
+                        && m.body_html.as_deref().is_some_and(|h| {
+                            h.contains("/mail/ImageDisplay") || h.contains("/zm/ImageDisplay")
+                        })))
         })
         .map(|(i, _)| i)
         .collect();
 
     if !missing_indices.is_empty() {
-        if let Some(account) = state.db.get_account(&account_id)? {
+        if let Some(account) = account_opt {
             if let Ok(provider) = state.provider_for(&account) {
                 let mut join_set = tokio::task::JoinSet::new();
 
@@ -1190,7 +1247,9 @@ pub async fn bulk_thread_action(
                     continue;
                 }
                 for m in msgs {
-                    ops.push(RemoteOp::SetUnread(m.remote_id, unread));
+                    if !m.remote_id.starts_with("local-draft:") {
+                        ops.push(RemoteOp::SetUnread(m.remote_id, unread));
+                    }
                 }
                 succeeded += 1;
             }
@@ -1205,11 +1264,16 @@ pub async fn bulk_thread_action(
                     continue;
                 }
                 for m in msgs {
-                    ops.push(RemoteOp::SetStarred(m.remote_id, starred));
+                    if !m.remote_id.starts_with("local-draft:") {
+                        ops.push(RemoteOp::SetStarred(m.remote_id, starred));
+                    }
                 }
                 succeeded += 1;
             }
             BulkThreadAction::Archive => {
+                if target.thread_id.starts_with("local-draft:") {
+                    continue;
+                }
                 let archive = if let Some(cached) = archive_folders.get(&target.account_id) {
                     cached.clone()
                 } else {
@@ -1237,14 +1301,25 @@ pub async fn bulk_thread_action(
                     continue;
                 }
                 for m in msgs {
-                    ops.push(RemoteOp::Move {
-                        remote_id: m.remote_id,
-                        target_folder_remote_id: archive_folder.remote_id.clone(),
-                    });
+                    if !m.remote_id.starts_with("local-draft:") {
+                        ops.push(RemoteOp::Move {
+                            remote_id: m.remote_id,
+                            target_folder_remote_id: archive_folder.remote_id.clone(),
+                        });
+                    }
                 }
                 succeeded += 1;
             }
             BulkThreadAction::Trash => {
+                if let Some(draft_id) = target.thread_id.strip_prefix("local-draft:") {
+                    if let Err(err) = state.db.delete_local_draft(draft_id) {
+                        last_error = Some(err.to_string());
+                        continue;
+                    }
+                    succeeded += 1;
+                    continue;
+                }
+
                 let trash = if let Some(cached) = trash_folders.get(&target.account_id) {
                     cached.clone()
                 } else {
@@ -1268,10 +1343,14 @@ pub async fn bulk_thread_action(
                         continue;
                     }
                     for m in msgs {
-                        ops.push(RemoteOp::Move {
-                            remote_id: m.remote_id,
-                            target_folder_remote_id: trash_folder.remote_id.clone(),
-                        });
+                        if let Some(draft_id) = m.remote_id.strip_prefix("local-draft:") {
+                            let _ = state.db.delete_local_draft(draft_id);
+                        } else {
+                            ops.push(RemoteOp::Move {
+                                remote_id: m.remote_id,
+                                target_folder_remote_id: trash_folder.remote_id.clone(),
+                            });
+                        }
                     }
                 } else {
                     if let Err(err) = state
@@ -1282,10 +1361,14 @@ pub async fn bulk_thread_action(
                         continue;
                     }
                     for m in msgs {
-                        ops.push(RemoteOp::Delete {
-                            remote_folder_id: m.remote_folder_id,
-                            remote_id: m.remote_id,
-                        });
+                        if let Some(draft_id) = m.remote_id.strip_prefix("local-draft:") {
+                            let _ = state.db.delete_local_draft(draft_id);
+                        } else {
+                            ops.push(RemoteOp::Delete {
+                                remote_folder_id: m.remote_folder_id,
+                                remote_id: m.remote_id,
+                            });
+                        }
                     }
                 }
                 succeeded += 1;
@@ -1304,45 +1387,48 @@ pub async fn bulk_thread_action(
     update_tray_unread(&app, unread_total);
     let _ = app.emit("mail:synced", ());
 
-    // Propagate remote provider changes per account without blocking local UI responsiveness
-    for (account_id, ops) in remote_ops_by_account {
-        if ops.is_empty() {
-            continue;
-        }
-        if let Ok(Some(account)) = state.db.get_account(&account_id) {
-            if let Ok(provider) = state.provider_for(&account) {
-                for op in ops {
-                    let res = match op {
-                        RemoteOp::SetUnread(remote_id, unread) => {
-                            provider.set_unread(&remote_id, unread).await
+    // Propagate remote provider changes in the background so local UI stays instant
+    let st_bg = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        for (account_id, ops) in remote_ops_by_account {
+            if ops.is_empty() {
+                continue;
+            }
+            if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
+                if let Ok(provider) = st_bg.provider_for(&account) {
+                    for op in ops {
+                        let res = match op {
+                            RemoteOp::SetUnread(remote_id, unread) => {
+                                provider.set_unread(&remote_id, unread).await
+                            }
+                            RemoteOp::SetStarred(remote_id, starred) => {
+                                provider.set_starred(&remote_id, starred).await
+                            }
+                            RemoteOp::Move {
+                                remote_id,
+                                target_folder_remote_id,
+                            } => {
+                                provider
+                                    .move_message(&remote_id, &target_folder_remote_id)
+                                    .await
+                            }
+                            RemoteOp::Delete {
+                                remote_folder_id,
+                                remote_id,
+                            } => {
+                                provider
+                                    .delete_message(&remote_folder_id, &remote_id)
+                                    .await
+                            }
+                        };
+                        if let Err(err) = res {
+                            warn!("Bulk remote op {:?} failed: {err}", action);
                         }
-                        RemoteOp::SetStarred(remote_id, starred) => {
-                            provider.set_starred(&remote_id, starred).await
-                        }
-                        RemoteOp::Move {
-                            remote_id,
-                            target_folder_remote_id,
-                        } => {
-                            provider
-                                .move_message(&remote_id, &target_folder_remote_id)
-                                .await
-                        }
-                        RemoteOp::Delete {
-                            remote_folder_id,
-                            remote_id,
-                        } => {
-                            provider
-                                .delete_message(&remote_folder_id, &remote_id)
-                                .await
-                        }
-                    };
-                    if let Err(err) = res {
-                        warn!("Bulk remote op {:?} failed: {err}", action);
                     }
                 }
             }
         }
-    }
+    });
 
     Ok(succeeded)
 }
@@ -1365,20 +1451,18 @@ pub async fn send_mail(
         let _ = state.db.delete_local_draft(draft_id);
     }
 
-    // Auto-add recipients to contacts
-    for addr in req
-        .to
-        .split(',')
-        .chain(req.cc.as_deref().unwrap_or("").split(','))
+    // Auto-add recipients to contacts (respecting quoted display names and `Name <addr>`)
+    for (name, email) in parse_recipient_addresses(&req.to)
+        .into_iter()
+        .chain(parse_recipient_addresses(req.cc.as_deref().unwrap_or("")))
     {
-        let clean = addr.trim();
-        if clean.contains('@') {
+        if email.contains('@') {
             let _ = state.db.upsert_contact(
                 &ContactInput {
                     id: None,
                     account_id: Some(account.id.clone()),
-                    name: String::new(),
-                    email: clean.to_string(),
+                    name,
+                    email,
                     phone: String::new(),
                     company: String::new(),
                     notes: String::new(),
@@ -1409,6 +1493,62 @@ pub async fn send_mail(
     });
 
     Ok(())
+}
+
+fn parse_recipient_addresses(raw: &str) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut in_angles = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            '<' if !in_quotes => {
+                in_angles = true;
+                current.push(ch);
+            }
+            '>' if !in_quotes => {
+                in_angles = false;
+                current.push(ch);
+            }
+            ',' | ';' if !in_quotes && !in_angles => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+
+    parts
+        .into_iter()
+        .filter_map(|token| {
+            if let (Some(lt), Some(gt)) = (token.rfind('<'), token.rfind('>')) {
+                if lt < gt {
+                    let email = token[lt + 1..gt].trim().to_string();
+                    let name = token[..lt].trim().trim_matches('"').trim().to_string();
+                    if email.contains('@') {
+                        return Some((name, email));
+                    }
+                }
+            }
+            let email = token.trim().trim_matches('<').trim_matches('>').to_string();
+            if email.contains('@') {
+                Some((String::new(), email))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 const MAX_LOCAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;

@@ -178,6 +178,8 @@ pub struct OutboundAttachmentInput {
 pub struct SearchQuery {
     pub query: String,
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
     pub folder_role: Option<String>,
     pub fuzzy: bool,
     pub limit: Option<i64>,

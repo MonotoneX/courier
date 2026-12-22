@@ -12,7 +12,9 @@ use crate::db::{UpsertFolder, UpsertMessage};
 use crate::models::{
     Account, ContactInput, EwsProviderConfig, ImapProviderConfig, ProviderKind, SyncStatus,
 };
-use crate::notifications::{MailNotificationPayload, send_mail_notification};
+use crate::notifications::{
+    MailNotificationPayload, send_batch_mail_notification, send_mail_notification,
+};
 use crate::providers::{MailProvider, RemoteMessageSummary};
 use crate::providers::ews::EwsProvider;
 use crate::providers::google::GoogleProvider;
@@ -143,7 +145,25 @@ fn select_messages_for_sync(
     }
 }
 
+struct AccountSyncGuard {
+    state: Arc<AppState>,
+    account_id: String,
+}
+
+impl Drop for AccountSyncGuard {
+    fn drop(&mut self) {
+        self.state.end_account_sync(&self.account_id);
+    }
+}
+
 pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<usize> {
+    if !state.try_begin_account_sync(&account.id) {
+        return Ok(0);
+    }
+    let _guard = AccountSyncGuard {
+        state: state.clone(),
+        account_id: account.id.clone(),
+    };
     let provider = state.provider_for(account)?;
     let is_initial_sync = account.last_synced_at.is_none();
 
@@ -193,6 +213,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         account.notifications_enabled && !state.settings.lock().unwrap().notifications_muted;
 
     let mut total_new_for_account: usize = 0;
+    let mut pending_notifications: Vec<MailNotificationPayload> = Vec::new();
 
     for (local_folder_id, remote_folder_id, role) in folder_map {
         // On initial sync, backfill up to 300 inbox / 100 other messages within sync window.
@@ -284,7 +305,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                     );
                 }
 
-                // Fire actionable D-Bus notification for newly arrived unread inbox mail (not on first sync
+                // Queue actionable notification for newly arrived unread inbox mail (not on first sync
                 // and not when the main Courier window is already open and focused).
                 if is_new
                     && !is_initial_sync
@@ -292,23 +313,20 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                     && role == "inbox"
                     && notifications_allowed
                     && !is_main_window_focused(app, state)
+                    && !state.db.is_message_notified(&local_msg_id).unwrap_or(false)
                 {
                     let _ = state.db.mark_message_notified(&local_msg_id);
-                    send_mail_notification(
-                        app.clone(),
-                        state.db.clone(),
-                        MailNotificationPayload {
-                            account_id: account.id.clone(),
-                            thread_id: msg.thread_id.clone(),
-                            sender: if msg.from_name.is_empty() {
-                                msg.from_email.clone()
-                            } else {
-                                msg.from_name.clone()
-                            },
-                            subject: msg.subject.clone(),
-                            snippet: msg.snippet.clone(),
+                    pending_notifications.push(MailNotificationPayload {
+                        account_id: account.id.clone(),
+                        thread_id: msg.thread_id.clone(),
+                        sender: if msg.from_name.is_empty() {
+                            msg.from_email.clone()
+                        } else {
+                            msg.from_name.clone()
                         },
-                    );
+                        subject: msg.subject.clone(),
+                        snippet: msg.snippet.clone(),
+                    });
                 }
             }
 
@@ -357,6 +375,19 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             let unread_total = state.db.total_unread_inbox().unwrap_or(0);
             update_tray_unread(app, unread_total);
             let _ = app.emit("mail:synced", ());
+        }
+    }
+
+    if pending_notifications.len() > 3 {
+        let label = if account.display_name.is_empty() {
+            account.email.clone()
+        } else {
+            account.display_name.clone()
+        };
+        send_batch_mail_notification(app.clone(), pending_notifications.len(), label);
+    } else {
+        for payload in pending_notifications {
+            send_mail_notification(app.clone(), state.clone(), payload);
         }
     }
 
@@ -499,6 +530,13 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
         if account.last_synced_at.is_none() {
             continue;
         }
+        if !state.try_begin_account_sync(&account.id) {
+            continue;
+        }
+        let _account_guard = AccountSyncGuard {
+            state: state.clone(),
+            account_id: account.id.clone(),
+        };
         let Ok(Some(inbox)) = state.db.find_folder_by_role(&account.id, "inbox") else {
             continue;
         };
@@ -516,6 +554,7 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
 
         let notifications_allowed = account.notifications_enabled && !notifications_muted;
         let mut new_for_account = 0usize;
+        let mut pending_notifs: Vec<MailNotificationPayload> = Vec::new();
 
         for msg in messages {
             let Ok((local_msg_id, is_new)) = state.db.upsert_message(&UpsertMessage {
@@ -547,24 +586,34 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
                 if msg.unread
                     && notifications_allowed
                     && !is_main_window_focused(&app, &state)
+                    && !state.db.is_message_notified(&local_msg_id).unwrap_or(false)
                 {
                     let _ = state.db.mark_message_notified(&local_msg_id);
-                    send_mail_notification(
-                        app.clone(),
-                        state.db.clone(),
-                        MailNotificationPayload {
-                            account_id: account.id.clone(),
-                            thread_id: msg.thread_id.clone(),
-                            sender: if msg.from_name.is_empty() {
-                                msg.from_email.clone()
-                            } else {
-                                msg.from_name.clone()
-                            },
-                            subject: msg.subject.clone(),
-                            snippet: msg.snippet.clone(),
+                    pending_notifs.push(MailNotificationPayload {
+                        account_id: account.id.clone(),
+                        thread_id: msg.thread_id.clone(),
+                        sender: if msg.from_name.is_empty() {
+                            msg.from_email.clone()
+                        } else {
+                            msg.from_name.clone()
                         },
-                    );
+                        subject: msg.subject.clone(),
+                        snippet: msg.snippet.clone(),
+                    });
                 }
+            }
+        }
+
+        if pending_notifs.len() > 3 {
+            let label = if account.display_name.is_empty() {
+                account.email.clone()
+            } else {
+                account.display_name.clone()
+            };
+            send_batch_mail_notification(app.clone(), pending_notifs.len(), label);
+        } else {
+            for payload in pending_notifs {
+                send_mail_notification(app.clone(), state.clone(), payload);
             }
         }
 

@@ -130,9 +130,15 @@ export interface SendMailRequest {
 export interface SearchQuery {
   query: string;
   accountId?: string | null;
+  folderId?: string | null;
   folderRole?: string | null;
   fuzzy: boolean;
   limit?: number | null;
+}
+
+export interface PendingUiEvents {
+  openThread: { accountId: string; threadId: string } | null;
+  openCompose: boolean;
 }
 
 export interface ProviderCredentialsInput {

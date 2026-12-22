@@ -16,6 +16,7 @@ import type {
   LocalDraftRecord,
   MessageDetail,
   MicrosoftConnectRequest,
+  PendingUiEvents,
   ProviderCredentialsInput,
   ProviderCredentialsStatus,
   SearchQuery,
@@ -166,4 +167,7 @@ export const api = {
     invoke<void>("add_trusted_sender", { email }),
   removeTrustedSender: (email: string) =>
     invoke<void>("remove_trusted_sender", { email }),
+
+  // Pending cold-start UI events (tray Compose / notification click)
+  takePendingUiEvents: () => invoke<PendingUiEvents>("take_pending_ui_events"),
 };

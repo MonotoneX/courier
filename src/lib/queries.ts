@@ -723,6 +723,21 @@ export function useTauriSyncEvents() {
         });
         if (active) unlisteners.push(u5);
         else u5();
+
+        // Drain any UI events queued while the WebView was cold-starting
+        if (active) {
+          const pending = await api.takePendingUiEvents().catch(() => null);
+          if (pending && active) {
+            const store = useUiStore.getState();
+            if (pending.openThread) {
+              store.setActiveView("mail");
+              store.setSelectedThread(pending.openThread);
+            }
+            if (pending.openCompose) {
+              store.openComposer({ mode: "new" });
+            }
+          }
+        }
       } catch {
         // Running outside Tauri runtime (e.g. vite dev in browser)
       }

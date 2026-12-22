@@ -1,17 +1,34 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use tracing::warn;
 
 use crate::commands::AppState;
 use crate::settings::save_settings;
 
 pub const TRAY_ID: &str = "courier-tray";
+
+static MUTE_MENU_ITEM: OnceLock<Mutex<Option<MenuItem<Wry>>>> = OnceLock::new();
+
+pub fn update_tray_mute_label(muted: bool) {
+    if let Some(cell) = MUTE_MENU_ITEM.get() {
+        if let Ok(guard) = cell.lock() {
+            if let Some(item) = guard.as_ref() {
+                let label = if muted {
+                    "Unmute Notifications"
+                } else {
+                    "Mute Notifications"
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+}
 
 static TRAY_ICON_NORMAL: &[u8] = include_bytes!("../icons/tray.png");
 static TRAY_ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.png");
@@ -136,6 +153,7 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
         "Mute Notifications"
     };
     let mute_item = MenuItem::with_id(app, "mute", mute_label, true, None::<&str>)?;
+    let _ = MUTE_MENU_ITEM.set(Mutex::new(Some(mute_item.clone())));
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Courier", true, None::<&str>)?;
 
@@ -174,8 +192,14 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
                 let _ = show_or_create_main_window(app);
             }
             "compose" => {
+                let was_closed = app.get_webview_window("main").is_none();
+                if was_closed {
+                    state_for_menu.set_pending_compose(true);
+                }
                 let _ = show_or_create_main_window(app);
-                let _ = app.emit("ui:compose", ());
+                if !was_closed {
+                    let _ = app.emit("ui:compose", ());
+                }
             }
             "sync" => {
                 let app_clone = app.clone();
@@ -185,10 +209,14 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
                 });
             }
             "mute" => {
-                let mut guard = state_for_menu.settings.lock().unwrap();
-                guard.notifications_muted = !guard.notifications_muted;
-                let _ = save_settings(&state_for_menu.paths, &guard);
-                let _ = app.emit("settings:updated", guard.clone());
+                let updated = {
+                    let mut guard = state_for_menu.settings.lock().unwrap();
+                    guard.notifications_muted = !guard.notifications_muted;
+                    let _ = save_settings(&state_for_menu.paths, &guard);
+                    guard.clone()
+                };
+                update_tray_mute_label(updated.notifications_muted);
+                let _ = app.emit("settings:updated", updated);
             }
             "quit" => {
                 state_for_menu.allow_exit();

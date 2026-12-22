@@ -92,6 +92,7 @@ pub fn run(start_minimized: bool) {
             commands::list_trusted_senders,
             commands::add_trusted_sender,
             commands::remove_trusted_sender,
+            commands::take_pending_ui_events,
         ])
         .setup(move |app| {
             if let Err(err) = setup_tray(app.handle(), state_for_setup.clone()) {
@@ -113,12 +114,26 @@ pub fn run(start_minimized: bool) {
         .build(tauri::generate_context!())
         .expect("error while building Courier");
 
-    app.run(move |_app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event {
-            let close_to_tray = state_for_run.settings.lock().unwrap().close_to_tray;
-            if close_to_tray && !state_for_run.is_exit_allowed() {
-                // Keep Rust background sync & tray alive when main WebView is destroyed
-                api.prevent_exit();
+    app.run(move |app_handle, event| {
+        match event {
+            RunEvent::ExitRequested { api, .. } => {
+                let close_to_tray = state_for_run.settings.lock().unwrap().close_to_tray;
+                if close_to_tray && !state_for_run.is_exit_allowed() {
+                    // Keep Rust background sync & tray alive when main WebView is destroyed
+                    api.prevent_exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    let _ = show_or_create_main_window(app_handle);
+                }
+            }
+            _ => {
+                let _ = app_handle;
             }
         }
     });

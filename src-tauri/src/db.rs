@@ -742,10 +742,14 @@ impl Database {
         offset: i64,
     ) -> Result<Vec<ThreadSummary>> {
         let conn = self.conn.lock().unwrap();
-        let group_expr = if threaded {
-            "account_id, thread_id"
+        let (partition_expr, group_expr, join_cond) = if threaded {
+            (
+                "m.account_id, m.thread_id",
+                "account_id, thread_id",
+                "l.account_id = agg.account_id AND l.thread_id = agg.thread_id",
+            )
         } else {
-            "id"
+            ("m.id", "id", "l.id = agg.id")
         };
         let sql = format!(
             r#"
@@ -754,7 +758,11 @@ impl Database {
                     m.*,
                     a.email AS account_email,
                     a.color AS account_color,
-                    f.role AS folder_role
+                    f.role AS folder_role,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY {partition_expr}
+                        ORDER BY m.received_at DESC, m.id DESC
+                    ) AS rn
                 FROM messages m
                 JOIN accounts a ON a.id = m.account_id
                 JOIN folders f ON f.id = m.folder_id
@@ -763,17 +771,9 @@ impl Database {
                   AND (?3 IS NULL OR f.role = ?3)
                   AND (?4 = 0 OR m.starred = 1)
             ),
-            grouped AS (
+            agg AS (
                 SELECT
-                    thread_id,
-                    account_id,
-                    account_email,
-                    account_color,
-                    folder_id,
-                    subject,
-                    snippet,
-                    from_name,
-                    from_email,
+                    {group_expr},
                     MAX(received_at) AS last_message_at,
                     COUNT(*) AS message_count,
                     MAX(unread) AS unread,
@@ -783,11 +783,13 @@ impl Database {
                 GROUP BY {group_expr}
             )
             SELECT
-                thread_id, account_id, account_email, account_color, folder_id,
-                subject, snippet, from_name, from_email, last_message_at,
-                message_count, unread, starred, has_attachments
-            FROM grouped
-            ORDER BY last_message_at DESC
+                l.thread_id, l.account_id, l.account_email, l.account_color, l.folder_id,
+                l.subject, l.snippet, l.from_name, l.from_email,
+                agg.last_message_at, agg.message_count, agg.unread, agg.starred, agg.has_attachments
+            FROM filtered l
+            JOIN agg ON {join_cond}
+            WHERE l.rn = 1
+            ORDER BY agg.last_message_at DESC
             LIMIT ?5 OFFSET ?6
             "#
         );
@@ -963,6 +965,19 @@ impl Database {
         Ok(())
     }
 
+    pub fn is_message_notified(&self, message_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let notified: i64 = conn
+            .query_row(
+                "SELECT notified FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(notified != 0)
+    }
+
     /// Returns `(local_id, remote_folder_id, remote_id)` for recent messages missing a cached body.
     pub fn list_uncached_inbox_messages(
         &self,
@@ -977,6 +992,7 @@ impl Database {
             JOIN folders f ON f.id = m.folder_id
             WHERE m.account_id = ?1
               AND m.body_html IS NULL
+              AND m.body_text IS NULL
               AND f.role IN ('inbox', 'sent')
             ORDER BY m.received_at DESC
             LIMIT ?2
@@ -1004,9 +1020,20 @@ impl Database {
         let mut where_clauses = vec!["1 = 1".to_string()];
         let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
+        let escape_like = |s: &str| {
+            s.to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        };
+
         if let Some(acc) = &req.account_id {
             sql_params.push(acc.clone().into());
             where_clauses.push(format!("m.account_id = ?{}", sql_params.len()));
+        }
+        if let Some(fid) = &req.folder_id {
+            sql_params.push(fid.clone().into());
+            where_clauses.push(format!("m.folder_id = ?{}", sql_params.len()));
         }
         if let Some(role) = req.folder_role.as_ref().or(parsed.in_folder.as_ref()) {
             sql_params.push(role.to_lowercase().into());
@@ -1025,27 +1052,30 @@ impl Database {
             where_clauses.push("m.has_attachments = 1".to_string());
         }
         if let Some(from_q) = &parsed.from {
-            sql_params.push(format!("%{}%", from_q.to_lowercase()).into());
+            sql_params.push(format!("%{}%", escape_like(from_q)).into());
             where_clauses.push(format!(
-                "(LOWER(m.from_email) LIKE ?{idx} OR LOWER(m.from_name) LIKE ?{idx})",
+                "(LOWER(m.from_email) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.from_name) LIKE ?{idx} ESCAPE '\\')",
                 idx = sql_params.len()
             ));
         }
         if let Some(to_q) = &parsed.to {
-            sql_params.push(format!("%{}%", to_q.to_lowercase()).into());
+            sql_params.push(format!("%{}%", escape_like(to_q)).into());
             where_clauses.push(format!(
-                "(LOWER(m.to_addrs) LIKE ?{idx} OR LOWER(m.cc_addrs) LIKE ?{idx})",
+                "(LOWER(m.to_addrs) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.cc_addrs) LIKE ?{idx} ESCAPE '\\')",
                 idx = sql_params.len()
             ));
         }
         if let Some(subj_q) = &parsed.subject {
-            sql_params.push(format!("%{}%", subj_q.to_lowercase()).into());
-            where_clauses.push(format!("LOWER(m.subject) LIKE ?{}", sql_params.len()));
+            sql_params.push(format!("%{}%", escape_like(subj_q)).into());
+            where_clauses.push(format!(
+                "LOWER(m.subject) LIKE ?{} ESCAPE '\\'",
+                sql_params.len()
+            ));
         }
         if let Some(file_q) = &parsed.filename {
-            sql_params.push(format!("%{}%", file_q.to_lowercase()).into());
+            sql_params.push(format!("%{}%", escape_like(file_q)).into());
             where_clauses.push(format!(
-                "EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id AND LOWER(att.filename) LIKE ?{})",
+                "EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id AND LOWER(att.filename) LIKE ?{} ESCAPE '\\')",
                 sql_params.len()
             ));
         }
@@ -1067,10 +1097,10 @@ impl Database {
                     "JOIN messages_fts ON messages_fts.rowid = m.rowid",
                     "snippet(messages_fts, 4, '<mark>', '</mark>', '…', 18)",
                     "bm25(messages_fts)",
-                    "MIN(fts_rank) ASC, last_message_at DESC",
+                    "agg.best_rank ASC, agg.last_message_at DESC",
                 )
             } else {
-                ("", "NULL", "0.0", "last_message_at DESC")
+                ("", "NULL", "0.0", "agg.last_message_at DESC")
             };
 
         sql_params.push(limit.into());
@@ -1080,6 +1110,7 @@ impl Database {
             r#"
             WITH matched AS MATERIALIZED (
                 SELECT
+                    m.id,
                     m.thread_id,
                     m.account_id,
                     a.email AS account_email,
@@ -1100,25 +1131,49 @@ impl Database {
                 JOIN accounts a ON a.id = m.account_id
                 JOIN folders f ON f.id = m.folder_id
                 WHERE {where_sql}
+            ),
+            ranked AS (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY account_id, thread_id
+                        ORDER BY received_at DESC, id DESC
+                    ) AS rn
+                FROM matched
+            ),
+            agg AS (
+                SELECT
+                    account_id,
+                    thread_id,
+                    MAX(received_at) AS last_message_at,
+                    COUNT(*) AS message_count,
+                    MAX(unread) AS unread,
+                    MAX(starred) AS starred,
+                    MAX(has_attachments) AS has_attachments,
+                    MAX(highlight) AS highlight,
+                    MIN(fts_rank) AS best_rank
+                FROM matched
+                GROUP BY account_id, thread_id
             )
             SELECT
-                thread_id,
-                account_id,
-                account_email,
-                account_color,
-                folder_id,
-                subject,
-                snippet,
-                from_name,
-                from_email,
-                MAX(received_at) AS last_message_at,
-                COUNT(*) AS message_count,
-                MAX(unread) AS unread,
-                MAX(starred) AS starred,
-                MAX(has_attachments) AS has_attachments,
-                MAX(highlight) AS highlight
-            FROM matched
-            GROUP BY account_id, thread_id
+                l.thread_id,
+                l.account_id,
+                l.account_email,
+                l.account_color,
+                l.folder_id,
+                l.subject,
+                l.snippet,
+                l.from_name,
+                l.from_email,
+                agg.last_message_at,
+                agg.message_count,
+                agg.unread,
+                agg.starred,
+                agg.has_attachments,
+                agg.highlight
+            FROM ranked l
+            JOIN agg ON l.account_id = agg.account_id AND l.thread_id = agg.thread_id
+            WHERE l.rn = 1
             ORDER BY {order_expr}
             LIMIT ?{limit_idx}
             "#,
@@ -1331,39 +1386,66 @@ impl Database {
             .chars()
             .take(180)
             .collect();
-        let subject = if input.subject.trim().is_empty() {
-            "(No subject)".to_string()
+        let subject = input.subject.clone();
+        let attachments_json = serde_json::to_string(&input.attachments)?;
+        let from_name = if account.display_name.is_empty() {
+            "Draft".to_string()
         } else {
-            input.subject.clone()
+            account.display_name.clone()
         };
 
-        self.upsert_message(&UpsertMessage {
-            account_id: input.account_id.clone(),
-            folder_id: drafts_folder.id,
-            remote_id: remote_id.clone(),
-            remote_folder_id: drafts_folder.remote_id,
-            thread_id: remote_id,
-            subject: subject.clone(),
-            from_name: if account.display_name.is_empty() {
-                "Draft".to_string()
-            } else {
-                account.display_name.clone()
-            },
-            from_email: account.email.clone(),
-            to_addrs: input.to.clone(),
-            cc_addrs: cc.clone(),
-            received_at: now,
-            unread: false,
-            starred: false,
-            has_attachments: !input.attachments.is_empty(),
-            snippet,
-            body_html: Some(input.body_html.clone()),
-            body_text: Some(body_text.clone()),
-        })?;
-
-        let attachments_json = serde_json::to_string(&input.attachments)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                params![input.account_id, remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let msg_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        tx.execute(
+            r#"
+            INSERT INTO messages (
+                id, account_id, folder_id, remote_id, remote_folder_id, thread_id,
+                subject, from_name, from_email, to_addrs, cc_addrs,
+                received_at, unread, starred, has_attachments, snippet, body_html, body_text
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?14, ?15, ?16)
+            ON CONFLICT(account_id, remote_id) DO UPDATE SET
+                folder_id = excluded.folder_id,
+                remote_folder_id = excluded.remote_folder_id,
+                subject = excluded.subject,
+                from_name = excluded.from_name,
+                from_email = excluded.from_email,
+                to_addrs = excluded.to_addrs,
+                cc_addrs = excluded.cc_addrs,
+                received_at = excluded.received_at,
+                has_attachments = excluded.has_attachments,
+                snippet = excluded.snippet,
+                body_html = excluded.body_html,
+                body_text = excluded.body_text
+            "#,
+            params![
+                msg_id,
+                input.account_id,
+                drafts_folder.id,
+                remote_id,
+                drafts_folder.remote_id,
+                remote_id,
+                subject,
+                from_name,
+                account.email,
+                input.to,
+                cc,
+                now,
+                !input.attachments.is_empty() as i64,
+                snippet,
+                input.body_html,
+                body_text,
+            ],
+        )?;
+        tx.execute(
             r#"
             INSERT INTO local_drafts (id, account_id, bcc_addrs, in_reply_to, attachments_json, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1383,6 +1465,7 @@ impl Database {
                 now,
             ],
         )?;
+        tx.commit()?;
 
         Ok(LocalDraftRecord {
             draft_id,
@@ -1726,6 +1809,7 @@ mod tests {
             .search_threads(&SearchQuery {
                 query: "from:vercel has:attachment is:unread receipt".into(),
                 account_id: None,
+                folder_id: None,
                 folder_role: None,
                 fuzzy: false,
                 limit: Some(20),
@@ -1739,6 +1823,7 @@ mod tests {
             .search_threads(&SearchQuery {
                 query: "reciept".into(),
                 account_id: None,
+                folder_id: None,
                 folder_role: None,
                 fuzzy: false,
                 limit: Some(20),
@@ -1751,6 +1836,7 @@ mod tests {
             .search_threads(&SearchQuery {
                 query: "reciept".into(),
                 account_id: None,
+                folder_id: None,
                 folder_role: None,
                 fuzzy: true,
                 limit: Some(20),
