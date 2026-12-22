@@ -127,6 +127,16 @@ export interface SendMailRequest {
   draftId?: string | null;
 }
 
+export interface OutboxItem {
+  id: string;
+  accountId: string;
+  to: string;
+  subject: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: number;
+}
+
 export interface SearchQuery {
   query: string;
   accountId?: string | null;

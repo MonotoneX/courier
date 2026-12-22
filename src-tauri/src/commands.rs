@@ -18,7 +18,8 @@ use crate::models::{
     Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
     ContactInput, EwsConnectRequest, ExportedAccountSettings, Folder, GoogleConnectRequest,
     ImapConnectRequest, LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MessageDetail,
-    MicrosoftConnectRequest, ProviderCredentialsInput, ProviderCredentialsStatus, ProviderKind,
+    MicrosoftConnectRequest, OutboxItem, ProviderCredentialsInput, ProviderCredentialsStatus,
+    ProviderKind,
     SearchQuery, SendMailRequest, SettingsExportBundle, SettingsImportResult, SyncStatus,
     ThreadRef, ThreadSummary, ZohoConnectRequest,
 };
@@ -1162,6 +1163,13 @@ pub async fn move_thread(
                         if let Err(err) = provider.move_message(&m.remote_id, &dest_remote_id).await
                         {
                             warn!("Remote move_thread failed for {}: {err}", m.remote_id);
+                            let _ = st_bg.db.enqueue_remote_op(
+                                &account_id,
+                                "move",
+                                &m.remote_id,
+                                &dest_remote_id,
+                                false,
+                            );
                         }
                     }
                 }
@@ -1565,19 +1573,19 @@ pub async fn bulk_thread_action(
             if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
                 if let Ok(provider) = st_bg.provider_for(&account) {
                     for op in ops {
-                        let res = match op {
+                        let res = match &op {
                             RemoteOp::SetUnread(remote_id, unread) => {
-                                provider.set_unread(&remote_id, unread).await
+                                provider.set_unread(remote_id, *unread).await
                             }
                             RemoteOp::SetStarred(remote_id, starred) => {
-                                provider.set_starred(&remote_id, starred).await
+                                provider.set_starred(remote_id, *starred).await
                             }
                             RemoteOp::Move {
                                 remote_id,
                                 target_folder_remote_id,
                             } => {
                                 provider
-                                    .move_message(&remote_id, &target_folder_remote_id)
+                                    .move_message(remote_id, target_folder_remote_id)
                                     .await
                             }
                             RemoteOp::Delete {
@@ -1585,12 +1593,56 @@ pub async fn bulk_thread_action(
                                 remote_id,
                             } => {
                                 provider
-                                    .delete_message(&remote_folder_id, &remote_id)
+                                    .delete_message(remote_folder_id, remote_id)
                                     .await
                             }
                         };
                         if let Err(err) = res {
                             warn!("Bulk remote op {:?} failed: {err}", action);
+                            match op {
+                                RemoteOp::SetUnread(remote_id, unread) => {
+                                    let _ = st_bg.db.enqueue_remote_op(
+                                        &account_id,
+                                        "set_unread",
+                                        &remote_id,
+                                        "",
+                                        unread,
+                                    );
+                                }
+                                RemoteOp::SetStarred(remote_id, starred) => {
+                                    let _ = st_bg.db.enqueue_remote_op(
+                                        &account_id,
+                                        "set_starred",
+                                        &remote_id,
+                                        "",
+                                        starred,
+                                    );
+                                }
+                                RemoteOp::Move {
+                                    remote_id,
+                                    target_folder_remote_id,
+                                } => {
+                                    let _ = st_bg.db.enqueue_remote_op(
+                                        &account_id,
+                                        "move",
+                                        &remote_id,
+                                        &target_folder_remote_id,
+                                        false,
+                                    );
+                                }
+                                RemoteOp::Delete {
+                                    remote_folder_id,
+                                    remote_id,
+                                } => {
+                                    let _ = st_bg.db.enqueue_remote_op(
+                                        &account_id,
+                                        "delete",
+                                        &remote_id,
+                                        &remote_folder_id,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1599,6 +1651,44 @@ pub async fn bulk_thread_action(
     });
 
     Ok(succeeded)
+}
+
+fn is_transient_network_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "dns",
+        "connection",
+        "connect",
+        "network",
+        "offline",
+        "failed to reach",
+        "unreachable",
+        "temporarily unavailable",
+        "502",
+        "503",
+        "504",
+        "429",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+#[tauri::command]
+pub fn list_outbox(state: State<'_, Arc<AppState>>) -> AppResult<Vec<OutboxItem>> {
+    Ok(state.db.list_outbox_items()?)
+}
+
+#[tauri::command]
+pub fn delete_outbox_item(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+) -> AppResult<()> {
+    state.db.delete_outbox_item(&item_id)?;
+    let _ = app.emit("mail:synced", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -1612,7 +1702,18 @@ pub async fn send_mail(
         .get_account(&req.account_id)?
         .ok_or_else(|| AppError::Message("Selected account not found".into()))?;
     let provider = state.provider_for(&account)?;
-    provider.send_mail(&account.email, &req).await?;
+    if let Err(err) = provider.send_mail(&account.email, &req).await {
+        let err_str = err.to_string();
+        if !req.is_draft && is_transient_network_error(&err_str) {
+            state.db.enqueue_outbox(&account.id, &req, &err_str)?;
+            if let Some(draft_id) = req.draft_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = state.db.delete_local_draft(draft_id);
+            }
+            let _ = app.emit("mail:synced", ());
+            return Ok(());
+        }
+        return Err(err.into());
+    }
 
     // Clean up any associated auto-saved local draft once sent or saved remotely
     if let Some(draft_id) = req.draft_id.as_deref().filter(|s| !s.trim().is_empty()) {

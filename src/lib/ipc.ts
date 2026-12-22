@@ -16,6 +16,7 @@ import type {
   LocalDraftRecord,
   MessageDetail,
   MicrosoftConnectRequest,
+  OutboxItem,
   PendingUiEvents,
   ProviderCredentialsInput,
   ProviderCredentialsStatus,
@@ -132,6 +133,9 @@ export const api = {
   bulkThreadAction: (threads: ThreadRef[], action: BulkThreadAction) =>
     invoke<number>("bulk_thread_action", { threads, action }),
   sendMail: (req: SendMailRequest) => invoke<void>("send_mail", { req }),
+  listOutbox: () => invoke<OutboxItem[]>("list_outbox"),
+  deleteOutboxItem: (itemId: string) =>
+    invoke<void>("delete_outbox_item", { itemId }),
   saveLocalDraft: (input: LocalDraftInput) =>
     invoke<LocalDraftRecord>("save_local_draft", { input }),
   getLocalDraft: (draftId: string) =>

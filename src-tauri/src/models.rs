@@ -175,6 +175,37 @@ pub struct OutboundAttachmentInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutboxItem {
+    pub id: String,
+    pub account_id: String,
+    pub to: String,
+    pub subject: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboxQueueRow {
+    pub id: String,
+    pub account_id: String,
+    pub request_json: String,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRemoteOp {
+    pub id: String,
+    pub account_id: String,
+    pub op_kind: String,
+    pub remote_message_id: String,
+    pub remote_folder_id: String,
+    pub bool_arg: bool,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
     pub query: String,
     pub account_id: Option<String>,

@@ -459,6 +459,84 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     Ok(total_new_for_account)
 }
 
+/// Retries queued offline sends (`outbox_queue`) and failed remote mutations (`pending_remote_ops`).
+pub async fn flush_offline_queues(app: &AppHandle, state: &Arc<AppState>) {
+    let mut flushed_any = false;
+
+    if let Ok(ops) = state.db.list_pending_remote_ops() {
+        for op in ops {
+            let Ok(Some(account)) = state.db.get_account(&op.account_id) else {
+                let _ = state.db.delete_pending_remote_op(&op.id);
+                continue;
+            };
+            let Ok(provider) = state.provider_for(&account) else {
+                let _ = state.db.bump_pending_remote_op(&op.id);
+                continue;
+            };
+            let res = match op.op_kind.as_str() {
+                "set_unread" => provider.set_unread(&op.remote_message_id, op.bool_arg).await,
+                "set_starred" => provider.set_starred(&op.remote_message_id, op.bool_arg).await,
+                "move" => {
+                    provider
+                        .move_message(&op.remote_message_id, &op.remote_folder_id)
+                        .await
+                }
+                "delete" => {
+                    provider
+                        .delete_message(&op.remote_folder_id, &op.remote_message_id)
+                        .await
+                }
+                _ => Ok(()),
+            };
+            match res {
+                Ok(()) => {
+                    let _ = state.db.delete_pending_remote_op(&op.id);
+                    flushed_any = true;
+                }
+                Err(err) => {
+                    warn!("Retry remote op {} ({}) failed: {err}", op.op_kind, op.id);
+                    let _ = state.db.bump_pending_remote_op(&op.id);
+                }
+            }
+        }
+    }
+
+    if let Ok(rows) = state.db.list_outbox_rows() {
+        for row in rows {
+            let Ok(Some(account)) = state.db.get_account(&row.account_id) else {
+                let _ = state.db.delete_outbox_item(&row.id);
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<crate::models::SendMailRequest>(&row.request_json)
+            else {
+                let _ = state.db.delete_outbox_item(&row.id);
+                continue;
+            };
+            let Ok(provider) = state.provider_for(&account) else {
+                let _ = state
+                    .db
+                    .record_outbox_failure(&row.id, "Provider unavailable");
+                continue;
+            };
+            match provider.send_mail(&account.email, &req).await {
+                Ok(()) => {
+                    info!("Sent queued outbox message {} for {}", row.id, account.email);
+                    let _ = state.db.delete_outbox_item(&row.id);
+                    flushed_any = true;
+                }
+                Err(err) => {
+                    warn!("Outbox retry failed for {}: {err}", row.id);
+                    let _ = state.db.record_outbox_failure(&row.id, &err.to_string());
+                }
+            }
+        }
+    }
+
+    if flushed_any {
+        let _ = app.emit("mail:synced", ());
+    }
+}
+
 pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
     {
         let mut status = state.sync_status.lock().unwrap();
@@ -469,6 +547,8 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
         status.last_error = None;
         let _ = app.emit("sync:status", status.clone());
     }
+
+    flush_offline_queues(&app, &state).await;
 
     let accounts = match state.db.list_accounts() {
         Ok(a) => a,

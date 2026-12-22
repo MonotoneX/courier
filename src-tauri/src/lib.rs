@@ -84,6 +84,8 @@ pub fn run(start_minimized: bool) {
             commands::trash_thread,
             commands::bulk_thread_action,
             commands::send_mail,
+            commands::list_outbox,
+            commands::delete_outbox_item,
             commands::save_local_draft,
             commands::get_local_draft,
             commands::delete_local_draft,

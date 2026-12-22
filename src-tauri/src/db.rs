@@ -177,6 +177,26 @@ impl Database {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS outbox_queue (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                request_json TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_remote_ops (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                op_kind TEXT NOT NULL,
+                remote_message_id TEXT NOT NULL,
+                remote_folder_id TEXT NOT NULL DEFAULT '',
+                bool_arg INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 subject,
                 from_name,
@@ -1564,6 +1584,166 @@ impl Database {
         conn.execute(
             "DELETE FROM messages WHERE remote_id = ?1",
             params![remote_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------- Offline Outbox & Mutation Retry Queue ----------
+
+    pub fn enqueue_outbox(
+        &self,
+        account_id: &str,
+        req: &crate::models::SendMailRequest,
+        last_error: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let request_json = serde_json::to_string(req)?;
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO outbox_queue (id, account_id, request_json, attempts, last_error, created_at)
+            VALUES (?1, ?2, ?3, 1, ?4, ?5)
+            "#,
+            params![id, account_id, request_json, last_error, now],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_outbox_items(&self) -> Result<Vec<crate::models::OutboxItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, request_json, attempts, last_error, created_at FROM outbox_queue ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw_json: String = r.get(2)?;
+            let parsed = serde_json::from_str::<crate::models::SendMailRequest>(&raw_json).ok();
+            Ok(crate::models::OutboxItem {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                to: parsed.as_ref().map(|p| p.to.clone()).unwrap_or_default(),
+                subject: parsed
+                    .as_ref()
+                    .map(|p| p.subject.clone())
+                    .unwrap_or_else(|| "(No subject)".into()),
+                attempts: r.get(3)?,
+                last_error: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_outbox_rows(&self) -> Result<Vec<crate::models::OutboxQueueRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, request_json, attempts FROM outbox_queue WHERE attempts < 10 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::OutboxQueueRow {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                request_json: r.get(2)?,
+                attempts: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_outbox_failure(&self, id: &str, err: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE outbox_queue SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
+            params![id, err],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_outbox_item(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM outbox_queue WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn enqueue_remote_op(
+        &self,
+        account_id: &str,
+        op_kind: &str,
+        remote_message_id: &str,
+        remote_folder_id: &str,
+        bool_arg: bool,
+    ) -> Result<()> {
+        if remote_message_id.starts_with("local-draft:") {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO pending_remote_ops
+                (id, account_id, op_kind, remote_message_id, remote_folder_id, bool_arg, attempts, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+            "#,
+            params![
+                Uuid::new_v4().to_string(),
+                account_id,
+                op_kind,
+                remote_message_id,
+                remote_folder_id,
+                bool_arg as i64,
+                Utc::now().timestamp(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_remote_ops(&self) -> Result<Vec<crate::models::PendingRemoteOp>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, account_id, op_kind, remote_message_id, remote_folder_id, bool_arg, attempts
+            FROM pending_remote_ops
+            WHERE attempts < 10
+            ORDER BY created_at ASC
+            LIMIT 100
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::PendingRemoteOp {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                op_kind: r.get(2)?,
+                remote_message_id: r.get(3)?,
+                remote_folder_id: r.get(4)?,
+                bool_arg: r.get::<_, i64>(5)? != 0,
+                attempts: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_pending_remote_op(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pending_remote_ops WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn bump_pending_remote_op(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pending_remote_ops SET attempts = attempts + 1 WHERE id = ?1",
+            params![id],
         )?;
         Ok(())
     }

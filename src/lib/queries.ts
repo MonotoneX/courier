@@ -65,6 +65,7 @@ export const queryKeys = {
   contacts: (query?: string | null) => ["contacts", query ?? ""] as const,
   trustedSenders: ["trustedSenders"] as const,
   syncStatus: ["syncStatus"] as const,
+  outbox: ["outbox"] as const,
   providerCredentials: ["providerCredentials"] as const,
 };
 
@@ -700,6 +701,24 @@ export function useLoadMoreMessages() {
   });
 }
 
+export function useOutbox() {
+  return useQuery({
+    queryKey: queryKeys.outbox,
+    queryFn: () => api.listOutbox(),
+    staleTime: 10_000,
+  });
+}
+
+export function useDeleteOutboxItem() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: string) => api.deleteOutboxItem(itemId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.outbox });
+    },
+  });
+}
+
 export function useSendMail() {
   const qc = useQueryClient();
   return useMutation({
@@ -708,6 +727,7 @@ export function useSendMail() {
       void qc.invalidateQueries({ queryKey: ["threads"] });
       void qc.invalidateQueries({ queryKey: ["folders"] });
       void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.outbox });
     },
   });
 }
