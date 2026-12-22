@@ -139,6 +139,54 @@ export interface OutboxItem {
   createdAt: number;
 }
 
+export interface SnoozedThread {
+  accountId: string;
+  threadId: string;
+  originalFolderId: string;
+  snoozeUntil: number;
+  createdAt: number;
+}
+
+export interface ScheduledSendItem {
+  id: string;
+  accountId: string;
+  to: string;
+  subject: string;
+  sendAt: number;
+  createdAt: number;
+}
+
+export interface MailRule {
+  id: string;
+  accountId: string | null;
+  name: string;
+  enabled: boolean;
+  matchFrom: string;
+  matchTo: string;
+  matchSubject: string;
+  actionArchive: boolean;
+  actionTrash: boolean;
+  actionMarkRead: boolean;
+  actionStar: boolean;
+  actionMoveFolderId: string | null;
+  createdAt: number;
+}
+
+export interface MailRuleInput {
+  id?: string | null;
+  accountId?: string | null;
+  name: string;
+  enabled: boolean;
+  matchFrom: string;
+  matchTo: string;
+  matchSubject: string;
+  actionArchive: boolean;
+  actionTrash: boolean;
+  actionMarkRead: boolean;
+  actionStar: boolean;
+  actionMoveFolderId?: string | null;
+}
+
 export interface SearchQuery {
   query: string;
   accountId?: string | null;

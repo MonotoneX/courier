@@ -17,11 +17,11 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
     ContactInput, EwsConnectRequest, ExportedAccountSettings, Folder, GoogleConnectRequest,
-    ImapConnectRequest, LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MessageDetail,
-    MicrosoftConnectRequest, OutboxItem, ProviderCredentialsInput, ProviderCredentialsStatus,
-    ProviderKind,
-    SearchQuery, SendMailRequest, SettingsExportBundle, SettingsImportResult, SyncStatus,
-    ThreadRef, ThreadSummary, ZohoConnectRequest,
+    ImapConnectRequest, LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MailRule,
+    MailRuleInput, MessageDetail, MicrosoftConnectRequest, OutboxItem, ProviderCredentialsInput,
+    ProviderCredentialsStatus, ProviderKind, ScheduledSendItem, SearchQuery, SendMailRequest,
+    SettingsExportBundle, SettingsImportResult, SnoozedThread, SyncStatus, ThreadRef,
+    ThreadSummary, ZohoConnectRequest,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
 use crate::providers::ews::EwsProvider;
@@ -1689,6 +1689,145 @@ pub fn delete_outbox_item(
     state.db.delete_outbox_item(&item_id)?;
     let _ = app.emit("mail:synced", ());
     Ok(())
+}
+
+// ---------- Snooze, Scheduled Send & Mail Rules ----------
+
+#[tauri::command]
+pub async fn snooze_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+    snooze_until: i64,
+) -> AppResult<()> {
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let original_folder_id = msgs
+        .first()
+        .map(|m| m.folder_id.clone())
+        .unwrap_or_default();
+    state
+        .db
+        .upsert_snoozed_thread(&account_id, &thread_id, &original_folder_id, snooze_until)?;
+
+    if let Ok(Some(archive)) = state.db.find_folder_by_role(&account_id, "archive") {
+        let _ = state.db.move_thread_to_folder(
+            &account_id,
+            &thread_id,
+            &archive.id,
+            &archive.remote_id,
+        );
+        let st_bg = state.inner().clone();
+        let archive_remote_id = archive.remote_id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
+                if let Ok(provider) = st_bg.provider_for(&account) {
+                    for m in msgs {
+                        if !m.remote_id.starts_with("local-draft:") {
+                            let _ = provider.move_message(&m.remote_id, &archive_remote_id).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_snoozed_threads(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SnoozedThread>> {
+    Ok(state.db.list_snoozed_threads()?)
+}
+
+#[tauri::command]
+pub async fn unsnooze_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<()> {
+    state.db.delete_snoozed_thread(&account_id, &thread_id)?;
+    if let Ok(Some(inbox)) = state.db.find_folder_by_role(&account_id, "inbox") {
+        let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+        let _ = state
+            .db
+            .move_thread_to_folder(&account_id, &thread_id, &inbox.id, &inbox.remote_id);
+        let _ = state.db.set_thread_unread(&account_id, &thread_id, true);
+        let st_bg = state.inner().clone();
+        let inbox_remote_id = inbox.remote_id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
+                if let Ok(provider) = st_bg.provider_for(&account) {
+                    for m in msgs {
+                        if !m.remote_id.starts_with("local-draft:") {
+                            let _ = provider.move_message(&m.remote_id, &inbox_remote_id).await;
+                            let _ = provider.set_unread(&m.remote_id, true).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn schedule_send(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: SendMailRequest,
+    send_at: i64,
+) -> AppResult<ScheduledSendItem> {
+    let item = state.db.insert_scheduled_send(&req.account_id, &req, send_at)?;
+    if let Some(draft_id) = req.draft_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = state.db.delete_local_draft(draft_id);
+    }
+    let _ = app.emit("mail:synced", ());
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn list_scheduled_sends(state: State<'_, Arc<AppState>>) -> AppResult<Vec<ScheduledSendItem>> {
+    Ok(state.db.list_scheduled_sends()?)
+}
+
+#[tauri::command]
+pub fn cancel_scheduled_send(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<()> {
+    state.db.delete_scheduled_send(&id)?;
+    let _ = app.emit("mail:synced", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_mail_rules(state: State<'_, Arc<AppState>>) -> AppResult<Vec<MailRule>> {
+    Ok(state.db.list_mail_rules()?)
+}
+
+#[tauri::command]
+pub fn save_mail_rule(
+    state: State<'_, Arc<AppState>>,
+    rule: MailRuleInput,
+) -> AppResult<MailRule> {
+    if rule.name.trim().is_empty() {
+        return Err(AppError::Message("Rule name cannot be empty".into()));
+    }
+    Ok(state.db.save_mail_rule(&rule)?)
+}
+
+#[tauri::command]
+pub fn delete_mail_rule(state: State<'_, Arc<AppState>>, rule_id: String) -> AppResult<()> {
+    Ok(state.db.delete_mail_rule(&rule_id)?)
 }
 
 #[tauri::command]

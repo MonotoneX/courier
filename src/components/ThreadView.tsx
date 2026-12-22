@@ -8,6 +8,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   Eye,
@@ -40,6 +41,7 @@ import {
   useMarkThreadSpam,
   useMoveThread,
   useSettings,
+  useSnoozeThread,
   useThreadMessages,
   useToggleStarred,
   useToggleUnread,
@@ -503,6 +505,7 @@ export function ThreadView({
   const moveThread = useMoveThread();
   const markThreadSpam = useMarkThreadSpam();
   const deleteThreadPermanently = useDeleteThreadPermanently();
+  const snoozeThread = useSnoozeThread();
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const bulkThreadAction = useBulkThreadAction();
 
@@ -1156,6 +1159,84 @@ export function ThreadView({
           >
             <Archive className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
+
+          {!isDraftThread && (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  title="Snooze conversation"
+                  aria-label="Snooze conversation"
+                  className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                >
+                  <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={4}
+                  className="z-50 min-w-[12rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+                >
+                  {[
+                    {
+                      label: "Later today (+3h)",
+                      ts: () => Math.floor(Date.now() / 1000) + 3 * 3600,
+                    },
+                    {
+                      label: "Tomorrow 9:00 AM",
+                      ts: () => {
+                        const d = new Date();
+                        d.setDate(d.getDate() + 1);
+                        d.setHours(9, 0, 0, 0);
+                        return Math.floor(d.getTime() / 1000);
+                      },
+                    },
+                    {
+                      label: "Next week (Mon 9:00 AM)",
+                      ts: () => {
+                        const d = new Date();
+                        const daysUntilMon = ((8 - d.getDay()) % 7) || 7;
+                        d.setDate(d.getDate() + daysUntilMon);
+                        d.setHours(9, 0, 0, 0);
+                        return Math.floor(d.getTime() / 1000);
+                      },
+                    },
+                  ].map((opt) => (
+                    <DropdownMenu.Item
+                      key={opt.label}
+                      onSelect={() => {
+                        snoozeThread.mutate(
+                          {
+                            accountId: selectedThread.accountId,
+                            threadId: selectedThread.threadId,
+                            snoozeUntil: opt.ts(),
+                          },
+                          {
+                            onSuccess: () => {
+                              showToast(`Snoozed: ${opt.label}`);
+                              handleCloseThread();
+                            },
+                            onError: (err) =>
+                              showToast(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Failed to snooze",
+                                "error",
+                              ),
+                          },
+                        );
+                      }}
+                      className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                    >
+                      <Clock className="h-3 w-3 text-fg-muted" aria-hidden="true" />
+                      <span>{opt.label}</span>
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
 
           {!isDraftThread && (
             <DropdownMenu.Root>

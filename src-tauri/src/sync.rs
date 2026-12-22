@@ -286,6 +286,9 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                     new_in_batch += 1;
                     new_in_folder += 1;
                     total_new_for_account += 1;
+                    if role == "inbox" && !is_initial_sync {
+                        apply_mail_rules(state, account, &provider, &msg).await;
+                    }
                 }
 
                 // Auto-populate contact book from sender addresses
@@ -802,8 +805,171 @@ fn spawn_imap_idle_watchers(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
+/// Processes due snoozed threads (waking them back to Inbox) and due scheduled sends.
+pub async fn process_scheduled_tasks(app: &AppHandle, state: &Arc<AppState>) {
+    let now = Utc::now().timestamp();
+    let mut changed = false;
+
+    if let Ok(due_snoozes) = state.db.list_due_snoozed_threads(now) {
+        for s in due_snoozes {
+            let _ = state.db.delete_snoozed_thread(&s.account_id, &s.thread_id);
+            if let Ok(Some(inbox)) = state.db.find_folder_by_role(&s.account_id, "inbox") {
+                let msgs = state
+                    .db
+                    .get_thread_messages(&s.account_id, &s.thread_id)
+                    .unwrap_or_default();
+                let _ = state.db.move_thread_to_folder(
+                    &s.account_id,
+                    &s.thread_id,
+                    &inbox.id,
+                    &inbox.remote_id,
+                );
+                let _ = state.db.set_thread_unread(&s.account_id, &s.thread_id, true);
+                if let Ok(Some(account)) = state.db.get_account(&s.account_id) {
+                    if let Ok(provider) = state.provider_for(&account) {
+                        for m in msgs {
+                            if !m.remote_id.starts_with("local-draft:") {
+                                let _ = provider.move_message(&m.remote_id, &inbox.remote_id).await;
+                                let _ = provider.set_unread(&m.remote_id, true).await;
+                            }
+                        }
+                    }
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if let Ok(due_sends) = state.db.list_due_scheduled_sends(now) {
+        for (id, account_id, req_json) in due_sends {
+            let _ = state.db.delete_scheduled_send(&id);
+            let Ok(req) = serde_json::from_str::<crate::models::SendMailRequest>(&req_json) else {
+                continue;
+            };
+            let Ok(Some(account)) = state.db.get_account(&account_id) else {
+                continue;
+            };
+            if let Ok(provider) = state.provider_for(&account) {
+                if let Err(err) = provider.send_mail(&account.email, &req).await {
+                    warn!("Scheduled send {id} failed, moving to outbox: {err}");
+                    let _ = state.db.enqueue_outbox(&account_id, &req, &err.to_string());
+                } else {
+                    info!("Dispatched scheduled send {id} for {}", account.email);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        let unread = state.db.total_unread_inbox().unwrap_or(0);
+        update_tray_unread(app, unread);
+        let _ = app.emit("mail:synced", ());
+    }
+}
+
+/// Applies enabled mail rules to a newly synced Inbox message.
+async fn apply_mail_rules(
+    state: &Arc<AppState>,
+    account: &Account,
+    provider: &Arc<dyn MailProvider>,
+    msg: &RemoteMessageSummary,
+) {
+    let Ok(rules) = state.db.list_mail_rules() else {
+        return;
+    };
+    let from_haystack = format!("{} {}", msg.from_name, msg.from_email).to_ascii_lowercase();
+    let to_haystack = format!("{} {}", msg.to_addrs, msg.cc_addrs).to_ascii_lowercase();
+    let subj_haystack = msg.subject.to_ascii_lowercase();
+
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        if let Some(ref rule_acc) = rule.account_id {
+            if rule_acc != &account.id {
+                continue;
+            }
+        }
+        let has_condition = !rule.match_from.is_empty()
+            || !rule.match_to.is_empty()
+            || !rule.match_subject.is_empty();
+        if !has_condition {
+            continue;
+        }
+        if !rule.match_from.is_empty()
+            && !from_haystack.contains(&rule.match_from.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if !rule.match_to.is_empty() && !to_haystack.contains(&rule.match_to.to_ascii_lowercase()) {
+            continue;
+        }
+        if !rule.match_subject.is_empty()
+            && !subj_haystack.contains(&rule.match_subject.to_ascii_lowercase())
+        {
+            continue;
+        }
+
+        if rule.action_mark_read {
+            let _ = state
+                .db
+                .set_thread_unread(&account.id, &msg.thread_id, false);
+            let _ = provider.set_unread(&msg.remote_id, false).await;
+        }
+        if rule.action_star {
+            let _ = state
+                .db
+                .set_thread_starred(&account.id, &msg.thread_id, true);
+            let _ = provider.set_starred(&msg.remote_id, true).await;
+        }
+        if let Some(ref dest_id) = rule.action_move_folder_id {
+            if let Ok(Some(dest)) = state.db.get_folder(dest_id) {
+                let _ = state.db.move_thread_to_folder(
+                    &account.id,
+                    &msg.thread_id,
+                    &dest.id,
+                    &dest.remote_id,
+                );
+                let _ = provider.move_message(&msg.remote_id, &dest.remote_id).await;
+            }
+        } else if rule.action_trash {
+            if let Ok(Some(trash)) = state.db.find_folder_by_role(&account.id, "trash") {
+                let _ = state.db.move_thread_to_folder(
+                    &account.id,
+                    &msg.thread_id,
+                    &trash.id,
+                    &trash.remote_id,
+                );
+                let _ = provider.move_message(&msg.remote_id, &trash.remote_id).await;
+            }
+        } else if rule.action_archive {
+            if let Ok(Some(archive)) = state.db.find_folder_by_role(&account.id, "archive") {
+                let _ = state.db.move_thread_to_folder(
+                    &account.id,
+                    &msg.thread_id,
+                    &archive.id,
+                    &archive.remote_id,
+                );
+                let _ = provider.move_message(&msg.remote_id, &archive.remote_id).await;
+            }
+        }
+    }
+}
+
 pub fn spawn_background_sync_loop(app: AppHandle, state: Arc<AppState>) {
     spawn_imap_idle_watchers(app.clone(), state.clone());
+    // Dedicated 30s scheduler for Snooze wakeups and Scheduled Sends
+    {
+        let app_sched = app.clone();
+        let st_sched = state.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                process_scheduled_tasks(&app_sched, &st_sched).await;
+            }
+        });
+    }
     tauri::async_runtime::spawn(async move {
         // Initial full sync shortly after launch
         tokio::time::sleep(Duration::from_secs(2)).await;

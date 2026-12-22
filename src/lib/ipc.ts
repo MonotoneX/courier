@@ -14,10 +14,14 @@ import type {
   LocalAttachmentFile,
   LocalDraftInput,
   LocalDraftRecord,
+  MailRule,
+  MailRuleInput,
   MessageDetail,
   MicrosoftConnectRequest,
   OutboxItem,
   PendingUiEvents,
+  ScheduledSendItem,
+  SnoozedThread,
   ProviderCredentialsInput,
   ProviderCredentialsStatus,
   SearchQuery,
@@ -136,6 +140,22 @@ export const api = {
   listOutbox: () => invoke<OutboxItem[]>("list_outbox"),
   deleteOutboxItem: (itemId: string) =>
     invoke<void>("delete_outbox_item", { itemId }),
+  snoozeThread: (accountId: string, threadId: string, snoozeUntil: number) =>
+    invoke<void>("snooze_thread", { accountId, threadId, snoozeUntil }),
+  listSnoozedThreads: () => invoke<SnoozedThread[]>("list_snoozed_threads"),
+  unsnoozeThread: (accountId: string, threadId: string) =>
+    invoke<void>("unsnooze_thread", { accountId, threadId }),
+  scheduleSend: (req: SendMailRequest, sendAt: number) =>
+    invoke<ScheduledSendItem>("schedule_send", { req, sendAt }),
+  listScheduledSends: () =>
+    invoke<ScheduledSendItem[]>("list_scheduled_sends"),
+  cancelScheduledSend: (id: string) =>
+    invoke<void>("cancel_scheduled_send", { id }),
+  listMailRules: () => invoke<MailRule[]>("list_mail_rules"),
+  saveMailRule: (rule: MailRuleInput) =>
+    invoke<MailRule>("save_mail_rule", { rule }),
+  deleteMailRule: (ruleId: string) =>
+    invoke<void>("delete_mail_rule", { ruleId }),
   saveLocalDraft: (input: LocalDraftInput) =>
     invoke<LocalDraftRecord>("save_local_draft", { input }),
   getLocalDraft: (draftId: string) =>

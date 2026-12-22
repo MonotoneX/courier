@@ -194,6 +194,7 @@ pub struct OutboxQueueRow {
     pub id: String,
     pub account_id: String,
     pub request_json: String,
+    #[allow(dead_code)]
     pub attempts: i64,
 }
 
@@ -205,7 +206,64 @@ pub struct PendingRemoteOp {
     pub remote_message_id: String,
     pub remote_folder_id: String,
     pub bool_arg: bool,
+    #[allow(dead_code)]
     pub attempts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnoozedThread {
+    pub account_id: String,
+    pub thread_id: String,
+    pub original_folder_id: String,
+    pub snooze_until: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSendItem {
+    pub id: String,
+    pub account_id: String,
+    pub to: String,
+    pub subject: String,
+    pub send_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailRule {
+    pub id: String,
+    pub account_id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub match_from: String,
+    pub match_to: String,
+    pub match_subject: String,
+    pub action_archive: bool,
+    pub action_trash: bool,
+    pub action_mark_read: bool,
+    pub action_star: bool,
+    pub action_move_folder_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailRuleInput {
+    pub id: Option<String>,
+    pub account_id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub match_from: String,
+    pub match_to: String,
+    pub match_subject: String,
+    pub action_archive: bool,
+    pub action_trash: bool,
+    pub action_mark_read: bool,
+    pub action_star: bool,
+    pub action_move_folder_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

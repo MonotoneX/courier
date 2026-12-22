@@ -7,6 +7,7 @@ import {
   useState,
   type DragEvent,
 } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -15,6 +16,7 @@ import Placeholder from "@tiptap/extension-placeholder";
 import {
   Bold,
   Check,
+  Clock,
   Code,
   ImagePlus,
   Italic,
@@ -38,6 +40,7 @@ import {
   useDeleteLocalDraft,
   useReadAttachmentFile,
   useSaveLocalDraft,
+  useScheduleSend,
   useSendMail,
   useSettings,
 } from "@/lib/queries";
@@ -265,6 +268,7 @@ export function ComposerTab({
   const { data: contacts = [] } = useContacts("");
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const sendMail = useSendMail();
+  const scheduleSend = useScheduleSend();
   const saveLocalDraft = useSaveLocalDraft();
   const deleteLocalDraft = useDeleteLocalDraft();
   const { mutateAsync: readAttachmentFileAsync } = useReadAttachmentFile();
@@ -1354,6 +1358,82 @@ export function ComposerTab({
               <span className="hidden font-mono text-xs text-fg-muted sm:inline">
                 Ctrl+Enter
               </span>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    disabled={sendMail.isPending || scheduleSend.isPending}
+                    title="Schedule Send"
+                    aria-label="Schedule Send"
+                    className="flex items-center gap-1 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg disabled:opacity-50"
+                  >
+                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Schedule</span>
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="end"
+                    sideOffset={6}
+                    className="z-50 min-w-[12rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+                  >
+                    {[
+                      {
+                        label: "In 1 hour",
+                        ts: () => Math.floor(Date.now() / 1000) + 3600,
+                      },
+                      {
+                        label: "Tomorrow 9:00 AM",
+                        ts: () => {
+                          const d = new Date();
+                          d.setDate(d.getDate() + 1);
+                          d.setHours(9, 0, 0, 0);
+                          return Math.floor(d.getTime() / 1000);
+                        },
+                      },
+                      {
+                        label: "Monday 9:00 AM",
+                        ts: () => {
+                          const d = new Date();
+                          const daysUntilMon = ((8 - d.getDay()) % 7) || 7;
+                          d.setDate(d.getDate() + daysUntilMon);
+                          d.setHours(9, 0, 0, 0);
+                          return Math.floor(d.getTime() / 1000);
+                        },
+                      },
+                    ].map((opt) => (
+                      <DropdownMenu.Item
+                        key={opt.label}
+                        onSelect={() => {
+                          const req = buildRequest(false);
+                          if (!req) return;
+                          scheduleSend.mutate(
+                            { req, sendAt: opt.ts() },
+                            {
+                              onSuccess: () => {
+                                showToast(`Scheduled: ${opt.label}`, "success");
+                                forceCloseThisTab();
+                              },
+                              onError: (err) =>
+                                showToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to schedule send",
+                                  "error",
+                                ),
+                            },
+                          );
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                      >
+                        <Clock className="h-3 w-3 text-fg-muted" aria-hidden="true" />
+                        <span>{opt.label}</span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+
               <button
                 type="button"
                 onClick={handleSend}

@@ -31,10 +31,13 @@ import {
   DEFAULT_SETTINGS,
   useAccounts,
   useDeleteAccount,
+  useDeleteMailRule,
   useImportSettings,
+  useMailRules,
   useProviderCredentialsStatus,
   useRemoveTrustedSender,
   useReorderAccounts,
+  useSaveMailRule,
   useSaveProviderCredentials,
   useSettings,
   useTriggerSync,
@@ -514,6 +517,15 @@ export function SettingsView() {
   const reorderAccounts = useReorderAccounts();
   const { data: trustedSenders = [] } = useTrustedSenders();
   const removeTrustedSender = useRemoveTrustedSender();
+  const { data: mailRules = [] } = useMailRules();
+  const saveMailRule = useSaveMailRule();
+  const deleteMailRule = useDeleteMailRule();
+  const [newRuleName, setNewRuleName] = useState("");
+  const [newRuleFrom, setNewRuleFrom] = useState("");
+  const [newRuleSubject, setNewRuleSubject] = useState("");
+  const [newRuleAction, setNewRuleAction] = useState<
+    "archive" | "mark_read" | "star" | "trash"
+  >("archive");
   const { data: providerCreds = [] } = useProviderCredentialsStatus();
   const saveProviderCreds = useSaveProviderCredentials();
 
@@ -1540,6 +1552,152 @@ export function SettingsView() {
                     {importSettings.isPending ? "Importing..." : "Import Settings"}
                   </button>
                 </div>
+              </div>
+
+              {/* Mail Rules / Filters */}
+              <div className="space-y-3 rounded-lg border border-border bg-surface p-4">
+                <div>
+                  <div className="text-xs font-semibold text-fg">
+                    Mail Rules &amp; Filters
+                  </div>
+                  <div className="mt-0.5 text-xs leading-relaxed text-fg-muted">
+                    Automatically archive, star, mark read, or trash incoming
+                    Inbox messages matching sender or subject keywords.
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newRuleName.trim()) {
+                      showToast("Enter a rule name", "error");
+                      return;
+                    }
+                    if (!newRuleFrom.trim() && !newRuleSubject.trim()) {
+                      showToast("Enter a From or Subject condition", "error");
+                      return;
+                    }
+                    saveMailRule.mutate(
+                      {
+                        name: newRuleName.trim(),
+                        enabled: true,
+                        matchFrom: newRuleFrom.trim(),
+                        matchTo: "",
+                        matchSubject: newRuleSubject.trim(),
+                        actionArchive: newRuleAction === "archive",
+                        actionTrash: newRuleAction === "trash",
+                        actionMarkRead: newRuleAction === "mark_read",
+                        actionStar: newRuleAction === "star",
+                      },
+                      {
+                        onSuccess: () => {
+                          setNewRuleName("");
+                          setNewRuleFrom("");
+                          setNewRuleSubject("");
+                          showToast("Mail rule created", "success");
+                        },
+                        onError: (err) =>
+                          showToast(
+                            err instanceof Error
+                              ? err.message
+                              : "Failed to save rule",
+                            "error",
+                          ),
+                      },
+                    );
+                  }}
+                  className="grid gap-2 sm:grid-cols-4"
+                >
+                  <input
+                    type="text"
+                    value={newRuleName}
+                    onChange={(e) => setNewRuleName(e.target.value)}
+                    placeholder="Rule name"
+                    className="rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent"
+                  />
+                  <input
+                    type="text"
+                    value={newRuleFrom}
+                    onChange={(e) => setNewRuleFrom(e.target.value)}
+                    placeholder="From contains..."
+                    className="rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent"
+                  />
+                  <input
+                    type="text"
+                    value={newRuleSubject}
+                    onChange={(e) => setNewRuleSubject(e.target.value)}
+                    placeholder="Subject contains..."
+                    className="rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Rule action"
+                      value={newRuleAction}
+                      onChange={(e) =>
+                        setNewRuleAction(
+                          e.target.value as
+                            | "archive"
+                            | "mark_read"
+                            | "star"
+                            | "trash",
+                        )
+                      }
+                      className="min-w-0 flex-1 rounded-md border border-border bg-bg px-2 py-1.5 text-xs text-fg focus:border-accent"
+                    >
+                      <option value="archive">Archive</option>
+                      <option value="mark_read">Mark Read</option>
+                      <option value="star">Star</option>
+                      <option value="trash">Trash</option>
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={saveMailRule.isPending}
+                      className="shrink-0 rounded-md bg-fg px-2.5 py-1.5 text-xs font-medium text-bg hover:opacity-90 disabled:opacity-50"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </form>
+
+                {mailRules.length > 0 && (
+                  <div className="divide-y divide-border rounded-md border border-border bg-bg">
+                    {mailRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-fg">{rule.name}</div>
+                          <div className="truncate font-mono text-fg-muted">
+                            {rule.matchFrom ? `from:${rule.matchFrom} ` : ""}
+                            {rule.matchSubject ? `subject:${rule.matchSubject} ` : ""}
+                            →{" "}
+                            {[
+                              rule.actionArchive && "Archive",
+                              rule.actionMarkRead && "Mark Read",
+                              rule.actionStar && "Star",
+                              rule.actionTrash && "Trash",
+                            ]
+                              .filter(Boolean)
+                              .join(", ")}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            deleteMailRule.mutate(rule.id, {
+                              onSuccess: () => showToast("Rule deleted"),
+                            })
+                          }
+                          aria-label={`Delete rule ${rule.name}`}
+                          className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-danger"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Trusted Senders */}

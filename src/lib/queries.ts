@@ -18,6 +18,7 @@ import type {
   GoogleConnectRequest,
   ImapConnectRequest,
   LocalDraftInput,
+  MailRuleInput,
   MicrosoftConnectRequest,
   ProviderCredentialsInput,
   SearchQuery,
@@ -66,6 +67,9 @@ export const queryKeys = {
   trustedSenders: ["trustedSenders"] as const,
   syncStatus: ["syncStatus"] as const,
   outbox: ["outbox"] as const,
+  snoozed: ["snoozed"] as const,
+  scheduledSends: ["scheduledSends"] as const,
+  mailRules: ["mailRules"] as const,
   providerCredentials: ["providerCredentials"] as const,
 };
 
@@ -715,6 +719,82 @@ export function useDeleteOutboxItem() {
     mutationFn: (itemId: string) => api.deleteOutboxItem(itemId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.outbox });
+    },
+  });
+}
+
+export function useSnoozeThread() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: {
+      accountId: string;
+      threadId: string;
+      snoozeUntil: number;
+    }) => api.snoozeThread(vars.accountId, vars.threadId, vars.snoozeUntil),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.snoozed });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useScheduleSend() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { req: SendMailRequest; sendAt: number }) =>
+      api.scheduleSend(vars.req, vars.sendAt),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.scheduledSends });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    },
+  });
+}
+
+export function useScheduledSends() {
+  return useQuery({
+    queryKey: queryKeys.scheduledSends,
+    queryFn: () => api.listScheduledSends(),
+    staleTime: 15_000,
+  });
+}
+
+export function useCancelScheduledSend() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.cancelScheduledSend(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.scheduledSends });
+    },
+  });
+}
+
+export function useMailRules() {
+  return useQuery({
+    queryKey: queryKeys.mailRules,
+    queryFn: () => api.listMailRules(),
+    staleTime: 30_000,
+  });
+}
+
+export function useSaveMailRule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (rule: MailRuleInput) => api.saveMailRule(rule),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.mailRules });
+    },
+  });
+}
+
+export function useDeleteMailRule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (ruleId: string) => api.deleteMailRule(ruleId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.mailRules });
     },
   });
 }

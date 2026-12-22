@@ -197,6 +197,39 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS snoozed_threads (
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                thread_id TEXT NOT NULL,
+                original_folder_id TEXT NOT NULL DEFAULT '',
+                snooze_until INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (account_id, thread_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS scheduled_sends (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                request_json TEXT NOT NULL,
+                send_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mail_rules (
+                id TEXT PRIMARY KEY,
+                account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                match_from TEXT NOT NULL DEFAULT '',
+                match_to TEXT NOT NULL DEFAULT '',
+                match_subject TEXT NOT NULL DEFAULT '',
+                action_archive INTEGER NOT NULL DEFAULT 0,
+                action_trash INTEGER NOT NULL DEFAULT 0,
+                action_mark_read INTEGER NOT NULL DEFAULT 0,
+                action_star INTEGER NOT NULL DEFAULT 0,
+                action_move_folder_id TEXT,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 subject,
                 from_name,
@@ -1745,6 +1778,259 @@ impl Database {
             "UPDATE pending_remote_ops SET attempts = attempts + 1 WHERE id = ?1",
             params![id],
         )?;
+        Ok(())
+    }
+
+    // ---------- Snooze, Scheduled Send & Mail Rules ----------
+
+    pub fn upsert_snoozed_thread(
+        &self,
+        account_id: &str,
+        thread_id: &str,
+        original_folder_id: &str,
+        snooze_until: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO snoozed_threads (account_id, thread_id, original_folder_id, snooze_until, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(account_id, thread_id) DO UPDATE SET
+                original_folder_id = excluded.original_folder_id,
+                snooze_until = excluded.snooze_until
+            "#,
+            params![
+                account_id,
+                thread_id,
+                original_folder_id,
+                snooze_until,
+                Utc::now().timestamp()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_due_snoozed_threads(&self, now_ts: i64) -> Result<Vec<crate::models::SnoozedThread>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT account_id, thread_id, original_folder_id, snooze_until, created_at FROM snoozed_threads WHERE snooze_until <= ?1",
+        )?;
+        let rows = stmt.query_map(params![now_ts], |r| {
+            Ok(crate::models::SnoozedThread {
+                account_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                original_folder_id: r.get(2)?,
+                snooze_until: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_snoozed_threads(&self) -> Result<Vec<crate::models::SnoozedThread>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT account_id, thread_id, original_folder_id, snooze_until, created_at FROM snoozed_threads ORDER BY snooze_until ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::SnoozedThread {
+                account_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                original_folder_id: r.get(2)?,
+                snooze_until: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_snoozed_thread(&self, account_id: &str, thread_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM snoozed_threads WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_scheduled_send(
+        &self,
+        account_id: &str,
+        req: &crate::models::SendMailRequest,
+        send_at: i64,
+    ) -> Result<crate::models::ScheduledSendItem> {
+        let id = Uuid::new_v4().to_string();
+        let request_json = serde_json::to_string(req)?;
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO scheduled_sends (id, account_id, request_json, send_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, account_id, request_json, send_at, now],
+        )?;
+        Ok(crate::models::ScheduledSendItem {
+            id,
+            account_id: account_id.to_string(),
+            to: req.to.clone(),
+            subject: req.subject.clone(),
+            send_at,
+            created_at: now,
+        })
+    }
+
+    pub fn list_scheduled_sends(&self) -> Result<Vec<crate::models::ScheduledSendItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, request_json, send_at, created_at FROM scheduled_sends ORDER BY send_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw_json: String = r.get(2)?;
+            let parsed = serde_json::from_str::<crate::models::SendMailRequest>(&raw_json).ok();
+            Ok(crate::models::ScheduledSendItem {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                to: parsed.as_ref().map(|p| p.to.clone()).unwrap_or_default(),
+                subject: parsed
+                    .as_ref()
+                    .map(|p| p.subject.clone())
+                    .unwrap_or_else(|| "(No subject)".into()),
+                send_at: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_due_scheduled_sends(&self, now_ts: i64) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, request_json FROM scheduled_sends WHERE send_at <= ?1 ORDER BY send_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ts], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_scheduled_send(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM scheduled_sends WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_mail_rules(&self) -> Result<Vec<crate::models::MailRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, account_id, name, enabled, match_from, match_to, match_subject,
+                   action_archive, action_trash, action_mark_read, action_star, action_move_folder_id, created_at
+            FROM mail_rules
+            ORDER BY created_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::MailRule {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                name: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                match_from: r.get(4)?,
+                match_to: r.get(5)?,
+                match_subject: r.get(6)?,
+                action_archive: r.get::<_, i64>(7)? != 0,
+                action_trash: r.get::<_, i64>(8)? != 0,
+                action_mark_read: r.get::<_, i64>(9)? != 0,
+                action_star: r.get::<_, i64>(10)? != 0,
+                action_move_folder_id: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_mail_rule(&self, input: &crate::models::MailRuleInput) -> Result<crate::models::MailRule> {
+        let id = input
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO mail_rules (
+                id, account_id, name, enabled, match_from, match_to, match_subject,
+                action_archive, action_trash, action_mark_read, action_star, action_move_folder_id, created_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
+                name = excluded.name,
+                enabled = excluded.enabled,
+                match_from = excluded.match_from,
+                match_to = excluded.match_to,
+                match_subject = excluded.match_subject,
+                action_archive = excluded.action_archive,
+                action_trash = excluded.action_trash,
+                action_mark_read = excluded.action_mark_read,
+                action_star = excluded.action_star,
+                action_move_folder_id = excluded.action_move_folder_id
+            "#,
+            params![
+                id,
+                input.account_id,
+                input.name.trim(),
+                input.enabled as i64,
+                input.match_from.trim(),
+                input.match_to.trim(),
+                input.match_subject.trim(),
+                input.action_archive as i64,
+                input.action_trash as i64,
+                input.action_mark_read as i64,
+                input.action_star as i64,
+                input.action_move_folder_id,
+                now,
+            ],
+        )?;
+        Ok(crate::models::MailRule {
+            id,
+            account_id: input.account_id.clone(),
+            name: input.name.trim().to_string(),
+            enabled: input.enabled,
+            match_from: input.match_from.trim().to_string(),
+            match_to: input.match_to.trim().to_string(),
+            match_subject: input.match_subject.trim().to_string(),
+            action_archive: input.action_archive,
+            action_trash: input.action_trash,
+            action_mark_read: input.action_mark_read,
+            action_star: input.action_star,
+            action_move_folder_id: input.action_move_folder_id.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn delete_mail_rule(&self, rule_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mail_rules WHERE id = ?1", params![rule_id])?;
         Ok(())
     }
 
