@@ -111,6 +111,22 @@ export const api = {
     invoke<void>("set_thread_starred", { accountId, threadId, starred }),
   archiveThread: (accountId: string, threadId: string) =>
     invoke<void>("archive_thread", { accountId, threadId }),
+  moveThread: (accountId: string, threadId: string, destFolderId: string) =>
+    invoke<void>("move_thread", { accountId, threadId, destFolderId }),
+  markThreadSpam: (accountId: string, threadId: string) =>
+    invoke<void>("mark_thread_spam", { accountId, threadId }),
+  deleteThreadPermanently: (accountId: string, threadId: string) =>
+    invoke<void>("delete_thread_permanently", { accountId, threadId }),
+  emptyFolder: (params: {
+    accountId?: string | null;
+    folderId?: string | null;
+    folderRole?: string | null;
+  }) =>
+    invoke<number>("empty_folder", {
+      accountId: params.accountId ?? null,
+      folderId: params.folderId ?? null,
+      folderRole: params.folderRole ?? null,
+    }),
   trashThread: (accountId: string, threadId: string) =>
     invoke<void>("trash_thread", { accountId, threadId }),
   bulkThreadAction: (threads: ThreadRef[], action: BulkThreadAction) =>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import DOMPurify from "dompurify";
 import {
@@ -10,6 +11,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FolderInput,
   Forward,
   ImageOff,
   Mail,
@@ -19,6 +21,7 @@ import {
   Pencil,
   Reply,
   ReplyAll,
+  ShieldAlert,
   ShieldCheck,
   Star,
   Sun,
@@ -32,7 +35,10 @@ import {
   useAddTrustedSender,
   useArchiveThread,
   useBulkThreadAction,
+  useDeleteThreadPermanently,
   useFolders,
+  useMarkThreadSpam,
+  useMoveThread,
   useSettings,
   useThreadMessages,
   useToggleStarred,
@@ -40,6 +46,7 @@ import {
   useTrashThread,
   useTrustedSenders,
 } from "@/lib/queries";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   cleanAddressHeader,
   decodeHtmlEntities,
@@ -493,6 +500,10 @@ export function ThreadView({
   const toggleStarred = useToggleStarred();
   const archiveThread = useArchiveThread();
   const trashThread = useTrashThread();
+  const moveThread = useMoveThread();
+  const markThreadSpam = useMarkThreadSpam();
+  const deleteThreadPermanently = useDeleteThreadPermanently();
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const bulkThreadAction = useBulkThreadAction();
 
   const messagesQuery = useThreadMessages(
@@ -1144,28 +1155,132 @@ export function ThreadView({
             <Archive className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              const target = {
-                accountId: selectedThread.accountId,
-                threadId: selectedThread.threadId,
-              };
-              scheduleUndoAction({
-                kind: "trash",
-                label: "Moved to Trash",
-                accountId: target.accountId,
-                threadId: target.threadId,
-                onCommit: () => trashThread.mutate(target),
-              });
-              handleCloseThread();
-            }}
-            title="Trash (#)"
-            aria-label="Move conversation to Trash"
-            className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
+          {!isDraftThread && (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  title="Move to folder"
+                  aria-label="Move conversation to folder"
+                  className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+                >
+                  <FolderInput className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={4}
+                  className="z-50 max-h-64 min-w-[11rem] overflow-y-auto rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+                >
+                  {folders
+                    .filter(
+                      (f) =>
+                        f.accountId === selectedThread.accountId &&
+                        f.role !== "sent" &&
+                        f.role !== "drafts",
+                    )
+                    .map((folder) => (
+                      <DropdownMenu.Item
+                        key={folder.id}
+                        onSelect={() => {
+                          moveThread.mutate(
+                            {
+                              accountId: selectedThread.accountId,
+                              threadId: selectedThread.threadId,
+                              destFolderId: folder.id,
+                            },
+                            {
+                              onSuccess: () => {
+                                showToast(`Moved to ${folder.name}`);
+                                handleCloseThread();
+                              },
+                              onError: (err) =>
+                                showToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to move conversation",
+                                  "error",
+                                ),
+                            },
+                          );
+                        }}
+                        className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                      >
+                        <span className="truncate">{folder.name}</span>
+                      </DropdownMenu.Item>
+                    ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
+
+          {!isDraftThread && selectedFolderRole !== "spam" && (
+            <button
+              type="button"
+              onClick={() => {
+                markThreadSpam.mutate(
+                  {
+                    accountId: selectedThread.accountId,
+                    threadId: selectedThread.threadId,
+                  },
+                  {
+                    onSuccess: () => {
+                      showToast("Marked as Spam");
+                      handleCloseThread();
+                    },
+                    onError: (err) =>
+                      showToast(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to mark as spam",
+                        "error",
+                      ),
+                  },
+                );
+              }}
+              title="Report Spam"
+              aria-label="Report Spam"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-amber-500"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+
+          {selectedFolderRole === "trash" || selectedFolderRole === "spam" ? (
+            <button
+              type="button"
+              onClick={() => setConfirmPermanentDelete(true)}
+              title="Delete Forever"
+              aria-label="Delete conversation permanently"
+              className="rounded-md p-1.5 text-danger transition-colors hover:bg-danger/10"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                const target = {
+                  accountId: selectedThread.accountId,
+                  threadId: selectedThread.threadId,
+                };
+                scheduleUndoAction({
+                  kind: "trash",
+                  label: "Moved to Trash",
+                  accountId: target.accountId,
+                  threadId: target.threadId,
+                  onCommit: () => trashThread.mutate(target),
+                });
+                handleCloseThread();
+              }}
+              title="Trash (#)"
+              aria-label="Move conversation to Trash"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-danger"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -1605,6 +1720,36 @@ export function ThreadView({
           })
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmPermanentDelete}
+        title="Delete conversation forever?"
+        description="This conversation will be permanently deleted from Courier and your mail server. This cannot be undone."
+        confirmLabel="Delete Forever"
+        tone="danger"
+        onCancel={() => setConfirmPermanentDelete(false)}
+        onConfirm={() => {
+          setConfirmPermanentDelete(false);
+          if (!selectedThread) return;
+          deleteThreadPermanently.mutate(
+            {
+              accountId: selectedThread.accountId,
+              threadId: selectedThread.threadId,
+            },
+            {
+              onSuccess: () => {
+                showToast("Deleted permanently");
+                handleCloseThread();
+              },
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : "Failed to delete",
+                  "error",
+                ),
+            },
+          );
+        }}
+      />
 
       <AttachmentPreviewModal
         preview={previewData}

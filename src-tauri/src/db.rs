@@ -941,6 +941,35 @@ impl Database {
         Ok(())
     }
 
+    /// Returns `(account_id, remote_folder_id, remote_id)` for all non-local-draft messages
+    /// in a folder and clears all messages in that folder locally.
+    pub fn empty_folder_local(&self, folder_id: &str) -> Result<Vec<(String, String, String)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut items = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, remote_folder_id, remote_id FROM messages WHERE folder_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![folder_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let item = r?;
+                if !item.2.starts_with("local-draft:") {
+                    items.push(item);
+                }
+            }
+        }
+        tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+        tx.commit()?;
+        Ok(items)
+    }
+
     pub fn total_unread_inbox(&self) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn.query_row(

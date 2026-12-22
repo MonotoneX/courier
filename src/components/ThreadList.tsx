@@ -23,6 +23,7 @@ import {
   useAccounts,
   useArchiveThread,
   useBulkThreadAction,
+  useEmptyFolder,
   useFolders,
   useLoadMoreMessages,
   useSearchThreads,
@@ -38,6 +39,7 @@ import {
   formatShortDate,
 } from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import type { ThreadSummary } from "@/types/courier";
 
 function sanitizeHighlight(html: string): string {
@@ -160,6 +162,8 @@ export function ThreadList() {
   const archiveThread = useArchiveThread();
   const trashThread = useTrashThread();
   const bulkThreadAction = useBulkThreadAction();
+  const emptyFolder = useEmptyFolder();
+  const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
 
   const isMultiSelecting = selectedThreads.length > 1;
   const selectedKeySet = useMemo(
@@ -705,6 +709,18 @@ export function ThreadList() {
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
             )}
+            {(selectedFolderRole === "trash" || selectedFolderRole === "spam") &&
+              threads.length > 0 &&
+              !isSearching && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmEmptyOpen(true)}
+                  disabled={emptyFolder.isPending}
+                  className="rounded-md border border-border bg-surface px-2 py-0.5 text-xs font-medium text-danger transition-colors hover:border-danger/50 hover:bg-danger/10 disabled:opacity-50"
+                >
+                  {selectedFolderRole === "trash" ? "Empty Trash" : "Empty Spam"}
+                </button>
+              )}
             <span
               aria-label={`${threads.length} conversations`}
               className="shrink-0 font-mono text-xs tabular-nums text-fg-muted"
@@ -714,6 +730,46 @@ export function ThreadList() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmEmptyOpen}
+        title={
+          selectedFolderRole === "trash"
+            ? "Empty Trash?"
+            : "Empty Spam?"
+        }
+        description="All messages in this folder will be permanently deleted from Courier and your mail server. This cannot be undone."
+        confirmLabel={
+          selectedFolderRole === "trash" ? "Empty Trash" : "Empty Spam"
+        }
+        tone="danger"
+        onCancel={() => setConfirmEmptyOpen(false)}
+        onConfirm={() => {
+          setConfirmEmptyOpen(false);
+          emptyFolder.mutate(
+            {
+              accountId: effectiveAccountId,
+              folderId: selectedFolderId,
+              folderRole: selectedFolderRole,
+            },
+            {
+              onSuccess: (count) => {
+                setSelectedThread(null);
+                showToast(
+                  count > 0
+                    ? `Permanently deleted ${count} message${count === 1 ? "" : "s"}`
+                    : "Folder emptied",
+                );
+              },
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : "Failed to empty folder",
+                  "error",
+                ),
+            },
+          );
+        }}
+      />
 
       {/* Virtualized thread rows */}
       <div

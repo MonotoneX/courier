@@ -1123,6 +1123,174 @@ pub async fn archive_thread(
 }
 
 #[tauri::command]
+pub async fn move_thread(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+    dest_folder_id: String,
+) -> AppResult<()> {
+    if thread_id.starts_with("local-draft:") {
+        return Err(AppError::Message(
+            "Local drafts cannot be moved to another folder".into(),
+        ));
+    }
+    let dest = state
+        .db
+        .get_folder(&dest_folder_id)?
+        .ok_or_else(|| AppError::Message("Destination folder not found".into()))?;
+    if dest.account_id != account_id {
+        return Err(AppError::Message(
+            "Cannot move thread into a folder belonging to another account".into(),
+        ));
+    }
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    state
+        .db
+        .move_thread_to_folder(&account_id, &thread_id, &dest.id, &dest.remote_id)?;
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+
+    let st_bg = state.inner().clone();
+    let dest_remote_id = dest.remote_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
+            if let Ok(provider) = st_bg.provider_for(&account) {
+                for m in msgs {
+                    if !m.remote_id.starts_with("local-draft:") {
+                        if let Err(err) = provider.move_message(&m.remote_id, &dest_remote_id).await
+                        {
+                            warn!("Remote move_thread failed for {}: {err}", m.remote_id);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mark_thread_spam(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<()> {
+    let spam = state
+        .db
+        .find_folder_by_role(&account_id, "spam")?
+        .ok_or_else(|| AppError::Message("No Spam/Junk folder found for this account".into()))?;
+    move_thread(app, state, account_id, thread_id, spam.id).await
+}
+
+#[tauri::command]
+pub async fn delete_thread_permanently(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+    thread_id: String,
+) -> AppResult<()> {
+    if let Some(draft_id) = thread_id.strip_prefix("local-draft:") {
+        state.db.delete_local_draft(draft_id)?;
+        let _ = app.emit("mail:synced", ());
+        return Ok(());
+    }
+    let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    state.db.delete_thread_local(&account_id, &thread_id)?;
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+
+    let st_bg = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
+            if let Ok(provider) = st_bg.provider_for(&account) {
+                for m in msgs {
+                    if !m.remote_id.starts_with("local-draft:") {
+                        if let Err(err) = provider
+                            .delete_message(&m.remote_folder_id, &m.remote_id)
+                            .await
+                        {
+                            warn!("Remote permanent delete failed for {}: {err}", m.remote_id);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn empty_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    folder_role: Option<String>,
+) -> AppResult<usize> {
+    let target_folders: Vec<Folder> = if let Some(fid) = folder_id {
+        state.db.get_folder(&fid)?.into_iter().collect()
+    } else if let Some(role) = folder_role {
+        if !matches!(role.as_str(), "trash" | "spam") {
+            return Err(AppError::Message(
+                "Only Trash or Spam folders can be emptied".into(),
+            ));
+        }
+        state
+            .db
+            .list_folders(account_id.as_deref())?
+            .into_iter()
+            .filter(|f| f.role == role)
+            .collect()
+    } else {
+        return Err(AppError::Message(
+            "Specify folderId or folderRole to empty".into(),
+        ));
+    };
+
+    let mut all_remote: Vec<(String, String, String)> = Vec::new();
+    for folder in &target_folders {
+        if !matches!(folder.role.as_str(), "trash" | "spam") {
+            return Err(AppError::Message(format!(
+                "Refusing to empty non-Trash/Spam folder '{}'",
+                folder.name
+            )));
+        }
+        let removed = state.db.empty_folder_local(&folder.id)?;
+        all_remote.extend(removed);
+    }
+
+    let count = all_remote.len();
+    let unread_total = state.db.total_unread_inbox().unwrap_or(0);
+    update_tray_unread(&app, unread_total);
+    let _ = app.emit("mail:synced", ());
+
+    let st_bg = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let mut by_account: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (acc_id, rf_id, rm_id) in all_remote {
+            by_account.entry(acc_id).or_default().push((rf_id, rm_id));
+        }
+        for (acc_id, items) in by_account {
+            if let Ok(Some(account)) = st_bg.db.get_account(&acc_id) {
+                if let Ok(provider) = st_bg.provider_for(&account) {
+                    for (rf_id, rm_id) in items {
+                        if let Err(err) = provider.delete_message(&rf_id, &rm_id).await {
+                            warn!("Remote empty_folder delete failed for {rm_id}: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(count)
+}
+
+#[tauri::command]
 pub async fn trash_thread(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,

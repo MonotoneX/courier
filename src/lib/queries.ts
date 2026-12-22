@@ -548,7 +548,99 @@ export function useTrashThread() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["threads"] });
       void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
       void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useMoveThread() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: {
+      accountId: string;
+      threadId: string;
+      destFolderId: string;
+    }) => api.moveThread(vars.accountId, vars.threadId, vars.destFolderId),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const key = `${vars.accountId}:${vars.threadId}`;
+      const snapshots = patchThreadListsByKeys(qc, new Set([key]), () => null);
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+      void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+    },
+  });
+}
+
+export function useMarkThreadSpam() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { accountId: string; threadId: string }) =>
+      api.markThreadSpam(vars.accountId, vars.threadId),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const key = `${vars.accountId}:${vars.threadId}`;
+      const snapshots = patchThreadListsByKeys(qc, new Set([key]), () => null);
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useDeleteThreadPermanently() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { accountId: string; threadId: string }) =>
+      api.deleteThreadPermanently(vars.accountId, vars.threadId),
+    onMutate: async (vars) => {
+      await qc.cancelQueries({ queryKey: ["threads"] });
+      const key = `${vars.accountId}:${vars.threadId}`;
+      const snapshots = patchThreadListsByKeys(qc, new Set([key]), () => null);
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => {
+      ctx?.snapshots.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+    },
+  });
+}
+
+export function useEmptyFolder() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      accountId?: string | null;
+      folderId?: string | null;
+      folderRole?: string | null;
+    }) => api.emptyFolder(params),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+      void qc.invalidateQueries({ queryKey: ["search"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
+      void qc.invalidateQueries({ queryKey: ["threadMessages"] });
     },
   });
 }
