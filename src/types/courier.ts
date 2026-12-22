@@ -125,6 +125,8 @@ export interface SendMailRequest {
   isDraft: boolean;
   attachments: OutboundAttachmentInput[];
   draftId?: string | null;
+  remoteDraftMessageId?: string | null;
+  remoteDraftFolderId?: string | null;
 }
 
 export interface OutboxItem {

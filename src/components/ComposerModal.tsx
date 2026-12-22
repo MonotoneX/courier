@@ -843,6 +843,8 @@ export function ComposerTab({
         dataBase64,
       })),
       draftId: draftIdRef.current,
+      remoteDraftMessageId: initial.remoteDraftMessageId ?? null,
+      remoteDraftFolderId: initial.remoteDraftFolderId ?? null,
     };
   };
 

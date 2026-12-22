@@ -721,7 +721,89 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
     }
 }
 
+/// Spawns lightweight per-account IMAP IDLE watchers that trigger an immediate
+/// account sync whenever the IMAP server pushes an INBOX update.
+fn spawn_imap_idle_watchers(app: AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let mut active_watchers: HashSet<String> = HashSet::new();
+        loop {
+            if let Ok(accounts) = state.db.list_accounts() {
+                for acc in accounts {
+                    if acc.provider != ProviderKind::Imap {
+                        continue;
+                    }
+                    if !active_watchers.insert(acc.id.clone()) {
+                        continue;
+                    }
+                    let app_clone = app.clone();
+                    let st_clone = state.clone();
+                    let acc_id = acc.id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        loop {
+                            let Ok(Some(current_acc)) = st_clone.db.get_account(&acc_id) else {
+                                break;
+                            };
+                            if current_acc.provider != ProviderKind::Imap {
+                                break;
+                            }
+                            let Some(cfg_json) = current_acc.provider_config.as_deref() else {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                continue;
+                            };
+                            let Ok(cfg) = serde_json::from_str::<ImapProviderConfig>(cfg_json)
+                            else {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                continue;
+                            };
+                            let Ok(Some(password)) =
+                                get_secret(&account_password_key(&current_acc.id))
+                            else {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                continue;
+                            };
+                            let imap = ImapProvider::new(cfg, password);
+                            match imap.wait_for_inbox_update(Duration::from_secs(240)).await {
+                                Ok(true) => {
+                                    info!(
+                                        "IMAP IDLE push received for {}, syncing now",
+                                        current_acc.email
+                                    );
+                                    if let Err(err) =
+                                        sync_account(&app_clone, &st_clone, &current_acc).await
+                                    {
+                                        warn!(
+                                            "IMAP IDLE triggered sync failed for {}: {err}",
+                                            current_acc.email
+                                        );
+                                    } else {
+                                        let unread =
+                                            st_clone.db.total_unread_inbox().unwrap_or(0);
+                                        update_tray_unread(&app_clone, unread);
+                                        let _ = app_clone.emit("mail:synced", ());
+                                    }
+                                }
+                                Ok(false) => {
+                                    // Normal IDLE keepalive cycle; re-enter IDLE
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "IMAP IDLE watcher paused for {}: {err}",
+                                        current_acc.email
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+}
+
 pub fn spawn_background_sync_loop(app: AppHandle, state: Arc<AppState>) {
+    spawn_imap_idle_watchers(app.clone(), state.clone());
     tauri::async_runtime::spawn(async move {
         // Initial full sync shortly after launch
         tokio::time::sleep(Duration::from_secs(2)).await;

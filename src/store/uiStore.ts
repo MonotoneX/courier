@@ -67,6 +67,8 @@ export interface ComposerState {
   inReplyTo: string | null;
   quotedHtml: string;
   draftId?: string | null;
+  remoteDraftMessageId?: string | null;
+  remoteDraftFolderId?: string | null;
   initialBodyHtml?: string;
   initialAttachments?: LocalAttachmentFile[];
 }

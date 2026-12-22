@@ -925,6 +925,8 @@ export function ThreadView({
     openComposer({
       mode: "draft",
       draftId: localDraftId,
+      remoteDraftMessageId: localDraftId ? null : msg.remoteId,
+      remoteDraftFolderId: localDraftId ? null : msg.remoteFolderId,
       accountId: msg.accountId,
       to: msg.toAddrs,
       cc: msg.ccAddrs,

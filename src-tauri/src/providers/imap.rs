@@ -253,6 +253,26 @@ impl ImapProvider {
         let _ = session.logout().await;
         Ok(())
     }
+
+    /// Waits on IMAP IDLE for `INBOX` changes up to `max_wait`.
+    /// Returns `Ok(true)` if the server pushed a mailbox update, `Ok(false)` on normal timeout.
+    pub async fn wait_for_inbox_update(&self, max_wait: std::time::Duration) -> Result<bool> {
+        let mut session = self.connect().await?;
+        session
+            .select("INBOX")
+            .await
+            .context("IMAP IDLE failed to select INBOX")?;
+        let mut idle = session.idle();
+        idle.init().await.context("IMAP IDLE init failed")?;
+        let (wait_fut, _interrupt) = idle.wait_with_timeout(max_wait);
+        let outcome = wait_fut.await.context("IMAP IDLE wait failed")?;
+        let mut session = idle.done().await.context("IMAP IDLE DONE failed")?;
+        let _ = session.logout().await;
+        Ok(matches!(
+            outcome,
+            async_imap::extensions::idle::IdleResponse::NewData(_)
+        ))
+    }
 }
 
 fn classify_imap_folder(name: &str, attrs: &[async_imap::types::NameAttribute<'_>]) -> (&'static str, i64) {

@@ -1720,6 +1720,22 @@ pub async fn send_mail(
         let _ = state.db.delete_local_draft(draft_id);
     }
 
+    // Clean up any replaced/sent server-side draft so editing remote drafts never leaves duplicates
+    if let Some(remote_draft_id) = req
+        .remote_draft_message_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && !s.starts_with("local-draft:"))
+    {
+        let remote_folder_id = req.remote_draft_folder_id.as_deref().unwrap_or("");
+        if let Err(err) = provider
+            .delete_message(remote_folder_id, remote_draft_id)
+            .await
+        {
+            warn!("Failed to clean up previous remote draft {remote_draft_id}: {err}");
+        }
+        let _ = state.db.delete_thread_local(&account.id, remote_draft_id);
+    }
+
     // Auto-add recipients to contacts (respecting quoted display names and `Name <addr>`)
     for (name, email) in parse_recipient_addresses(&req.to)
         .into_iter()

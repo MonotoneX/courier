@@ -163,6 +163,10 @@ pub struct SendMailRequest {
     pub attachments: Vec<OutboundAttachmentInput>,
     #[serde(default)]
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub remote_draft_message_id: Option<String>,
+    #[serde(default)]
+    pub remote_draft_folder_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
