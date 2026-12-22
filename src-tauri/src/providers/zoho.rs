@@ -13,8 +13,9 @@ use uuid::Uuid;
 use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    extract_inline_data_images, strip_html_tags,
+    build_http_client, extract_inline_data_images, strip_html_tags,
 };
+use crate::secrets::{account_refresh_token_key, set_secret};
 
 pub const ZOHO_OAUTH_SCOPES: &str =
     "ZohoMail.accounts.READ,ZohoMail.folders.ALL,ZohoMail.messages.ALL";
@@ -22,11 +23,12 @@ pub const ZOHO_OAUTH_SCOPES: &str =
 #[derive(Debug, Clone)]
 pub struct ZohoProvider {
     http: Client,
+    account_id: Option<String>,
     dc: String,
     remote_account_id: String,
     client_id: String,
     client_secret: String,
-    refresh_token: String,
+    refresh_token: Arc<Mutex<String>>,
     token: Arc<Mutex<TokenState>>,
 }
 
@@ -286,7 +288,7 @@ pub async fn exchange_code(
     code: &str,
     redirect_uri: Option<&str>,
 ) -> Result<ZohoOAuthTokens> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("client_id", client_id),
@@ -325,7 +327,7 @@ pub async fn exchange_code(
 }
 
 pub async fn fetch_accounts(dc: &str, access_token: &str) -> Result<Vec<ZohoAccountInfo>> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let url = format!("{}/api/accounts", mail_base_url(dc));
     let resp = http
         .get(&url)
@@ -351,14 +353,20 @@ impl ZohoProvider {
         refresh_token: String,
     ) -> Self {
         Self {
-            http: Client::new(),
+            http: build_http_client(false).unwrap_or_else(|_| Client::new()),
+            account_id: None,
             dc,
             remote_account_id,
             client_id,
             client_secret,
-            refresh_token,
+            refresh_token: Arc::new(Mutex::new(refresh_token)),
             token: Arc::new(Mutex::new(TokenState::default())),
         }
+    }
+
+    pub fn with_account_id(mut self, account_id: String) -> Self {
+        self.account_id = Some(account_id);
+        self
     }
 
     async fn access_token(&self) -> Result<String> {
@@ -379,6 +387,7 @@ impl ZohoProvider {
             }
         }
 
+        let current_refresh = self.refresh_token.lock().await.clone();
         let url = format!("{}/oauth/v2/token", accounts_base_url(&self.dc));
         let resp = self
             .http
@@ -387,7 +396,7 @@ impl ZohoProvider {
                 ("grant_type", "refresh_token"),
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
-                ("refresh_token", self.refresh_token.as_str()),
+                ("refresh_token", current_refresh.as_str()),
             ])
             .send()
             .await
@@ -400,6 +409,12 @@ impl ZohoProvider {
             guard.backoff_until = Some(Instant::now() + Duration::from_secs(90));
             guard.last_error = Some(msg.clone());
             bail!("{msg}");
+        }
+        if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
+            *self.refresh_token.lock().await = new_refresh.clone();
+            if let Some(ref acc_id) = self.account_id {
+                let _ = set_secret(&account_refresh_token_key(acc_id), &new_refresh);
+            }
         }
         let access_token = body
             .access_token
@@ -771,11 +786,15 @@ impl MailProvider for ZohoProvider {
         let base = mail_base_url(&self.dc);
         let content_url = format!(
             "{base}/api/accounts/{}/folders/{}/messages/{}/content",
-            self.remote_account_id, remote_folder_id, remote_message_id
+            urlencoding::encode(&self.remote_account_id),
+            urlencoding::encode(remote_folder_id),
+            urlencoding::encode(remote_message_id),
         );
         let att_url = format!(
             "{base}/api/accounts/{}/folders/{}/messages/{}/attachmentinfo?includeInline=true",
-            self.remote_account_id, remote_folder_id, remote_message_id
+            urlencoding::encode(&self.remote_account_id),
+            urlencoding::encode(remote_folder_id),
+            urlencoding::encode(remote_message_id),
         );
 
         let auth = Self::auth_header(&token);
@@ -962,10 +981,10 @@ impl MailProvider for ZohoProvider {
         let url = format!(
             "{}/api/accounts/{}/folders/{}/messages/{}/attachments/{}",
             mail_base_url(&self.dc),
-            self.remote_account_id,
-            remote_folder_id,
-            remote_message_id,
-            remote_attachment_id
+            urlencoding::encode(&self.remote_account_id),
+            urlencoding::encode(remote_folder_id),
+            urlencoding::encode(remote_message_id),
+            urlencoding::encode(remote_attachment_id),
         );
         let resp = self
             .http
@@ -1073,9 +1092,9 @@ impl MailProvider for ZohoProvider {
         let url = format!(
             "{}/api/accounts/{}/folders/{}/messages/{}",
             mail_base_url(&self.dc),
-            self.remote_account_id,
-            remote_folder_id,
-            remote_message_id
+            urlencoding::encode(&self.remote_account_id),
+            urlencoding::encode(remote_folder_id),
+            urlencoding::encode(remote_message_id),
         );
         let resp = self
             .http

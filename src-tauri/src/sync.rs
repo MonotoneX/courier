@@ -37,13 +37,16 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
             let refresh_token = get_secret(&account_refresh_token_key(&account.id))?
                 .context("Zoho refresh token not found in OS keyring")?;
             let dc = account.dc.clone().unwrap_or_else(|| "com".to_string());
-            Ok(Box::new(ZohoProvider::new(
-                dc,
-                account.remote_account_id.clone(),
-                client_id,
-                client_secret,
-                refresh_token,
-            )))
+            Ok(Box::new(
+                ZohoProvider::new(
+                    dc,
+                    account.remote_account_id.clone(),
+                    client_id,
+                    client_secret,
+                    refresh_token,
+                )
+                .with_account_id(account.id.clone()),
+            ))
         }
         ProviderKind::Google => {
             let client_id = get_secret(&provider_client_id_key("google"))?
@@ -52,11 +55,10 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
                 .context("Google OAuth Client Secret not found in OS keyring")?;
             let refresh_token = get_secret(&account_refresh_token_key(&account.id))?
                 .context("Google refresh token not found in OS keyring")?;
-            Ok(Box::new(GoogleProvider::new(
-                client_id,
-                client_secret,
-                refresh_token,
-            )))
+            Ok(Box::new(
+                GoogleProvider::new(client_id, client_secret, refresh_token)
+                    .with_account_id(account.id.clone()),
+            ))
         }
         ProviderKind::Microsoft365 => {
             let client_id = get_secret(&provider_client_id_key("microsoft365"))?
@@ -70,12 +72,10 @@ pub fn build_provider(account: &Account) -> Result<Box<dyn MailProvider>> {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "common".to_string());
-            Ok(Box::new(MicrosoftProvider::new(
-                tenant,
-                client_id,
-                client_secret,
-                refresh_token,
-            )))
+            Ok(Box::new(
+                MicrosoftProvider::new(tenant, client_id, client_secret, refresh_token)
+                    .with_account_id(account.id.clone()),
+            ))
         }
         ProviderKind::Imap => {
             let cfg_json = account

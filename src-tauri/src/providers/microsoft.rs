@@ -14,8 +14,9 @@ use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    extract_inline_data_images, strip_html_tags,
+    build_http_client, extract_inline_data_images, strip_html_tags,
 };
+use crate::secrets::{account_refresh_token_key, set_secret};
 
 pub const MS_OAUTH_SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send Contacts.Read";
 
@@ -192,7 +193,7 @@ pub async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<MicrosoftOAuthTokens> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let t = normalized_tenant(tenant);
     let url = format!(
         "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
@@ -239,7 +240,7 @@ pub async fn exchange_code(
 }
 
 pub async fn fetch_profile(access_token: &str) -> Result<MicrosoftProfile> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let resp = http
         .get(format!("{GRAPH_BASE}/me"))
         .bearer_auth(access_token)
@@ -271,10 +272,11 @@ pub async fn fetch_profile(access_token: &str) -> Result<MicrosoftProfile> {
 #[derive(Debug, Clone)]
 pub struct MicrosoftProvider {
     http: Client,
+    account_id: Option<String>,
     tenant: String,
     client_id: String,
     client_secret: String,
-    refresh_token: String,
+    refresh_token: Arc<Mutex<String>>,
     token: Arc<Mutex<Option<CachedToken>>>,
 }
 
@@ -287,13 +289,19 @@ impl MicrosoftProvider {
     ) -> Self {
         let tenant = normalized_tenant(&tenant).to_string();
         Self {
-            http: Client::new(),
+            http: build_http_client(false).unwrap_or_else(|_| Client::new()),
+            account_id: None,
             tenant,
             client_id,
             client_secret,
-            refresh_token,
+            refresh_token: Arc::new(Mutex::new(refresh_token)),
             token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_account_id(mut self, account_id: String) -> Self {
+        self.account_id = Some(account_id);
+        self
     }
 
     async fn access_token(&self) -> Result<String> {
@@ -303,6 +311,7 @@ impl MicrosoftProvider {
                 return Ok(tok.access_token.clone());
             }
         }
+        let current_refresh = self.refresh_token.lock().await.clone();
         let url = format!(
             "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
             urlencoding::encode(&self.tenant)
@@ -310,7 +319,7 @@ impl MicrosoftProvider {
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("client_id", self.client_id.as_str()),
-            ("refresh_token", self.refresh_token.as_str()),
+            ("refresh_token", current_refresh.as_str()),
             ("scope", MS_OAUTH_SCOPES),
         ];
         if !self.client_secret.is_empty() {
@@ -332,6 +341,12 @@ impl MicrosoftProvider {
         if let Some(err) = body.error {
             let desc = body.error_description.unwrap_or_default();
             bail!("Microsoft token refresh error ({status}): {err} {desc}");
+        }
+        if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
+            *self.refresh_token.lock().await = new_refresh.clone();
+            if let Some(ref acc_id) = self.account_id {
+                let _ = set_secret(&account_refresh_token_key(acc_id), &new_refresh);
+            }
         }
         let access_token = body
             .access_token
@@ -651,9 +666,6 @@ impl MailProvider for MicrosoftProvider {
 
         if let Some(ref mut html) = body_html {
             for att in &raw_atts {
-                if !att.is_inline {
-                    continue;
-                }
                 let Some(ref raw_cid) = att.content_id else {
                     continue;
                 };
@@ -869,6 +881,15 @@ impl MailProvider for MicrosoftProvider {
             if !list.is_empty() {
                 obj.insert("bccRecipients".into(), serde_json::Value::Array(list));
             }
+        }
+        if let Some(reply_to) = req.in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert(
+                "internetMessageHeaders".into(),
+                serde_json::json!([
+                    { "name": "In-Reply-To", "value": reply_to },
+                    { "name": "References", "value": reply_to },
+                ]),
+            );
         }
         if !req.attachments.is_empty() || !inline_images.is_empty() {
             let mut atts: Vec<serde_json::Value> = inline_images

@@ -19,8 +19,9 @@ use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    extract_inline_data_images, strip_html_tags,
+    build_http_client, extract_inline_data_images, strip_html_tags,
 };
+use crate::secrets::{account_refresh_token_key, set_secret};
 
 pub const GOOGLE_OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/contacts.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
 
@@ -212,7 +213,7 @@ pub async fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<GoogleOAuthTokens> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("client_id", client_id),
@@ -252,7 +253,7 @@ pub async fn exchange_code(
 }
 
 pub async fn fetch_profile(access_token: &str) -> Result<GoogleProfile> {
-    let http = Client::new();
+    let http = build_http_client(false)?;
     let resp = http
         .get(GOOGLE_USERINFO_URL)
         .bearer_auth(access_token)
@@ -301,21 +302,28 @@ pub async fn fetch_profile(access_token: &str) -> Result<GoogleProfile> {
 #[derive(Debug, Clone)]
 pub struct GoogleProvider {
     http: Client,
+    account_id: Option<String>,
     client_id: String,
     client_secret: String,
-    refresh_token: String,
+    refresh_token: Arc<Mutex<String>>,
     token: Arc<Mutex<Option<CachedToken>>>,
 }
 
 impl GoogleProvider {
     pub fn new(client_id: String, client_secret: String, refresh_token: String) -> Self {
         Self {
-            http: Client::new(),
+            http: build_http_client(false).unwrap_or_else(|_| Client::new()),
+            account_id: None,
             client_id,
             client_secret,
-            refresh_token,
+            refresh_token: Arc::new(Mutex::new(refresh_token)),
             token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_account_id(mut self, account_id: String) -> Self {
+        self.account_id = Some(account_id);
+        self
     }
 
     async fn access_token(&self) -> Result<String> {
@@ -325,10 +333,11 @@ impl GoogleProvider {
                 return Ok(tok.access_token.clone());
             }
         }
+        let current_refresh = self.refresh_token.lock().await.clone();
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("client_id", self.client_id.as_str()),
-            ("refresh_token", self.refresh_token.as_str()),
+            ("refresh_token", current_refresh.as_str()),
         ];
         if !self.client_secret.is_empty() {
             form.push(("client_secret", self.client_secret.as_str()));
@@ -349,6 +358,12 @@ impl GoogleProvider {
         if let Some(err) = body.error {
             let desc = body.error_description.unwrap_or_default();
             bail!("Google token refresh error ({status}): {err} {desc}");
+        }
+        if let Some(new_refresh) = body.refresh_token.filter(|s| !s.trim().is_empty()) {
+            *self.refresh_token.lock().await = new_refresh.clone();
+            if let Some(ref acc_id) = self.account_id {
+                let _ = set_secret(&account_refresh_token_key(acc_id), &new_refresh);
+            }
         }
         let access_token = body
             .access_token
@@ -481,25 +496,23 @@ fn walk_mime_part(part: &GmailPart, acc: &mut ParsedMimeTree) {
         if mime_lower == "text/html" {
             if let Some(data) = part.body.as_ref().and_then(|b| b.data.as_deref()) {
                 if let Ok(bytes) = decode_base64url(data) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        match &mut acc.body_html {
-                            Some(existing) => existing.push_str(&text),
-                            None => acc.body_html = Some(text),
-                        }
+                    let text = String::from_utf8_lossy(&bytes);
+                    match &mut acc.body_html {
+                        Some(existing) => existing.push_str(&text),
+                        None => acc.body_html = Some(text.into_owned()),
                     }
                 }
             }
         } else if mime_lower == "text/plain" {
             if let Some(data) = part.body.as_ref().and_then(|b| b.data.as_deref()) {
                 if let Ok(bytes) = decode_base64url(data) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        match &mut acc.body_text {
-                            Some(existing) => {
-                                existing.push('\n');
-                                existing.push_str(&text);
-                            }
-                            None => acc.body_text = Some(text),
+                    let text = String::from_utf8_lossy(&bytes);
+                    match &mut acc.body_text {
+                        Some(existing) => {
+                            existing.push('\n');
+                            existing.push_str(&text);
                         }
+                        None => acc.body_text = Some(text.into_owned()),
                     }
                 }
             }
@@ -1131,6 +1144,11 @@ impl MailProvider for GoogleProvider {
         );
         let payload = if dest_remote_folder_id.eq_ignore_ascii_case("ARCHIVE") {
             serde_json::json!({ "removeLabelIds": ["INBOX"] })
+        } else if dest_remote_folder_id.eq_ignore_ascii_case("INBOX") {
+            serde_json::json!({
+                "addLabelIds": ["INBOX"],
+                "removeLabelIds": ["TRASH", "SPAM"],
+            })
         } else {
             serde_json::json!({
                 "addLabelIds": [dest_remote_folder_id],

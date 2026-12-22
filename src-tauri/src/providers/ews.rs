@@ -12,7 +12,7 @@ use crate::models::{AttachmentMeta, ContactInput, EwsProviderConfig, SendMailReq
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    extract_inline_data_images,
+    build_http_client, extract_inline_data_images,
 };
 
 #[derive(Debug, Clone)]
@@ -24,9 +24,7 @@ pub struct EwsProvider {
 
 impl EwsProvider {
     pub fn new(config: EwsProviderConfig, password: String) -> Result<Self> {
-        let http = Client::builder()
-            .danger_accept_invalid_certs(config.accept_invalid_certs)
-            .build()
+        let http = build_http_client(config.accept_invalid_certs)
             .context("failed to build EWS HTTP client")?;
         Ok(Self {
             http,
@@ -66,6 +64,10 @@ impl EwsProvider {
         if !status.is_success() {
             let excerpt: String = text.chars().take(300).collect();
             bail!("EWS request failed ({status}): {excerpt}");
+        }
+        if text.contains("ResponseClass=\"Error\"") || text.contains(":Fault>") {
+            let excerpt: String = text.chars().take(400).collect();
+            bail!("EWS SOAP error: {excerpt}");
         }
         Ok(text)
     }
@@ -618,13 +620,22 @@ impl MailProvider for EwsProvider {
         };
 
         let render_recips = |raw: &str| -> String {
-            raw.split(',')
+            raw.split([',', ';'])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|addr| {
+                    let email_only = if let (Some(lt), Some(gt)) = (addr.rfind('<'), addr.rfind('>')) {
+                        if lt < gt {
+                            addr[lt + 1..gt].trim()
+                        } else {
+                            addr
+                        }
+                    } else {
+                        addr
+                    };
                     format!(
                         "<t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox>",
-                        xml_escape(addr)
+                        xml_escape(email_only)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -662,8 +673,9 @@ impl MailProvider for EwsProvider {
             }
             for a in &req.attachments {
                 items.push_str(&format!(
-                    "<t:FileAttachment><t:Name>{}</t:Name><t:Content>{}</t:Content></t:FileAttachment>",
+                    "<t:FileAttachment><t:Name>{}</t:Name><t:ContentType>{}</t:ContentType><t:Content>{}</t:Content></t:FileAttachment>",
                     xml_escape(&a.filename),
+                    xml_escape(&a.content_type),
                     a.data_base64
                 ));
             }
@@ -735,8 +747,27 @@ impl MailProvider for EwsProvider {
                     }
                     cur_tag = tag;
                 }
+                Ok(Event::Empty(e)) if in_contact => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "ItemId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                id = attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    }
+                }
                 Ok(Event::Text(t)) if in_contact => {
                     let txt = t.unescape().unwrap_or_default().into_owned();
+                    match cur_tag.as_str() {
+                        "DisplayName" => name.push_str(&txt),
+                        "CompanyName" => company.push_str(&txt),
+                        "Entry" if email.is_empty() && txt.contains('@') => email = txt.trim().to_string(),
+                        _ => {}
+                    }
+                }
+                Ok(Event::CData(c)) if in_contact => {
+                    let txt = String::from_utf8_lossy(c.as_ref()).into_owned();
                     match cur_tag.as_str() {
                         "DisplayName" => name.push_str(&txt),
                         "CompanyName" => company.push_str(&txt),

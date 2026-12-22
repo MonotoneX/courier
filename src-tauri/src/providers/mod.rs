@@ -8,6 +8,35 @@ use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use std::time::Duration;
+
+pub(crate) fn build_http_client(accept_invalid_certs: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45));
+    if accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    Ok(builder.build()?)
+}
+
+pub(crate) fn replace_cid_case_insensitive(html: &str, cid: &str, replacement: &str) -> String {
+    let needle = format!("cid:{}", cid.to_ascii_lowercase());
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0;
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        out.push_str(&html[last..start]);
+        out.push_str(replacement);
+        last = end;
+        search_from = end;
+    }
+    out.push_str(&html[last..]);
+    out
+}
 
 use crate::models::{AttachmentMeta, ContactInput, SendMailRequest};
 
@@ -146,7 +175,7 @@ pub(crate) fn extract_inline_data_images(html: &str) -> (String, Vec<ExtractedIn
     let mut rest = html;
     let mut counter: usize = 0;
 
-    while let Some(pos) = rest.find("data:image/") {
+    while let Some(pos) = rest.to_ascii_lowercase().find("data:image/") {
         // Ensure we are inside a quoted attribute (e.g. src="data:image/..." or src='data:image/...')
         let before = &rest[..pos];
         let quote_char = before.chars().last().filter(|&c| c == '"' || c == '\'');

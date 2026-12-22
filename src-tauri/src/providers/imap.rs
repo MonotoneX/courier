@@ -26,7 +26,7 @@ use crate::models::{AttachmentMeta, ImapProviderConfig, SendMailRequest};
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    extract_inline_data_images,
+    extract_inline_data_images, replace_cid_case_insensitive, strip_html_tags,
 };
 
 pub const IMAP_ID_SEP: char = '\x1f';
@@ -181,9 +181,13 @@ impl ImapProvider {
 
     async fn connect(&self) -> Result<ImapSession> {
         let addr = format!("{}:{}", self.config.imap_host, self.config.imap_port);
-        let tcp = TcpStream::connect(&addr)
-            .await
-            .with_context(|| format!("failed to connect to IMAP server {addr}"))?;
+        let tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            TcpStream::connect(&addr),
+        )
+        .await
+        .with_context(|| format!("timed out connecting to IMAP server {addr}"))?
+        .with_context(|| format!("failed to connect to IMAP server {addr}"))?;
 
         let tls_mode = self.config.imap_tls.to_ascii_lowercase();
         let client = match tls_mode.as_str() {
@@ -192,10 +196,13 @@ impl ImapProvider {
                 let connector = TlsConnector::from(tls_cfg);
                 let server_name = ServerName::try_from(self.config.imap_host.clone())
                     .map_err(|_| anyhow!("invalid IMAP server host '{}'", self.config.imap_host))?;
-                let tls_stream = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .context("IMAP implicit TLS handshake failed")?;
+                let tls_stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    connector.connect(server_name, tcp),
+                )
+                .await
+                .context("IMAP implicit TLS handshake timed out")?
+                .context("IMAP implicit TLS handshake failed")?;
                 let mut c = async_imap::Client::new(ImapStream::Tls(Box::new(tls_stream)));
                 c.read_response().await.context("missing IMAP greeting")??;
                 c
@@ -215,10 +222,13 @@ impl ImapProvider {
                 let connector = TlsConnector::from(tls_cfg);
                 let server_name = ServerName::try_from(self.config.imap_host.clone())
                     .map_err(|_| anyhow!("invalid IMAP server host '{}'", self.config.imap_host))?;
-                let tls_stream = connector
-                    .connect(server_name, tcp_inner)
-                    .await
-                    .context("IMAP STARTTLS handshake failed")?;
+                let tls_stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    connector.connect(server_name, tcp_inner),
+                )
+                .await
+                .context("IMAP STARTTLS handshake timed out")?
+                .context("IMAP STARTTLS handshake failed")?;
                 async_imap::Client::new(ImapStream::Tls(Box::new(tls_stream)))
             }
             "none" | "plain" => {
@@ -562,7 +572,7 @@ impl MailProvider for ImapProvider {
             .ok_or_else(|| anyhow!("failed to parse RFC 822 MIME message"))?;
 
         let mut html = parsed.body_html(0).map(|s| s.into_owned());
-        let plain = parsed.body_text(0).map(|s| s.into_owned());
+        let mut plain = parsed.body_text(0).map(|s| s.into_owned());
 
         let mut cid_map: HashMap<String, String> = HashMap::new();
         let mut attachments = Vec::new();
@@ -611,8 +621,11 @@ impl MailProvider for ImapProvider {
 
         if let Some(ref mut h) = html {
             for (cid, uri) in &cid_map {
-                *h = h.replace(&format!("cid:{cid}"), uri);
+                *h = replace_cid_case_insensitive(h, cid, uri);
             }
+        }
+        if plain.is_none() {
+            plain = html.as_deref().map(strip_html_tags);
         }
 
         Ok(RemoteMessageBody {
@@ -695,15 +708,22 @@ impl MailProvider for ImapProvider {
         let (folder, uid) = decode_imap_remote_id(remote_message_id)?;
         let mut session = self.connect().await?;
         session.select(folder).await?;
-        session
-            .uid_copy(uid.to_string(), dest_remote_folder_id)
-            .await?;
-        let stream = session
-            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
-            .await?;
-        let _: Vec<_> = stream.try_collect().await?;
-        let expunge_stream = session.expunge().await?;
-        let _: Vec<_> = expunge_stream.try_collect().await?;
+        if session
+            .uid_mv(uid.to_string(), dest_remote_folder_id)
+            .await
+            .is_err()
+        {
+            session
+                .uid_copy(uid.to_string(), dest_remote_folder_id)
+                .await?;
+            let stream = session
+                .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+                .await?;
+            let _: Vec<_> = stream.try_collect().await?;
+            if let Ok(expunge_stream) = session.uid_expunge(uid.to_string()).await {
+                let _: Vec<_> = expunge_stream.try_collect().await?;
+            }
+        }
         let _ = session.logout().await;
         Ok(())
     }
@@ -721,8 +741,9 @@ impl MailProvider for ImapProvider {
             .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
             .await?;
         let _: Vec<_> = stream.try_collect().await?;
-        let expunge_stream = session.expunge().await?;
-        let _: Vec<_> = expunge_stream.try_collect().await?;
+        if let Ok(expunge_stream) = session.uid_expunge(uid.to_string()).await {
+            let _: Vec<_> = expunge_stream.try_collect().await?;
+        }
         let _ = session.logout().await;
         Ok(())
     }
@@ -732,34 +753,37 @@ impl MailProvider for ImapProvider {
             .from(from_address.parse().context("invalid From address")?)
             .subject(&req.subject);
 
-        for to in req.to.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for to in req.to.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
             builder = builder.to(to.parse().with_context(|| format!("invalid To '{to}'"))?);
         }
         if let Some(cc_list) = &req.cc {
-            for cc in cc_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for cc in cc_list.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
                 builder = builder.cc(cc.parse().with_context(|| format!("invalid Cc '{cc}'"))?);
             }
         }
         if let Some(bcc_list) = &req.bcc {
-            for bcc in bcc_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for bcc in bcc_list.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
                 builder = builder.bcc(bcc.parse().with_context(|| format!("invalid Bcc '{bcc}'"))?);
             }
         }
         if let Some(reply_to) = &req.in_reply_to {
             if !reply_to.trim().is_empty() {
-                builder = builder.in_reply_to(reply_to.clone());
+                builder = builder
+                    .in_reply_to(reply_to.clone())
+                    .references(reply_to.clone());
             }
         }
 
         let (body_html, inline_images) = extract_inline_data_images(&req.body_html);
+        let plain_fallback = req
+            .body_text
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| strip_html_tags(&body_html));
         let html_part = SinglePart::html(body_html);
-        let body_multi = if let Some(text) = &req.body_text {
-            MultiPart::alternative()
-                .singlepart(SinglePart::plain(text.clone()))
-                .singlepart(html_part)
-        } else {
-            MultiPart::alternative().singlepart(html_part)
-        };
+        let body_multi = MultiPart::alternative()
+            .singlepart(SinglePart::plain(plain_fallback))
+            .singlepart(html_part);
 
         let body_part = if inline_images.is_empty() {
             body_multi
@@ -790,10 +814,13 @@ impl MailProvider for ImapProvider {
         };
 
         if req.is_draft {
-            // Append to Drafts folder if present
+            // Append to Drafts folder with \Draft flag
             let raw = email.formatted();
             let mut session = self.connect().await?;
-            let _ = session.append("Drafts", None, None, &raw).await;
+            session
+                .append("Drafts", Some("(\\Draft)"), None, &raw)
+                .await
+                .context("failed to append draft to IMAP Drafts folder")?;
             let _ = session.logout().await;
             return Ok(());
         }
@@ -818,6 +845,7 @@ impl MailProvider for ImapProvider {
         let creds = Credentials::new(self.config.username.clone(), self.password.clone());
         let mailer = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.config.smtp_host)
             .port(self.config.smtp_port)
+            .timeout(Some(std::time::Duration::from_secs(30)))
             .tls(tls)
             .credentials(creds)
             .build();
