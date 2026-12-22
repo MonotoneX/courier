@@ -85,14 +85,19 @@ const SCALE_PRESETS = [
 
 const SHORTCUTS = [
   { keys: "C", desc: "Compose new message" },
+  { keys: "r / a / f", desc: "Reply / Reply All / Forward open thread" },
   { keys: "Ctrl + K", desc: "Open Command Palette" },
   { keys: "Ctrl + ,", desc: "Open Settings" },
+  { keys: "Ctrl + W", desc: "Close active tab" },
+  { keys: "Ctrl + Tab / Shift+Tab", desc: "Cycle tabs forward / backward" },
+  { keys: "Ctrl + 1–9", desc: "Jump directly to tab 1–9" },
   { keys: "/", desc: "Focus mail search" },
   { keys: "j / k", desc: "Next / previous thread" },
   { keys: "e", desc: "Archive selected thread" },
-  { keys: "#", desc: "Move selected thread to Trash" },
+  { keys: "# / Del", desc: "Move selected thread to Trash" },
   { keys: "s", desc: "Star / unstar selected thread" },
   { keys: "u", desc: "Toggle read / unread" },
+  { keys: "Esc", desc: "Close thread / clear selection" },
   { keys: "Ctrl + Enter", desc: "Send message in composer" },
 ];
 

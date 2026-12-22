@@ -1284,6 +1284,31 @@ impl MailProvider for GoogleProvider {
         }
         Ok(out)
     }
+
+    async fn create_remote_contact(&self, input: &ContactInput) -> Result<Option<String>> {
+        let token = self.access_token().await?;
+        let payload = serde_json::json!({
+            "names": [{ "givenName": if input.name.is_empty() { &input.email } else { &input.name } }],
+            "emailAddresses": [{ "value": input.email }],
+            "phoneNumbers": if input.phone.is_empty() { serde_json::json!([]) } else { serde_json::json!([{ "value": input.phone }]) },
+            "organizations": if input.company.is_empty() { serde_json::json!([]) } else { serde_json::json!([{ "name": input.company }]) },
+        });
+        let resp = self
+            .http
+            .post("https://people.googleapis.com/v1/people:createContact")
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        Ok(body
+            .get("resourceName")
+            .and_then(|v| v.as_str())
+            .map(str::to_string))
+    }
 }
 
 #[cfg(test)]

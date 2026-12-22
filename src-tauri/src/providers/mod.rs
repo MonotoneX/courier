@@ -117,6 +117,11 @@ pub trait MailProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Optional two-way contact push to remote provider; returns remote contact ID if created.
+    async fn create_remote_contact(&self, _input: &ContactInput) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     async fn create_folder(&self, _name: &str) -> Result<RemoteFolder> {
         anyhow::bail!("Creating folders is not supported for this provider")
     }

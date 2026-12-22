@@ -2204,7 +2204,30 @@ pub fn save_contact(state: State<'_, Arc<AppState>>, input: ContactInput) -> App
     if input.email.trim().is_empty() {
         return Err(AppError::Message("Contact email is required".into()));
     }
-    Ok(state.db.upsert_contact(&input, "local", None)?)
+    let is_new = input.id.is_none();
+    let saved = state.db.upsert_contact(&input, "local", None)?;
+    if is_new {
+        if let Some(acc_id) = input.account_id.clone() {
+            let st_bg = state.inner().clone();
+            let input_clone = input.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(Some(account)) = st_bg.db.get_account(&acc_id) {
+                    if let Ok(provider) = st_bg.provider_for(&account) {
+                        if let Ok(Some(remote_id)) =
+                            provider.create_remote_contact(&input_clone).await
+                        {
+                            let _ = st_bg.db.upsert_contact(
+                                &input_clone,
+                                account.provider.as_str(),
+                                Some(&remote_id),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]

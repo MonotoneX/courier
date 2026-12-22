@@ -1,16 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   ArrowLeft,
   Building2,
+  Download,
   Mail,
   Phone,
   Plus,
   Search,
   Trash2,
+  Upload,
   User,
   Users,
 } from "lucide-react";
+import { api } from "@/lib/ipc";
 import {
   useContacts,
   useDeleteContact,
@@ -146,6 +149,122 @@ export function ContactsView() {
     });
   };
 
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportVcard = () => {
+    if (contacts.length === 0) {
+      showToast("No contacts to export", "error");
+      return;
+    }
+    const vcards = contacts
+      .map((c) =>
+        [
+          "BEGIN:VCARD",
+          "VERSION:3.0",
+          `FN:${(c.name || c.email).replace(/\r?\n/g, " ")}`,
+          `EMAIL;TYPE=INTERNET:${c.email}`,
+          c.phone ? `TEL:${c.phone}` : null,
+          c.company ? `ORG:${c.company}` : null,
+          c.notes ? `NOTE:${c.notes.replace(/\r?\n/g, "\\n")}` : null,
+          "END:VCARD",
+        ]
+          .filter(Boolean)
+          .join("\r\n"),
+      )
+      .join("\r\n");
+    const blob = new Blob([vcards], { type: "text/vcard;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "courier-contacts.vcf";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`Exported ${contacts.length} contact(s) as vCard`, "success");
+  };
+
+  const handleImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported: Array<{
+        name: string;
+        email: string;
+        phone: string;
+        company: string;
+        notes: string;
+      }> = [];
+
+      if (
+        file.name.toLowerCase().endsWith(".vcf") ||
+        text.includes("BEGIN:VCARD")
+      ) {
+        const blocks = text.split(/BEGIN:VCARD/i).slice(1);
+        for (const block of blocks) {
+          const lines = block.split(/\r?\n/);
+          let name = "";
+          let email = "";
+          let phone = "";
+          let company = "";
+          let notes = "";
+          for (const line of lines) {
+            const idx = line.indexOf(":");
+            if (idx === -1) continue;
+            const key = line.slice(0, idx).toUpperCase().split(";")[0];
+            const val = line.slice(idx + 1).trim();
+            if (key === "FN" && !name) name = val;
+            else if (key === "EMAIL" && !email) email = val;
+            else if (key === "TEL" && !phone) phone = val;
+            else if (key === "ORG" && !company) company = val;
+            else if (key === "NOTE" && !notes) notes = val.replace(/\\n/g, "\n");
+          }
+          if (email.includes("@")) {
+            imported.push({ name, email, phone, company, notes });
+          }
+        }
+      } else {
+        // Simple CSV: name,email,phone,company,notes (optional header row)
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        for (let i = 0; i < lines.length; i++) {
+          const cols = lines[i]!.split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+          if (i === 0 && cols.some((c) => c.toLowerCase() === "email")) continue;
+          const emailCol = cols.find((c) => c.includes("@")) ?? "";
+          if (!emailCol) continue;
+          const emailIdx = cols.indexOf(emailCol);
+          imported.push({
+            name: emailIdx === 0 ? "" : (cols[0] ?? ""),
+            email: emailCol,
+            phone: cols[emailIdx + 1] ?? "",
+            company: cols[emailIdx + 2] ?? "",
+            notes: cols[emailIdx + 3] ?? "",
+          });
+        }
+      }
+
+      if (imported.length === 0) {
+        showToast("No valid contacts found in file", "error");
+        return;
+      }
+
+      for (const c of imported) {
+        await api.saveContact({
+          id: null,
+          accountId: null,
+          ...c,
+        });
+      }
+      showToast(`Imported ${imported.length} contact(s)`, "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to import contacts",
+        "error",
+      );
+    } finally {
+      if (importInputRef.current) importInputRef.current.value = "";
+    }
+  };
+
   const showEditor = creating || selectedId !== null;
 
   return (
@@ -157,18 +276,45 @@ export function ContactsView() {
           showEditor ? "hidden md:flex" : "flex"
         } h-full w-full shrink-0 flex-col bg-bg md:w-72 md:border-r md:border-border lg:w-80`}
       >
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
+        <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-border px-3">
           <h2 className="text-sm font-semibold tracking-tight text-fg">
             Contacts
           </h2>
-          <button
-            type="button"
-            onClick={startNewContact}
-            className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg transition-opacity hover:opacity-90"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            New
-          </button>
+          <div className="flex items-center gap-1">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".vcf,.csv,text/vcard,text/csv"
+              className="hidden"
+              onChange={(e) => void handleImportFile(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              title="Import vCard (.vcf) or CSV"
+              aria-label="Import contacts"
+              className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={handleExportVcard}
+              title="Export contacts as vCard (.vcf)"
+              aria-label="Export contacts as vCard"
+              className="rounded-md border border-border bg-surface p-1.5 text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={startNewContact}
+              className="flex items-center gap-1 rounded-md bg-fg px-2.5 py-1 text-xs font-medium text-bg transition-opacity hover:opacity-90"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              New
+            </button>
+          </div>
         </div>
 
         <div className="shrink-0 border-b border-border p-2.5">

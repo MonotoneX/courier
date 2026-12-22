@@ -251,6 +251,16 @@ export function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key >= "1" && e.key <= "9") {
+        const idx = Number(e.key) - 1;
+        const allIds = ["mail", ...store.tabs.map((t) => t.id)];
+        if (idx < allIds.length) {
+          e.preventDefault();
+          store.setActiveTab(allIds[idx]!);
+          return;
+        }
+      }
+
       const currentTab = store.tabs.find((t) => t.id === store.activeTabId);
       if (
         !e.ctrlKey &&

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import DOMPurify from "dompurify";
@@ -8,10 +9,14 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
+  Code,
   Download,
   ExternalLink,
   Eye,
+  FileDown,
   FolderInput,
   Forward,
   ImageOff,
@@ -20,6 +25,7 @@ import {
   Moon,
   Paperclip,
   Pencil,
+  Printer,
   Reply,
   ReplyAll,
   ShieldAlert,
@@ -507,6 +513,8 @@ export function ThreadView({
   const deleteThreadPermanently = useDeleteThreadPermanently();
   const snoozeThread = useSnoozeThread();
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+  const [sourceModalMessage, setSourceModalMessage] =
+    useState<MessageDetail | null>(null);
   const bulkThreadAction = useBulkThreadAction();
 
   const messagesQuery = useThreadMessages(
@@ -633,11 +641,11 @@ export function ThreadView({
     }
   };
 
-  // Close open email on Escape when no input, modal, or multi-selection is active
+  // Keyboard shortcuts for open thread: Esc (close), r (Reply), a (Reply All), f (Forward)
   useEffect(() => {
     if (!selectedThread) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const el = document.activeElement;
       if (el instanceof HTMLElement) {
         const tag = el.tagName.toLowerCase();
@@ -655,20 +663,37 @@ export function ThreadView({
         store.commandPaletteOpen ||
         store.accountWizardOpen ||
         store.mobileSidebarOpen ||
-        previewData
+        previewData ||
+        sourceModalMessage
       ) {
         return;
       }
-      e.preventDefault();
-      if (overrideThread) {
-        store.closeTab(store.activeTabId);
-      } else {
-        store.setSelectedThread(null);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (overrideThread) {
+          store.closeTab(store.activeTabId);
+        } else {
+          store.setSelectedThread(null);
+        }
+        return;
+      }
+      const lastMsg = messages[messages.length - 1];
+      if (!lastMsg || selectedThread.threadId.startsWith("local-draft:")) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "r") {
+        e.preventDefault();
+        startReply("reply", lastMsg);
+      } else if (lower === "a") {
+        e.preventDefault();
+        startReply("replyAll", lastMsg);
+      } else if (lower === "f") {
+        e.preventDefault();
+        startReply("forward", lastMsg);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedThread, overrideThread, previewData]);
+  });
 
   // Clear per-message overrides whenever the global theme or email dark-mode preference changes
   useEffect(() => {
@@ -1405,6 +1430,114 @@ export function ThreadView({
             )}
           </button>
 
+          {messages.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                const allExpanded = messages.every(
+                  (m, idx) =>
+                    expandedMap[m.id] ?? (idx === messages.length - 1 || m.unread),
+                );
+                const next: Record<string, boolean> = {};
+                for (const m of messages) {
+                  next[m.id] = !allExpanded;
+                }
+                setExpandedMap(next);
+              }}
+              title="Expand / Collapse All"
+              aria-label="Expand or collapse all messages"
+              className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            >
+              {messages.every(
+                (m, idx) =>
+                  expandedMap[m.id] ?? (idx === messages.length - 1 || m.unread),
+              ) ? (
+                <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          {latestMessage && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const iframe = document.createElement("iframe");
+                  iframe.style.position = "fixed";
+                  iframe.style.right = "0";
+                  iframe.style.bottom = "0";
+                  iframe.style.width = "0";
+                  iframe.style.height = "0";
+                  iframe.style.border = "0";
+                  document.body.appendChild(iframe);
+                  const doc = iframe.contentDocument;
+                  if (doc) {
+                    const body = latestMessage.bodyHtml
+                      ? DOMPurify.sanitize(latestMessage.bodyHtml)
+                      : `<pre style="white-space:pre-wrap;font-family:system-ui">${escapeHtml(latestMessage.bodyText || latestMessage.snippet || "")}</pre>`;
+                    doc.open();
+                    doc.write(`<!doctype html><html><head><title>${escapeHtml(decodeHtmlEntities(threadSubject))}</title><style>body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#111}h1{font-size:18px;margin:0 0 8px}.meta{font-size:12px;color:#555;border-bottom:1px solid #ddd;padding-bottom:12px;margin-bottom:16px}</style></head><body><h1>${escapeHtml(decodeHtmlEntities(threadSubject))}</h1><div class="meta"><div><strong>From:</strong> ${escapeHtml(latestMessage.fromName || latestMessage.fromEmail)} &lt;${escapeHtml(latestMessage.fromEmail)}&gt;</div><div><strong>Date:</strong> ${escapeHtml(formatFullDate(latestMessage.receivedAt))}</div></div>${body}</body></html>`);
+                    doc.close();
+                    iframe.contentWindow?.focus();
+                    iframe.contentWindow?.print();
+                  }
+                  window.setTimeout(() => iframe.remove(), 1000);
+                }}
+                title="Print message"
+                aria-label="Print message"
+                className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const eml = [
+                    `From: ${latestMessage.fromName ? `"${latestMessage.fromName}" ` : ""}<${latestMessage.fromEmail}>`,
+                    `To: ${latestMessage.toAddrs}`,
+                    latestMessage.ccAddrs ? `Cc: ${latestMessage.ccAddrs}` : null,
+                    `Subject: ${decodeHtmlEntities(latestMessage.subject || "(No subject)")}`,
+                    `Date: ${new Date(latestMessage.receivedAt > 1e12 ? latestMessage.receivedAt : latestMessage.receivedAt * 1000).toUTCString()}`,
+                    "MIME-Version: 1.0",
+                    latestMessage.bodyHtml
+                      ? "Content-Type: text/html; charset=utf-8"
+                      : "Content-Type: text/plain; charset=utf-8",
+                    "",
+                    latestMessage.bodyHtml || latestMessage.bodyText || "",
+                  ]
+                    .filter((l) => l !== null)
+                    .join("\r\n");
+                  const blob = new Blob([eml], { type: "message/rfc822" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `${(decodeHtmlEntities(threadSubject) || "message").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 60)}.eml`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  showToast("Exported .eml file", "success");
+                }}
+                title="Export as .eml"
+                aria-label="Export message as .eml"
+                className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                <FileDown className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceModalMessage(latestMessage)}
+                title="View Headers & Source"
+                aria-label="View message headers and source"
+                className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                <Code className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </>
+          )}
+
           <div className="mx-0.5 h-4 w-px bg-border sm:mx-1" aria-hidden="true" />
 
           <button
@@ -1711,14 +1844,48 @@ export function ThreadView({
                           onPreviewInlineImage={handlePreviewInlineImage}
                         />
                       ) : (
-                        <pre
+                        <div
                           className="max-w-[75ch] overflow-x-auto p-4 whitespace-pre-wrap font-sans leading-relaxed text-fg"
                           style={{ fontSize: `${settings.readingFontSize}px` }}
                         >
                           {decodeHtmlEntities(
                             msg.bodyText || msg.snippet || "(Empty message)",
-                          )}
-                        </pre>
+                          )
+                            .split(/(https?:\/\/[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g)
+                            .map((part, partIdx) => {
+                              if (/^https?:\/\//i.test(part)) {
+                                return (
+                                  <a
+                                    key={partIdx}
+                                    href={part}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      void openUrl(part);
+                                    }}
+                                    className="text-accent underline underline-offset-2 hover:opacity-80"
+                                  >
+                                    {part}
+                                  </a>
+                                );
+                              }
+                              if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(part)) {
+                                return (
+                                  <a
+                                    key={partIdx}
+                                    href={`mailto:${part}`}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      openComposer({ mode: "new", to: part });
+                                    }}
+                                    className="text-accent underline underline-offset-2 hover:opacity-80"
+                                  >
+                                    {part}
+                                  </a>
+                                );
+                              }
+                              return <span key={partIdx}>{part}</span>;
+                            })}
+                        </div>
                       )}
                     </div>
 
@@ -1730,12 +1897,30 @@ export function ThreadView({
                         }}
                         className="border-t border-border bg-surface/50 px-4 py-3"
                       >
-                        <div className="mb-2 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
-                          <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>
-                            {visibleAttachments.length} Attachment
-                            {visibleAttachments.length > 1 ? "s" : ""}
-                          </span>
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                            <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {visibleAttachments.length} Attachment
+                              {visibleAttachments.length > 1 ? "s" : ""}
+                            </span>
+                          </div>
+                          {visibleAttachments.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void (async () => {
+                                  for (const att of visibleAttachments) {
+                                    await handleDownloadAttachment(msg, att);
+                                  }
+                                })();
+                              }}
+                              className="flex items-center gap-1 rounded border border-border bg-bg px-2 py-0.5 text-xs font-medium text-fg-muted hover:border-border-strong hover:text-fg"
+                            >
+                              <Download className="h-3 w-3" aria-hidden="true" />
+                              Download All
+                            </button>
+                          )}
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {visibleAttachments.map((att) => {
@@ -1833,6 +2018,56 @@ export function ThreadView({
           );
         }}
       />
+
+      <Dialog.Root
+        open={sourceModalMessage !== null}
+        onOpenChange={(isOpen) => !isOpen && setSourceModalMessage(null)}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed inset-4 z-50 flex flex-col overflow-hidden rounded-xl border border-border-strong bg-bg focus:outline-none sm:inset-10"
+          >
+            <div className="flex items-center justify-between border-b border-border bg-surface px-4 py-3">
+              <Dialog.Title className="text-sm font-semibold text-fg">
+                Message Headers &amp; Source
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="Close source viewer"
+                  className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            {sourceModalMessage && (
+              <pre className="flex-1 overflow-auto p-4 font-mono text-xs leading-relaxed text-fg whitespace-pre-wrap break-all">
+                {[
+                  `Message-ID (Remote): ${sourceModalMessage.remoteId}`,
+                  `Thread-ID: ${sourceModalMessage.threadId}`,
+                  `From: ${sourceModalMessage.fromName} <${sourceModalMessage.fromEmail}>`,
+                  `To: ${sourceModalMessage.toAddrs}`,
+                  sourceModalMessage.ccAddrs
+                    ? `Cc: ${sourceModalMessage.ccAddrs}`
+                    : null,
+                  `Date: ${formatFullDate(sourceModalMessage.receivedAt)}`,
+                  `Subject: ${decodeHtmlEntities(sourceModalMessage.subject)}`,
+                  "",
+                  "--- BODY SOURCE ---",
+                  sourceModalMessage.bodyHtml ||
+                    sourceModalMessage.bodyText ||
+                    "(Empty)",
+                ]
+                  .filter((l) => l !== null)
+                  .join("\n")}
+              </pre>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       <AttachmentPreviewModal
         preview={previewData}
