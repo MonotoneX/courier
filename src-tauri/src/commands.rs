@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
 use tracing::warn;
 use uuid::Uuid;
@@ -261,6 +262,11 @@ pub fn delete_account(
     state.evict_provider(&account_id);
     let _ = delete_secret(&account_refresh_token_key(&account_id));
     let _ = delete_secret(&account_password_key(&account_id));
+    let account_cache_dir = state
+        .paths
+        .attachments_cache_dir()
+        .join(sanitize_path_segment(&account_id));
+    let _ = fs::remove_dir_all(&account_cache_dir);
     state.db.delete_account(&account_id)?;
     let unread = state.db.total_unread_inbox().unwrap_or(0);
     update_tray_unread(&app, unread);
@@ -1405,6 +1411,101 @@ pub async fn send_mail(
     Ok(())
 }
 
+const MAX_LOCAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+fn sanitize_path_segment(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_attachment_filename(filename: &str) -> String {
+    let base = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn attachment_cache_path(
+    base_dir: &Path,
+    account_id: &str,
+    remote_message_id: &str,
+    remote_attachment_id: &str,
+    filename: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let mut hasher = Sha256::new();
+    hasher.update(remote_message_id.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(remote_attachment_id.as_bytes());
+    let hash = URL_SAFE_NO_PAD.encode(&hasher.finalize()[..12]);
+    let dir = base_dir
+        .join(sanitize_path_segment(account_id))
+        .join(hash);
+    fs::create_dir_all(&dir)?;
+    Ok(dir.join(sanitize_attachment_filename(filename)))
+}
+
+fn is_dangerous_executable(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "desktop"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "csh"
+                | "ksh"
+                | "run"
+                | "appimage"
+                | "exe"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "msi"
+                | "ps1"
+                | "vbs"
+                | "js"
+                | "jse"
+                | "scr"
+                | "pif"
+                | "command"
+        )
+    )
+}
+
 #[tauri::command]
 pub async fn download_attachment(
     state: State<'_, Arc<AppState>>,
@@ -1414,8 +1515,13 @@ pub async fn download_attachment(
     remote_attachment_id: String,
     filename: String,
 ) -> AppResult<String> {
-    let safe_name = filename.replace(['/', '\\'], "_");
-    let dest = state.paths.attachments_cache_dir().join(&safe_name);
+    let dest = attachment_cache_path(
+        &state.paths.attachments_cache_dir(),
+        &account_id,
+        &remote_message_id,
+        &remote_attachment_id,
+        &filename,
+    )?;
     if !dest.exists() {
         let account = state
             .db
@@ -1427,7 +1533,13 @@ pub async fn download_attachment(
             .await?;
         fs::write(&dest, bytes)?;
     }
-    let _ = open::that(&dest);
+    if is_dangerous_executable(&dest) {
+        if let Some(parent) = dest.parent() {
+            let _ = open::that(parent);
+        }
+    } else {
+        let _ = open::that(&dest);
+    }
     Ok(dest.display().to_string())
 }
 
@@ -1440,8 +1552,13 @@ pub async fn get_attachment_preview(
     remote_attachment_id: String,
     filename: String,
 ) -> AppResult<AttachmentPreviewData> {
-    let safe_name = filename.replace(['/', '\\'], "_");
-    let dest = state.paths.attachments_cache_dir().join(&safe_name);
+    let dest = attachment_cache_path(
+        &state.paths.attachments_cache_dir(),
+        &account_id,
+        &remote_message_id,
+        &remote_attachment_id,
+        &filename,
+    )?;
     let bytes = if dest.exists() {
         fs::read(&dest)?
     } else {
@@ -1467,19 +1584,29 @@ pub async fn get_attachment_preview(
 }
 
 fn read_local_attachment_file_sync(path: &Path) -> AppResult<LocalAttachmentFile> {
-    let filename = path
+    let canonical = fs::canonicalize(path)
+        .map_err(|err| AppError::Message(format!("Cannot access file: {err}")))?;
+    let filename = canonical
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .ok_or_else(|| AppError::Message("Invalid file path".into()))?;
 
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(&canonical)?;
     if meta.is_dir() {
         return Err(AppError::Message(format!("Cannot attach folder: {filename}")));
     }
+    if !meta.is_file() {
+        return Err(AppError::Message(format!("Cannot attach non-file: {filename}")));
+    }
+    if meta.len() > MAX_LOCAL_ATTACHMENT_BYTES {
+        return Err(AppError::Message(format!(
+            "Attachment '{filename}' exceeds the 25 MB size limit"
+        )));
+    }
 
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(&canonical)?;
     let size_bytes = bytes.len() as u64;
     let content_type = guess_mime_from_filename(&filename).to_string();
 

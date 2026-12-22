@@ -115,6 +115,31 @@ function sanitizeEmailHtml(
     }
   });
 
+  doc.querySelectorAll("source[srcset]").forEach((el) => {
+    const srcset = el.getAttribute("srcset") ?? "";
+    if (isRemoteUrl(srcset)) {
+      blockedRemote = true;
+      el.removeAttribute("srcset");
+    }
+  });
+
+  doc.querySelectorAll("video[poster]").forEach((el) => {
+    const poster = el.getAttribute("poster") ?? "";
+    if (isRemoteUrl(poster)) {
+      blockedRemote = true;
+      el.removeAttribute("poster");
+    }
+  });
+
+  doc.querySelectorAll("svg image").forEach((el) => {
+    const href = el.getAttribute("href") ?? el.getAttribute("xlink:href") ?? "";
+    if (isRemoteUrl(href)) {
+      blockedRemote = true;
+      el.removeAttribute("href");
+      el.removeAttribute("xlink:href");
+    }
+  });
+
   doc.querySelectorAll("[background]").forEach((el) => {
     const bg = el.getAttribute("background") ?? "";
     if (isRemoteUrl(bg)) {
@@ -129,12 +154,31 @@ function sanitizeEmailHtml(
       blockedRemote = true;
       el.setAttribute(
         "style",
-        style.replace(/url\s*\([^)]*\)/gi, "none"),
+        style.replace(/url\s*\(\s*['"]?\s*(?:https?:)?\/\/[^)]*\)/gi, "none"),
       );
     }
   });
 
-  return { html: doc.body.innerHTML, blockedRemote };
+  doc.querySelectorAll("style").forEach((styleEl) => {
+    const css = styleEl.textContent ?? "";
+    let next = css;
+    if (/@import\b/i.test(next)) {
+      blockedRemote = true;
+      next = next.replace(/@import\b[^;]*;?/gi, "");
+    }
+    if (/url\s*\(\s*['"]?\s*(https?:)?\/\//i.test(next)) {
+      blockedRemote = true;
+      next = next.replace(/url\s*\(\s*['"]?\s*(?:https?:)?\/\/[^)]*\)/gi, "none");
+    }
+    if (next !== css) {
+      styleEl.textContent = next;
+    }
+  });
+
+  const headStyles = Array.from(doc.head.querySelectorAll("style"))
+    .map((el) => el.outerHTML)
+    .join("");
+  return { html: `${headStyles}${doc.body.innerHTML}`, blockedRemote };
 }
 
 /**

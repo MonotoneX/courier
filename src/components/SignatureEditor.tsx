@@ -108,17 +108,30 @@ export function SignatureEditor({
   const handleSetLink = () => {
     if (!editor) return;
     const prev = editor.getAttributes("link").href as string | undefined;
-    const url = window.prompt("Enter link URL", prev || "https://");
-    if (url === null) return;
-    if (url.trim() === "") {
+    const raw = window.prompt("Enter link URL", prev || "https://");
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    if (trimmed === "") {
       editor.chain().focus().extendMarkRange("link").unsetLink().run();
-    } else {
+      return;
+    }
+    const candidate = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    try {
+      const parsed = new URL(candidate);
+      if (!["http:", "https:", "mailto:"].includes(parsed.protocol)) {
+        showToast("Only http, https, and mailto links are allowed", "error");
+        return;
+      }
       editor
         .chain()
         .focus()
         .extendMarkRange("link")
-        .setLink({ href: url.trim() })
+        .setLink({ href: parsed.href })
         .run();
+    } catch {
+      showToast("Please enter a valid URL", "error");
     }
   };
 

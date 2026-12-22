@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -221,10 +221,13 @@ impl ImapProvider {
                     .context("IMAP STARTTLS handshake failed")?;
                 async_imap::Client::new(ImapStream::Tls(Box::new(tls_stream)))
             }
-            _ => {
+            "none" | "plain" => {
                 let mut c = async_imap::Client::new(ImapStream::Plain(tcp));
                 c.read_response().await.context("missing IMAP greeting")??;
                 c
+            }
+            other => {
+                bail!("unsupported IMAP TLS mode '{other}' (expected implicit, starttls, or none)");
             }
         };
 
@@ -806,7 +809,10 @@ impl MailProvider for ImapProvider {
         let tls = match self.config.smtp_tls.to_ascii_lowercase().as_str() {
             "implicit" | "tls" | "ssl" => Tls::Wrapper(tls_params),
             "starttls" => Tls::Required(tls_params),
-            _ => Tls::None,
+            "none" | "plain" => Tls::None,
+            other => {
+                bail!("unsupported SMTP TLS mode '{other}' (expected implicit, starttls, or none)");
+            }
         };
 
         let creds = Credentials::new(self.config.username.clone(), self.password.clone());

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Switch from "@radix-ui/react-switch";
 import {
@@ -281,6 +281,20 @@ export function AccountWizard() {
   const isZohoConfigured = zohoCred?.configured ?? false;
   const isGoogleConfigured = googleCred?.configured ?? false;
   const isMsConfigured = msCred?.configured ?? false;
+
+  // Clear sensitive passwords and secrets whenever the wizard closes
+  useEffect(() => {
+    if (!open) {
+      setEditingOAuthFor(null);
+      setClientId("");
+      setClientSecret("");
+      setSelfClientCode("");
+      setYahooPassword("");
+      setProtonPassword("");
+      setImapPassword("");
+      setEwsPassword("");
+    }
+  }, [open]);
 
   const selectProvider = (id: WizardProviderId) => {
     setSelectedProvider(id);
