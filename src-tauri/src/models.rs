@@ -387,6 +387,7 @@ pub struct AppSettings {
     pub sync_interval_secs: u64,
     pub quick_sync_interval_secs: u64,
     pub warn_missing_attachment: bool,
+    pub prefetch_emails: bool,
 }
 
 impl Default for AppSettings {
@@ -406,6 +407,7 @@ impl Default for AppSettings {
             sync_interval_secs: 60,
             quick_sync_interval_secs: 15,
             warn_missing_attachment: true,
+            prefetch_emails: true,
         }
     }
 }

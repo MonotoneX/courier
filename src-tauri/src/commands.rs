@@ -2348,6 +2348,7 @@ mod tests {
             sync_interval_secs: 1,
             quick_sync_interval_secs: 2,
             warn_missing_attachment: true,
+            prefetch_emails: true,
         };
         let clean = sanitize_imported_settings(raw);
         assert_eq!(clean.theme, "dark");

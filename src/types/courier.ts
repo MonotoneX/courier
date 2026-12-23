@@ -288,6 +288,7 @@ export interface AppSettings {
   syncIntervalSecs: number;
   quickSyncIntervalSecs: number;
   warnMissingAttachment: boolean;
+  prefetchEmails: boolean;
 }
 
 export interface AttachmentPreviewData {

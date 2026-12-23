@@ -45,6 +45,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   syncIntervalSecs: 60,
   quickSyncIntervalSecs: 15,
   warnMissingAttachment: true,
+  prefetchEmails: true,
 };
 
 export const queryKeys = {

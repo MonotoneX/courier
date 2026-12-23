@@ -410,52 +410,60 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         .set_account_last_synced(&account.id, Utc::now().timestamp())?;
 
     // Background-prefetch the 25 most recent uncached Inbox/Sent message bodies
-    // so clicking recent threads opens instantaneously from SQLite.
-    if let Ok(uncached) = state.db.list_uncached_inbox_messages(&account.id, 25) {
-        if !uncached.is_empty() {
-            let db_clone = state.db.clone();
-            let prov = provider.clone();
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                let mut set = tokio::task::JoinSet::new();
-                for (local_id, remote_folder_id, remote_id) in uncached {
-                    let p = prov.clone();
-                    let db = db_clone.clone();
-                    let s = sem.clone();
-                    set.spawn(async move {
-                        let _permit = s.acquire().await;
-                        if let Ok(body) = p
-                            .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
-                            .await
-                        {
-                            let snippet = body
-                                .body_text
-                                .as_deref()
-                                .map(|t| t.chars().take(180).collect::<String>())
-                                .unwrap_or_default();
-                            let _ = db.update_message_body(
-                                &local_id,
-                                body.body_html.as_deref(),
-                                body.body_text.as_deref(),
-                                &snippet,
-                            );
-                            let _ = db.replace_message_attachments(&local_id, &body.attachments);
-                            return true;
-                        }
-                        false
-                    });
-                }
-                let mut updated_any = false;
-                while let Some(res) = set.join_next().await {
-                    if matches!(res, Ok(true)) {
-                        updated_any = true;
+    // so clicking recent threads opens instantaneously from SQLite (when enabled).
+    let prefetch_enabled = state
+        .settings
+        .lock()
+        .map(|s| s.prefetch_emails)
+        .unwrap_or(true);
+    if prefetch_enabled {
+        if let Ok(uncached) = state.db.list_uncached_inbox_messages(&account.id, 25) {
+            if !uncached.is_empty() {
+                let db_clone = state.db.clone();
+                let prov = provider.clone();
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let mut set = tokio::task::JoinSet::new();
+                    for (local_id, remote_folder_id, remote_id) in uncached {
+                        let p = prov.clone();
+                        let db = db_clone.clone();
+                        let s = sem.clone();
+                        set.spawn(async move {
+                            let _permit = s.acquire().await;
+                            if let Ok(body) = p
+                                .fetch_message_body(&local_id, &remote_folder_id, &remote_id)
+                                .await
+                            {
+                                let snippet = body
+                                    .body_text
+                                    .as_deref()
+                                    .map(|t| t.chars().take(180).collect::<String>())
+                                    .unwrap_or_default();
+                                let _ = db.update_message_body(
+                                    &local_id,
+                                    body.body_html.as_deref(),
+                                    body.body_text.as_deref(),
+                                    &snippet,
+                                );
+                                let _ =
+                                    db.replace_message_attachments(&local_id, &body.attachments);
+                                return true;
+                            }
+                            false
+                        });
                     }
-                }
-                if updated_any {
-                    let _ = app_clone.emit("mail:synced", ());
-                }
-            });
+                    let mut updated_any = false;
+                    while let Some(res) = set.join_next().await {
+                        if matches!(res, Ok(true)) {
+                            updated_any = true;
+                        }
+                    }
+                    if updated_any {
+                        let _ = app_clone.emit("mail:synced", ());
+                    }
+                });
+            }
         }
     }
 

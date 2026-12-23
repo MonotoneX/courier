@@ -362,6 +362,11 @@ const ThreadRow = memo(function ThreadRow({
 
 export function ThreadList() {
   const activeView = useUiStore((s) => s.activeView);
+  const activeTabId = useUiStore((s) => s.activeTabId);
+  const tabs = useUiStore((s) => s.tabs);
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const isMailWorkspace =
+    activeTabId === "mail" || activeTab?.kind === "mailbox";
   const selectedAccountId = useUiStore((s) => s.selectedAccountId);
   const selectedFolderId = useUiStore((s) => s.selectedFolderId);
   const selectedFolderRole = useUiStore((s) => s.selectedFolderRole);
@@ -632,15 +637,18 @@ export function ThreadList() {
     virtualizer.measure();
   }, [rowHeight, settings.density, settings.uiFontSize, settings.uiScale, virtualizer]);
 
+  const prefetchEnabled = settings.prefetchEmails ?? true;
+
   const handleRowPrefetch = useCallback(
     (accountId: string, threadId: string) => {
+      if (!prefetchEnabled) return;
       void queryClient.prefetchQuery({
         queryKey: queryKeys.threadMessages(accountId, threadId),
         queryFn: () => api.getThreadMessages(accountId, threadId),
         staleTime: 60_000,
       });
     },
-    [queryClient],
+    [queryClient, prefetchEnabled],
   );
 
   const handleRowClick = useCallback(
@@ -765,6 +773,7 @@ export function ThreadList() {
   // Keyboard navigation in thread list
   useEffect(() => {
     if (
+      !isMailWorkspace ||
       activeView !== "mail" ||
       composerOpen ||
       commandPaletteOpen ||
@@ -908,6 +917,7 @@ export function ThreadList() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    isMailWorkspace,
     activeView,
     composerOpen,
     commandPaletteOpen,

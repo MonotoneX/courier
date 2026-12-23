@@ -1464,6 +1464,25 @@ export function SettingsView() {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
                   <div>
                     <div className="text-xs font-semibold text-fg">
+                      Prefetch Emails
+                    </div>
+                    <div className="text-xs leading-relaxed text-fg-muted">
+                      Preload recent message bodies in the background and on
+                      hover so threads open faster
+                    </div>
+                  </div>
+                  <SettingSwitch
+                    checked={settings.prefetchEmails ?? true}
+                    onCheckedChange={(v) =>
+                      patchSettings({ prefetchEmails: v })
+                    }
+                    ariaLabel="Prefetch emails"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                  <div>
+                    <div className="text-xs font-semibold text-fg">
                       Quick Inbox Check Interval
                     </div>
                     <div className="text-xs leading-relaxed text-fg-muted">
