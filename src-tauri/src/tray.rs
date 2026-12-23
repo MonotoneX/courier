@@ -66,6 +66,9 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
         .center()
         .build()?;
 
+    #[cfg(target_os = "linux")]
+    configure_linux_webview(&win);
+
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         state.set_window_focused(win.is_focused().unwrap_or(true));
     }
@@ -227,4 +230,51 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
         .build(app)?;
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webview(win: &tauri::WebviewWindow<Wry>) {
+    use std::ffi::CStr;
+    use glib::translate::ToGlibPtr;
+    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+
+    if let Err(err) = win.with_webview(|webview| {
+        let wk = webview.inner();
+        let Some(settings) = wk.settings() else {
+            return;
+        };
+
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+
+        // Disable WebKit's default 60 FPS page-rendering throttle so high-refresh
+        // monitors can present at native refresh rate (e.g. 120–165 Hz under X11/XWayland).
+        unsafe {
+            let features = webkit2gtk_sys::webkit_settings_get_all_features();
+            if !features.is_null() {
+                let len = webkit2gtk_sys::webkit_feature_list_get_length(features);
+                let settings_ptr: *mut webkit2gtk_sys::WebKitSettings = settings.to_glib_none().0;
+                for i in 0..len {
+                    let feature = webkit2gtk_sys::webkit_feature_list_get(features, i);
+                    if feature.is_null() {
+                        continue;
+                    }
+                    let id_ptr = webkit2gtk_sys::webkit_feature_get_identifier(feature);
+                    if id_ptr.is_null() {
+                        continue;
+                    }
+                    if CStr::from_ptr(id_ptr).to_bytes() == b"PreferPageRenderingUpdatesNear60FPS" {
+                        webkit2gtk_sys::webkit_settings_set_feature_enabled(
+                            settings_ptr,
+                            feature,
+                            0,
+                        );
+                        break;
+                    }
+                }
+                webkit2gtk_sys::webkit_feature_list_unref(features);
+            }
+        }
+    }) {
+        warn!("Failed to configure Linux WebKitGTK settings: {err}");
+    }
 }

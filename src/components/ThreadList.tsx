@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -61,6 +61,305 @@ function isInputFocused(): boolean {
   );
 }
 
+interface ThreadRowProps {
+  thread: ThreadSummary;
+  index: number;
+  start: number;
+  height: number;
+  density: "compact" | "default" | "comfortable";
+  isFocused: boolean;
+  isMultiSelected: boolean;
+  isMultiSelecting: boolean;
+  showAccountStripe: boolean;
+  onRowClick: (e: React.MouseEvent, thread: ThreadSummary) => void;
+  onRowAuxClick: (e: React.MouseEvent, thread: ThreadSummary) => void;
+  onRowDoubleClick: (e: React.MouseEvent, thread: ThreadSummary) => void;
+  onRowKeyDown: (e: React.KeyboardEvent, thread: ThreadSummary) => void;
+  onPrefetch: (accountId: string, threadId: string) => void;
+  onArchive: (thread: ThreadSummary, isSelected: boolean) => void;
+  onTrash: (thread: ThreadSummary, isSelected: boolean) => void;
+  onToggleUnread: (thread: ThreadSummary) => void;
+  onToggleStarred: (thread: ThreadSummary) => void;
+}
+
+const ThreadRow = memo(function ThreadRow({
+  thread,
+  index,
+  start,
+  height,
+  density,
+  isFocused,
+  isMultiSelected,
+  isMultiSelecting,
+  showAccountStripe,
+  onRowClick,
+  onRowAuxClick,
+  onRowDoubleClick,
+  onRowKeyDown,
+  onPrefetch,
+  onArchive,
+  onTrash,
+  onToggleUnread,
+  onToggleStarred,
+}: ThreadRowProps) {
+  const prefetchTimerRef = useRef<number | null>(null);
+  const isSelected = isMultiSelecting ? isMultiSelected : isFocused;
+
+  useEffect(() => {
+    return () => {
+      if (prefetchTimerRef.current !== null) {
+        window.clearTimeout(prefetchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const paddingY =
+    density === "compact"
+      ? "py-1.5"
+      : density === "comfortable"
+        ? "py-3"
+        : "py-2";
+
+  const senderLabel = useMemo(
+    () => decodeHtmlEntities(formatSenderLabel(thread.fromName, thread.fromEmail)),
+    [thread.fromName, thread.fromEmail],
+  );
+  const subjectLabel = useMemo(
+    () => decodeHtmlEntities(thread.subject || "(No subject)"),
+    [thread.subject],
+  );
+  const dateLabel = useMemo(
+    () => formatShortDate(thread.lastMessageAt),
+    [thread.lastMessageAt],
+  );
+  const snippetHtml = useMemo(
+    () =>
+      thread.highlight
+        ? sanitizeHighlight(decodeHtmlEntities(thread.highlight))
+        : null,
+    [thread.highlight],
+  );
+  const snippetText = useMemo(
+    () =>
+      thread.highlight ? null : decodeHtmlEntities(thread.snippet) || "\u00A0",
+    [thread.highlight, thread.snippet],
+  );
+
+  return (
+    <div
+      data-index={index}
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width: "100%",
+        height: `${height}px`,
+        transform: `translate3d(0, ${start}px, 0)`,
+        contain: "strict",
+      }}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        aria-selected={isSelected}
+        onMouseEnter={() => {
+          if (prefetchTimerRef.current !== null) {
+            window.clearTimeout(prefetchTimerRef.current);
+          }
+          prefetchTimerRef.current = window.setTimeout(() => {
+            prefetchTimerRef.current = null;
+            onPrefetch(thread.accountId, thread.threadId);
+          }, 150);
+        }}
+        onMouseLeave={() => {
+          if (prefetchTimerRef.current !== null) {
+            window.clearTimeout(prefetchTimerRef.current);
+            prefetchTimerRef.current = null;
+          }
+        }}
+        onClick={(e) => onRowClick(e, thread)}
+        onAuxClick={(e) => onRowAuxClick(e, thread)}
+        onDoubleClick={(e) => onRowDoubleClick(e, thread)}
+        onKeyDown={(e) => onRowKeyDown(e, thread)}
+        className={`group relative flex h-full cursor-pointer select-none flex-col justify-center gap-1 overflow-hidden border-b border-border px-3.5 ${paddingY} ${
+          isMultiSelected
+            ? isFocused
+              ? "bg-accent/15"
+              : "bg-accent/10"
+            : isSelected
+              ? "bg-surface-2"
+              : "bg-bg hover:bg-surface"
+        }`}
+      >
+        {/* Left selection bar or subtle unified-inbox account stripe */}
+        {isSelected ? (
+          <span
+            className={`absolute inset-y-0 left-0 bg-accent ${
+              isMultiSelected ? "w-1" : "w-0.5"
+            }`}
+          />
+        ) : showAccountStripe ? (
+          <span
+            className="absolute inset-y-2 left-0 w-0.5 rounded-r opacity-75"
+            style={{
+              backgroundColor: thread.accountColor || "#0070f3",
+            }}
+            title={thread.accountEmail}
+          />
+        ) : null}
+
+        {/* Row 1: unread dot + sender + count + attachment + date */}
+        <div className="flex h-6 items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {thread.unread && (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 shrink-0 rounded-full bg-accent"
+                  title="Unread"
+                />
+                <span className="sr-only">Unread</span>
+              </>
+            )}
+            <span
+              className={`truncate text-sm leading-snug ${
+                thread.unread
+                  ? "font-semibold text-fg"
+                  : "font-medium text-fg/90"
+              }`}
+            >
+              {senderLabel}
+            </span>
+            {thread.messageCount > 1 && (
+              <span
+                aria-label={`${thread.messageCount} messages`}
+                className="shrink-0 rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-xs leading-none tabular-nums text-fg-muted"
+              >
+                {thread.messageCount}
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {thread.hasAttachments && (
+              <Paperclip
+                className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400"
+                aria-label="Has attachments"
+              />
+            )}
+            <span
+              className={`font-mono text-xs tabular-nums text-fg-muted ${
+                isMultiSelecting
+                  ? ""
+                  : "group-hover:hidden group-focus-within:hidden"
+              }`}
+            >
+              {dateLabel}
+            </span>
+            {/* Quick hover/focus actions (hidden while multi-selecting) */}
+            {!isMultiSelecting && (
+              <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
+                <button
+                  type="button"
+                  title="Archive (e)"
+                  aria-label="Archive conversation"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onArchive(thread, isSelected);
+                  }}
+                  className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
+                >
+                  <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  title="Trash (#)"
+                  aria-label="Move conversation to Trash"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTrash(thread, isSelected);
+                  }}
+                  className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-danger"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  title={thread.unread ? "Mark read (u)" : "Mark unread (u)"}
+                  aria-label={
+                    thread.unread
+                      ? "Mark conversation as read"
+                      : "Mark conversation as unread"
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleUnread(thread);
+                  }}
+                  className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
+                >
+                  {thread.unread ? (
+                    <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: subject + star */}
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className={`truncate text-xs leading-snug ${
+              thread.unread
+                ? "font-semibold text-fg"
+                : "font-medium text-fg/85"
+            }`}
+          >
+            {subjectLabel}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleStarred(thread);
+            }}
+            title={thread.starred ? "Unstar (s)" : "Star (s)"}
+            aria-label={
+              thread.starred ? "Unstar conversation" : "Star conversation"
+            }
+            aria-pressed={thread.starred}
+            className={`shrink-0 rounded p-0.5 ${
+              thread.starred
+                ? "text-amber-500 dark:text-amber-400"
+                : "text-fg-muted/70 hover:text-fg"
+            }`}
+          >
+            <Star
+              aria-hidden="true"
+              className={`h-3.5 w-3.5 ${
+                thread.starred ? "fill-amber-400" : ""
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Row 3: snippet or FTS5 highlight */}
+        {density !== "compact" && (
+          <div className="courier-snippet truncate text-xs leading-normal text-fg-muted">
+            {snippetHtml !== null ? (
+              <span dangerouslySetInnerHTML={{ __html: snippetHtml }} />
+            ) : (
+              snippetText
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export function ThreadList() {
   const activeView = useUiStore((s) => s.activeView);
   const selectedAccountId = useUiStore((s) => s.selectedAccountId);
@@ -93,6 +392,19 @@ export function ThreadList() {
   const [localLimit, setLocalLimit] = useState(100);
   const [reachedRemoteEnd, setReachedRemoteEnd] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const scrollCheckRafRef = useRef<number | null>(null);
+  const scrollIdleTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scrollCheckRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollCheckRafRef.current);
+      }
+      if (scrollIdleTimerRef.current !== null) {
+        window.clearTimeout(scrollIdleTimerRef.current);
+      }
+    };
+  }, []);
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
@@ -305,20 +617,150 @@ export function ThreadList() {
     (settings.density === "compact"
       ? 68
       : settings.density === "comfortable"
-        ? 116
-        : 102) * scaleFactor,
+        ? 106
+        : 92) * scaleFactor,
   );
 
   const virtualizer = useVirtualizer({
     count: threads.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => rowHeight,
-    overscan: 8,
+    overscan: 6,
   });
 
   useEffect(() => {
     virtualizer.measure();
   }, [rowHeight, settings.density, settings.uiFontSize, settings.uiScale, virtualizer]);
+
+  const handleRowPrefetch = useCallback(
+    (accountId: string, threadId: string) => {
+      void queryClient.prefetchQuery({
+        queryKey: queryKeys.threadMessages(accountId, threadId),
+        queryFn: () => api.getThreadMessages(accountId, threadId),
+        staleTime: 60_000,
+      });
+    },
+    [queryClient],
+  );
+
+  const handleRowClick = useCallback(
+    (e: React.MouseEvent, thread: ThreadSummary) => {
+      const ref = { accountId: thread.accountId, threadId: thread.threadId };
+      if (e.shiftKey) {
+        e.preventDefault();
+        selectThreadRange(orderedThreadRefs, ref, e.ctrlKey || e.metaKey);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        toggleThreadSelection(ref);
+        return;
+      }
+      setSelectedThread(ref);
+    },
+    [orderedThreadRefs, selectThreadRange, toggleThreadSelection, setSelectedThread],
+  );
+
+  const handleRowAuxClick = useCallback(
+    (e: React.MouseEvent, thread: ThreadSummary) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        openThreadTab({
+          accountId: thread.accountId,
+          threadId: thread.threadId,
+          title: decodeHtmlEntities(thread.subject || "(No subject)"),
+        });
+      }
+    },
+    [openThreadTab],
+  );
+
+  const handleRowDoubleClick = useCallback(
+    (e: React.MouseEvent, thread: ThreadSummary) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      openThreadTab({
+        accountId: thread.accountId,
+        threadId: thread.threadId,
+        title: decodeHtmlEntities(thread.subject || "(No subject)"),
+      });
+    },
+    [openThreadTab],
+  );
+
+  const handleRowKeyDown = useCallback(
+    (e: React.KeyboardEvent, thread: ThreadSummary) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setSelectedThread({
+          accountId: thread.accountId,
+          threadId: thread.threadId,
+        });
+      }
+    },
+    [setSelectedThread],
+  );
+
+  const handleRowArchive = useCallback(
+    (thread: ThreadSummary, isSelected: boolean) => {
+      const target = {
+        accountId: thread.accountId,
+        threadId: thread.threadId,
+      };
+      scheduleUndoAction({
+        kind: "archive",
+        label: "Thread archived",
+        accountId: target.accountId,
+        threadId: target.threadId,
+        onCommit: () => archiveThread.mutate(target),
+      });
+      if (isSelected) {
+        setSelectedThread(null);
+      }
+    },
+    [scheduleUndoAction, archiveThread, setSelectedThread],
+  );
+
+  const handleRowTrash = useCallback(
+    (thread: ThreadSummary, isSelected: boolean) => {
+      const target = {
+        accountId: thread.accountId,
+        threadId: thread.threadId,
+      };
+      scheduleUndoAction({
+        kind: "trash",
+        label: "Moved to Trash",
+        accountId: target.accountId,
+        threadId: target.threadId,
+        onCommit: () => trashThread.mutate(target),
+      });
+      if (isSelected) {
+        setSelectedThread(null);
+      }
+    },
+    [scheduleUndoAction, trashThread, setSelectedThread],
+  );
+
+  const handleRowToggleUnread = useCallback(
+    (thread: ThreadSummary) => {
+      toggleUnread.mutate({
+        accountId: thread.accountId,
+        threadId: thread.threadId,
+        unread: !thread.unread,
+      });
+    },
+    [toggleUnread],
+  );
+
+  const handleRowToggleStarred = useCallback(
+    (thread: ThreadSummary) => {
+      toggleStarred.mutate({
+        accountId: thread.accountId,
+        threadId: thread.threadId,
+        starred: !thread.starred,
+      });
+    },
+    [toggleStarred],
+  );
 
   // Keyboard navigation in thread list
   useEffect(() => {
@@ -775,33 +1217,51 @@ export function ThreadList() {
       <div
         ref={scrollContainerRef}
         onScroll={(e) => {
-          if (isSearching || starredOnly || loadMoreMessages.isPending) return;
           const el = e.currentTarget;
-          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-          if (distFromBottom > 180) return;
-
-          if (rawThreads.length >= localLimit) {
-            setLocalLimit((prev) => prev + 100);
-          } else if (!reachedRemoteEnd && accounts.length > 0) {
-            loadMoreMessages.mutate(
-              {
-                accountId: effectiveAccountId,
-                folderId: selectedFolderId,
-                folderRole: selectedFolderRole,
-              },
-              {
-                onSuccess: (added) => {
-                  if (added === 0) {
-                    setReachedRemoteEnd(true);
-                  } else {
-                    setLocalLimit((prev) => prev + added);
-                  }
-                },
-              },
-            );
+          if (!el.classList.contains("is-scrolling")) {
+            el.classList.add("is-scrolling");
           }
+          if (scrollIdleTimerRef.current !== null) {
+            window.clearTimeout(scrollIdleTimerRef.current);
+          }
+          scrollIdleTimerRef.current = window.setTimeout(() => {
+            scrollIdleTimerRef.current = null;
+            el.classList.remove("is-scrolling");
+          }, 120);
+
+          if (isSearching || starredOnly || loadMoreMessages.isPending) return;
+          if (scrollCheckRafRef.current !== null) return;
+          scrollCheckRafRef.current = window.requestAnimationFrame(() => {
+            scrollCheckRafRef.current = null;
+            const node = scrollContainerRef.current;
+            if (!node) return;
+            const distFromBottom =
+              node.scrollHeight - node.scrollTop - node.clientHeight;
+            if (distFromBottom > 180) return;
+
+            if (rawThreads.length >= localLimit) {
+              setLocalLimit((prev) => prev + 100);
+            } else if (!reachedRemoteEnd && accounts.length > 0) {
+              loadMoreMessages.mutate(
+                {
+                  accountId: effectiveAccountId,
+                  folderId: selectedFolderId,
+                  folderRole: selectedFolderRole,
+                },
+                {
+                  onSuccess: (added) => {
+                    if (added === 0) {
+                      setReachedRemoteEnd(true);
+                    } else {
+                      setLocalLimit((prev) => prev + added);
+                    }
+                  },
+                },
+              );
+            }
+          });
         }}
-        className="flex-1 overflow-y-auto"
+        className="scroll-pane flex-1 overflow-y-auto"
       >
         {isLoading ? (
           <div className="space-y-2 p-3">
@@ -887,320 +1347,29 @@ export function ThreadList() {
                 selectedThread?.threadId === thread.threadId;
               const isMultiSelected =
                 isMultiSelecting && selectedKeySet.has(rowKey);
-              const isSelected = isMultiSelecting ? isMultiSelected : isFocused;
-
-              const paddingY =
-                settings.density === "compact"
-                  ? "py-1.5"
-                  : settings.density === "comfortable"
-                    ? "py-3.5"
-                    : "py-2.5";
 
               return (
-                <div
+                <ThreadRow
                   key={rowKey}
-                  data-index={vRow.index}
-                  ref={virtualizer.measureElement}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${vRow.start}px)`,
-                  }}
-                >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    aria-selected={isSelected}
-                    onMouseEnter={() => {
-                      void queryClient.prefetchQuery({
-                        queryKey: queryKeys.threadMessages(
-                          thread.accountId,
-                          thread.threadId,
-                        ),
-                        queryFn: () =>
-                          api.getThreadMessages(
-                            thread.accountId,
-                            thread.threadId,
-                          ),
-                        staleTime: 60_000,
-                      });
-                    }}
-                    onClick={(e) => {
-                      const ref = {
-                        accountId: thread.accountId,
-                        threadId: thread.threadId,
-                      };
-                      if (e.shiftKey) {
-                        e.preventDefault();
-                        selectThreadRange(
-                          orderedThreadRefs,
-                          ref,
-                          e.ctrlKey || e.metaKey,
-                        );
-                        return;
-                      }
-                      if (e.ctrlKey || e.metaKey) {
-                        e.preventDefault();
-                        toggleThreadSelection(ref);
-                        return;
-                      }
-                      setSelectedThread(ref);
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        openThreadTab({
-                          accountId: thread.accountId,
-                          threadId: thread.threadId,
-                          title: decodeHtmlEntities(
-                            thread.subject || "(No subject)",
-                          ),
-                        });
-                      }
-                    }}
-                    onDoubleClick={(e) => {
-                      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
-                      openThreadTab({
-                        accountId: thread.accountId,
-                        threadId: thread.threadId,
-                        title: decodeHtmlEntities(
-                          thread.subject || "(No subject)",
-                        ),
-                      });
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedThread({
-                          accountId: thread.accountId,
-                          threadId: thread.threadId,
-                        });
-                      }
-                    }}
-                    className={`group relative flex cursor-pointer select-none flex-col gap-1 border-b border-border px-3.5 ${paddingY} transition-colors ${
-                      isMultiSelected
-                        ? isFocused
-                          ? "bg-accent/15"
-                          : "bg-accent/10"
-                        : isSelected
-                          ? "bg-surface-2"
-                          : "bg-bg hover:bg-surface"
-                    }`}
-                  >
-                    {/* Left selection bar or subtle unified-inbox account stripe */}
-                    {isSelected ? (
-                      <span
-                        className={`absolute inset-y-0 left-0 bg-accent ${
-                          isMultiSelected ? "w-1" : "w-0.5"
-                        }`}
-                      />
-                    ) : !selectedAccountId && accounts.length > 1 ? (
-                      <span
-                        className="absolute inset-y-2 left-0 w-0.5 rounded-r opacity-75"
-                        style={{
-                          backgroundColor: thread.accountColor || "#0070f3",
-                        }}
-                        title={thread.accountEmail}
-                      />
-                    ) : null}
-
-                    {/* Row 1: unread dot + sender + count + attachment + date */}
-                    <div className="flex h-6 items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        {thread.unread && (
-                          <>
-                            <span
-                              aria-hidden="true"
-                              className="h-2 w-2 shrink-0 rounded-full bg-accent"
-                              title="Unread"
-                            />
-                            <span className="sr-only">Unread</span>
-                          </>
-                        )}
-                        <span
-                          className={`truncate text-sm leading-snug ${
-                            thread.unread
-                              ? "font-semibold text-fg"
-                              : "font-medium text-fg/90"
-                          }`}
-                        >
-                          {decodeHtmlEntities(
-                            formatSenderLabel(thread.fromName, thread.fromEmail),
-                          )}
-                        </span>
-                        {thread.messageCount > 1 && (
-                          <span
-                            aria-label={`${thread.messageCount} messages`}
-                            className="shrink-0 rounded border border-border bg-surface-2 px-1.5 py-0.5 font-mono text-xs leading-none tabular-nums text-fg-muted"
-                          >
-                            {thread.messageCount}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {thread.hasAttachments && (
-                          <Paperclip
-                            className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400"
-                            aria-label="Has attachments"
-                          />
-                        )}
-                        <span
-                          className={`font-mono text-xs tabular-nums text-fg-muted ${
-                            isMultiSelecting
-                              ? ""
-                              : "group-hover:hidden group-focus-within:hidden"
-                          }`}
-                        >
-                          {formatShortDate(thread.lastMessageAt)}
-                        </span>
-                        {/* Quick hover/focus actions (hidden while multi-selecting) */}
-                        {!isMultiSelecting && (
-                        <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
-                          <button
-                            type="button"
-                            title="Archive (e)"
-                            aria-label="Archive conversation"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const target = {
-                                accountId: thread.accountId,
-                                threadId: thread.threadId,
-                              };
-                              scheduleUndoAction({
-                                kind: "archive",
-                                label: "Thread archived",
-                                accountId: target.accountId,
-                                threadId: target.threadId,
-                                onCommit: () => archiveThread.mutate(target),
-                              });
-                              if (isSelected) {
-                                setSelectedThread(null);
-                              }
-                            }}
-                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
-                          >
-                            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            title="Trash (#)"
-                            aria-label="Move conversation to Trash"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const target = {
-                                accountId: thread.accountId,
-                                threadId: thread.threadId,
-                              };
-                              scheduleUndoAction({
-                                kind: "trash",
-                                label: "Moved to Trash",
-                                accountId: target.accountId,
-                                threadId: target.threadId,
-                                onCommit: () => trashThread.mutate(target),
-                              });
-                              if (isSelected) {
-                                setSelectedThread(null);
-                              }
-                            }}
-                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-danger"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            title={
-                              thread.unread ? "Mark read (u)" : "Mark unread (u)"
-                            }
-                            aria-label={
-                              thread.unread
-                                ? "Mark conversation as read"
-                                : "Mark conversation as unread"
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleUnread.mutate({
-                                accountId: thread.accountId,
-                                threadId: thread.threadId,
-                                unread: !thread.unread,
-                              });
-                            }}
-                            className="flex h-5 w-5 items-center justify-center rounded text-fg-muted hover:bg-surface-2 hover:text-fg"
-                          >
-                            {thread.unread ? (
-                              <MailOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                            )}
-                          </button>
-                        </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Row 2: subject + star */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`truncate text-xs leading-snug ${
-                          thread.unread
-                            ? "font-semibold text-fg"
-                            : "font-medium text-fg/85"
-                        }`}
-                      >
-                        {decodeHtmlEntities(thread.subject || "(No subject)")}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleStarred.mutate({
-                            accountId: thread.accountId,
-                            threadId: thread.threadId,
-                            starred: !thread.starred,
-                          });
-                        }}
-                        title={thread.starred ? "Unstar (s)" : "Star (s)"}
-                        aria-label={
-                          thread.starred
-                            ? "Unstar conversation"
-                            : "Star conversation"
-                        }
-                        aria-pressed={thread.starred}
-                        className={`shrink-0 rounded p-0.5 transition-colors ${
-                          thread.starred
-                            ? "text-amber-500 dark:text-amber-400"
-                            : "text-fg-muted/70 hover:text-fg"
-                        }`}
-                      >
-                        <Star
-                          aria-hidden="true"
-                          className={`h-3.5 w-3.5 ${
-                            thread.starred ? "fill-amber-400" : ""
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    {/* Row 3: snippet or FTS5 highlight */}
-                    {settings.density !== "compact" && (
-                      <div className="courier-snippet truncate text-xs leading-normal text-fg-muted">
-                        {thread.highlight ? (
-                          <span
-                            dangerouslySetInnerHTML={{
-                              __html: sanitizeHighlight(
-                                decodeHtmlEntities(thread.highlight),
-                              ),
-                            }}
-                          />
-                        ) : (
-                          decodeHtmlEntities(thread.snippet) || "\u00A0"
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                  thread={thread}
+                  index={vRow.index}
+                  start={vRow.start}
+                  height={rowHeight}
+                  density={settings.density}
+                  isFocused={isFocused}
+                  isMultiSelected={isMultiSelected}
+                  isMultiSelecting={isMultiSelecting}
+                  showAccountStripe={!selectedAccountId && accounts.length > 1}
+                  onRowClick={handleRowClick}
+                  onRowAuxClick={handleRowAuxClick}
+                  onRowDoubleClick={handleRowDoubleClick}
+                  onRowKeyDown={handleRowKeyDown}
+                  onPrefetch={handleRowPrefetch}
+                  onArchive={handleRowArchive}
+                  onTrash={handleRowTrash}
+                  onToggleUnread={handleRowToggleUnread}
+                  onToggleStarred={handleRowToggleStarred}
+                />
               );
             })}
             </div>

@@ -112,6 +112,16 @@ body {
   overscroll-behavior-y: contain;
 }
 
+.scroll-pane {
+  contain: layout style paint;
+  will-change: scroll-position;
+  transform: translateZ(0);
+}
+
+.scroll-pane.is-scrolling > * {
+  pointer-events: none;
+}
+
 *::-webkit-scrollbar {
   width: 6px;
   height: 6px;

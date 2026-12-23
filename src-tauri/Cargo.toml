@@ -58,6 +58,11 @@ webpki-roots = "0.26"
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = "0.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3"
+webkit2gtk-sys = { version = "3", features = ["v2_42"] }
+glib = "0.22"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
