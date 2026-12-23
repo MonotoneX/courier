@@ -2,6 +2,7 @@ pub mod ews;
 pub mod google;
 pub mod imap;
 pub mod microsoft;
+pub(crate) mod ntlm;
 pub mod zoho;
 
 use anyhow::Result;

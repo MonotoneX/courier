@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
@@ -5,32 +10,168 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::DateTime;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use uuid::Uuid;
 
 use crate::models::{AttachmentMeta, ContactInput, EwsProviderConfig, SendMailRequest};
+use crate::providers::ntlm;
 use crate::providers::zoho::guess_mime_from_filename;
 use crate::providers::{
     MailProvider, RemoteContact, RemoteFolder, RemoteMessageBody, RemoteMessageSummary,
-    build_http_client, extract_inline_data_images,
+    build_http_client, extract_inline_data_images, replace_cid_case_insensitive, strip_html_tags,
 };
+
+const AUTH_AUTO: u8 = 0;
+const AUTH_BASIC: u8 = 1;
+const AUTH_NTLM: u8 = 2;
+
+/// Normalizes user-entered Exchange EWS URLs so bare domains like `https://mail.company.com`
+/// or `https://mail.company.com/EWS` automatically resolve to `/EWS/Exchange.asmx`.
+pub fn normalize_ews_endpoint_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_scheme = if trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
+    {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let Some(scheme_idx) = with_scheme.find("://") else {
+        return with_scheme;
+    };
+    let (scheme_part, after_scheme) = with_scheme.split_at(scheme_idx + 3);
+    let rest = after_scheme.trim_end_matches('/');
+    match rest.find('/') {
+        None => format!("{scheme_part}{rest}/EWS/Exchange.asmx"),
+        Some(path_idx) => {
+            let path = &rest[path_idx..];
+            if path.eq_ignore_ascii_case("/ews") {
+                format!("{scheme_part}{rest}/Exchange.asmx")
+            } else {
+                format!("{scheme_part}{rest}")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EwsProvider {
     http: Client,
+    ntlm_http: Client,
+    auth_mode: Arc<AtomicU8>,
+    ntlm_authed: Arc<tokio::sync::Mutex<bool>>,
+    ex_dn_cache: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     config: EwsProviderConfig,
     password: String,
 }
 
 impl EwsProvider {
-    pub fn new(config: EwsProviderConfig, password: String) -> Result<Self> {
+    pub fn new(mut config: EwsProviderConfig, password: String) -> Result<Self> {
+        config.endpoint_url = normalize_ews_endpoint_url(&config.endpoint_url);
         let http = build_http_client(config.accept_invalid_certs)
             .context("failed to build EWS HTTP client")?;
+        let mut ntlm_builder = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(45))
+            .http1_only()
+            .pool_max_idle_per_host(1);
+        if config.accept_invalid_certs {
+            ntlm_builder = ntlm_builder.danger_accept_invalid_certs(true);
+        }
+        let ntlm_http = ntlm_builder
+            .build()
+            .context("failed to build EWS NTLM HTTP client")?;
         Ok(Self {
             http,
+            ntlm_http,
+            auth_mode: Arc::new(AtomicU8::new(AUTH_AUTO)),
+            ntlm_authed: Arc::new(tokio::sync::Mutex::new(false)),
+            ex_dn_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             config,
             password,
         })
+    }
+
+    async fn send_ntlm(&self, envelope: &str) -> Result<(StatusCode, String)> {
+        let mut authed = self.ntlm_authed.lock().await;
+
+        // Reuse the already-authenticated HTTP/1.1 keep-alive connection when possible.
+        if *authed {
+            let resp = self
+                .ntlm_http
+                .post(&self.config.endpoint_url)
+                .header("Content-Type", "text/xml; charset=utf-8")
+                .body(envelope.to_string())
+                .send()
+                .await
+                .context("failed to reach Exchange EWS endpoint")?;
+            let status = resp.status();
+            if status != StatusCode::UNAUTHORIZED {
+                let text = resp.text().await.unwrap_or_default();
+                return Ok((status, text));
+            }
+            // Server closed the idle connection; drain and re-authenticate.
+            let _ = resp.bytes().await;
+            *authed = false;
+        }
+
+        // Step 1: Send NTLM Type 1 (Negotiate) on an empty POST to obtain Type 2 challenge.
+        let type1 = ntlm::build_type1_message_b64();
+        let resp1 = self
+            .ntlm_http
+            .post(&self.config.endpoint_url)
+            .header("Authorization", format!("NTLM {type1}"))
+            .header("Content-Length", "0")
+            .body(Vec::new())
+            .send()
+            .await
+            .context("failed to reach Exchange EWS endpoint during NTLM negotiate")?;
+
+        let type2_b64 = resp1
+            .headers()
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let trimmed = s.trim();
+                if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("ntlm ") {
+                    Some(trimmed[5..].trim().to_string())
+                } else {
+                    None
+                }
+            });
+
+        let status1 = resp1.status();
+        // Always drain body so reqwest keeps the HTTP/1.1 socket alive for Type 3.
+        let body1 = resp1.text().await.unwrap_or_default();
+
+        let Some(type2_b64) = type2_b64 else {
+            let excerpt: String = body1.chars().take(300).collect();
+            bail!("EWS NTLM handshake failed ({status1}): server did not return NTLM challenge. {excerpt}");
+        };
+
+        // Step 2: Compute NTLMv2 Type 3 response and send the actual SOAP envelope on the same socket.
+        let type3 = ntlm::build_type3_message_b64(&type2_b64, &self.config.username, &self.password)?;
+        let resp2 = self
+            .ntlm_http
+            .post(&self.config.endpoint_url)
+            .header("Authorization", format!("NTLM {type3}"))
+            .header("Content-Type", "text/xml; charset=utf-8")
+            .body(envelope.to_string())
+            .send()
+            .await
+            .context("failed to send Exchange EWS SOAP request with NTLM auth")?;
+
+        let status2 = resp2.status();
+        let text2 = resp2.text().await.unwrap_or_default();
+        if status2 != StatusCode::UNAUTHORIZED {
+            *authed = true;
+        }
+        Ok((status2, text2))
     }
 
     async fn soap_request(&self, body_xml: &str) -> Result<String> {
@@ -49,18 +190,53 @@ impl EwsProvider {
 </soap:Envelope>"#
         );
 
-        let resp = self
-            .http
-            .post(&self.config.endpoint_url)
-            .basic_auth(&self.config.username, Some(&self.password))
-            .header("Content-Type", "text/xml; charset=utf-8")
-            .body(envelope)
-            .send()
-            .await
-            .context("failed to reach Exchange EWS endpoint")?;
+        let (status, text) = if self.auth_mode.load(Ordering::Relaxed) == AUTH_NTLM {
+            self.send_ntlm(&envelope).await?
+        } else {
+            let resp = self
+                .http
+                .post(&self.config.endpoint_url)
+                .basic_auth(&self.config.username, Some(&self.password))
+                .header("Content-Type", "text/xml; charset=utf-8")
+                .body(envelope.clone())
+                .send()
+                .await
+                .context("failed to reach Exchange EWS endpoint")?;
 
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+            let status = resp.status();
+            let offers_ntlm = status == StatusCode::UNAUTHORIZED
+                && resp
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|h| {
+                        h.split(',')
+                            .map(|part| part.trim())
+                            .any(|part| {
+                                part.eq_ignore_ascii_case("ntlm")
+                                    || (part.len() > 5 && part[..5].eq_ignore_ascii_case("ntlm "))
+                            })
+                    });
+
+            if offers_ntlm {
+                let _ = resp.bytes().await;
+                self.auth_mode.store(AUTH_NTLM, Ordering::Relaxed);
+                self.send_ntlm(&envelope).await?
+            } else {
+                if status.is_success() {
+                    self.auth_mode.store(AUTH_BASIC, Ordering::Relaxed);
+                }
+                let text = resp.text().await.unwrap_or_default();
+                (status, text)
+            }
+        };
+
+        if status == StatusCode::UNAUTHORIZED {
+            bail!(
+                "EWS authentication failed (401 Unauthorized) — verify username (DOMAIN\\user or user@domain.com) and password"
+            );
+        }
         if !status.is_success() {
             let excerpt: String = text.chars().take(300).collect();
             bail!("EWS request failed ({status}): {excerpt}");
@@ -76,6 +252,178 @@ impl EwsProvider {
         let _ = self.list_folders().await?;
         Ok(())
     }
+
+    /// Resolves an Exchange X.500 LegacyExchangeDN (`/O=FIRST ORGANIZATION/...`) to an SMTP
+    /// address using `ResolveNames`, caching results in memory for the provider's lifetime.
+    async fn resolve_exchange_dn(&self, ex_dn: &str) -> Option<String> {
+        let key = ex_dn.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.ex_dn_cache.read().await.get(&key) {
+            return if cached.is_empty() {
+                None
+            } else {
+                Some(cached.clone())
+            };
+        }
+
+        let resolved = self
+            .try_resolve_name(&key)
+            .await
+            .or_else(|| None);
+        let resolved = match resolved {
+            Some(email) => Some(email),
+            None if !key.to_ascii_uppercase().starts_with("EX:") => {
+                self.try_resolve_name(&format!("EX:{key}")).await
+            }
+            None => None,
+        };
+
+        self.ex_dn_cache
+            .write()
+            .await
+            .insert(key, resolved.clone().unwrap_or_default());
+        resolved
+    }
+
+    async fn try_resolve_name(&self, entry: &str) -> Option<String> {
+        let body = format!(
+            r#"
+<m:ResolveNames ReturnFullContactData="false" SearchScope="ActiveDirectory">
+  <m:UnresolvedEntry>{}</m:UnresolvedEntry>
+</m:ResolveNames>"#,
+            xml_escape(entry)
+        );
+        let xml = self.soap_request(&body).await.ok()?;
+        let mut reader = Reader::from_str(&xml);
+        let mut in_mailbox = false;
+        let mut cur_tag = String::new();
+        let mut email = String::new();
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "Mailbox" {
+                        in_mailbox = true;
+                        email.clear();
+                    }
+                    cur_tag = tag;
+                }
+                Ok(Event::Text(t)) if in_mailbox && cur_tag == "EmailAddress" => {
+                    email.push_str(&t.unescape().unwrap_or_default());
+                }
+                Ok(Event::End(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "Mailbox" && in_mailbox {
+                        in_mailbox = false;
+                        let candidate = email.trim();
+                        if candidate.contains('@') {
+                            return Some(candidate.to_string());
+                        }
+                    }
+                    cur_tag.clear();
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Fetches multiple attachments in a single `GetAttachment` SOAP request, returning
+    /// `(attachment_id, base64_content)` pairs.
+    async fn fetch_attachments_b64(&self, attachment_ids: &[String]) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if attachment_ids.is_empty() {
+            return out;
+        }
+        let ids_xml = attachment_ids
+            .iter()
+            .map(|id| format!(r#"<t:AttachmentId Id="{}" />"#, xml_escape(id)))
+            .collect::<Vec<_>>()
+            .join("\n    ");
+        let body = format!(
+            r#"
+<m:GetAttachment>
+  <m:AttachmentIds>
+    {ids_xml}
+  </m:AttachmentIds>
+</m:GetAttachment>"#
+        );
+        let Ok(xml) = self.soap_request(&body).await else {
+            return out;
+        };
+
+        let mut reader = Reader::from_str(&xml);
+        let mut in_att = false;
+        let mut cur_tag = String::new();
+        let mut cur_id = String::new();
+        let mut cur_b64 = String::new();
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "FileAttachment" {
+                        in_att = true;
+                        cur_id.clear();
+                        cur_b64.clear();
+                    } else if in_att && tag == "AttachmentId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                cur_id = attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    }
+                    cur_tag = tag;
+                }
+                Ok(Event::Empty(e)) if in_att => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "AttachmentId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                cur_id = attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Text(t)) if in_att && cur_tag == "Content" => {
+                    cur_b64.push_str(&t.unescape().unwrap_or_default());
+                }
+                Ok(Event::End(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "FileAttachment" && in_att {
+                        in_att = false;
+                        if !cur_id.is_empty() && !cur_b64.is_empty() {
+                            let clean: String =
+                                cur_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                            out.insert(cur_id.clone(), clean);
+                        }
+                    }
+                    cur_tag.clear();
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+fn is_exchange_dn(addr: &str) -> bool {
+    let t = addr.trim();
+    !t.is_empty()
+        && !t.contains('@')
+        && (t.starts_with('/') || t.to_ascii_uppercase().contains("/O="))
+}
+
+fn normalize_snippet(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(180).collect()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -216,9 +564,12 @@ impl MailProvider for EwsProvider {
       <t:FieldURI FieldURI="item:ConversationId" />
       <t:FieldURI FieldURI="item:DateTimeReceived" />
       <t:FieldURI FieldURI="item:HasAttachments" />
+      <t:FieldURI FieldURI="item:Preview" />
       <t:FieldURI FieldURI="message:IsRead" />
       <t:FieldURI FieldURI="message:From" />
       <t:FieldURI FieldURI="item:Flag" />
+      <t:ExtendedFieldURI PropertyTag="0x5D01" PropertyType="String" />
+      <t:ExtendedFieldURI PropertyTag="0x5D02" PropertyType="String" />
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:IndexedPageItemView MaxEntriesReturned="{limit}" Offset="{offset}" BasePoint="Beginning" />
@@ -240,12 +591,16 @@ impl MailProvider for EwsProvider {
 
         let mut in_msg = false;
         let mut in_from = false;
+        let mut in_ext_prop = false;
+        let mut ext_prop_is_sender_smtp = false;
         let mut cur_tag = String::new();
         let mut id = String::new();
         let mut conv_id = String::new();
         let mut subject = String::new();
+        let mut preview = String::new();
         let mut from_name = String::new();
         let mut from_email = String::new();
+        let mut sender_smtp = String::new();
         let mut received = String::new();
         let mut is_read = false;
         let mut has_attachments = false;
@@ -258,11 +613,15 @@ impl MailProvider for EwsProvider {
                     if tag == "Message" {
                         in_msg = true;
                         in_from = false;
+                        in_ext_prop = false;
+                        ext_prop_is_sender_smtp = false;
                         id.clear();
                         conv_id.clear();
                         subject.clear();
+                        preview.clear();
                         from_name.clear();
                         from_email.clear();
+                        sender_smtp.clear();
                         received.clear();
                         is_read = false;
                         has_attachments = false;
@@ -270,6 +629,20 @@ impl MailProvider for EwsProvider {
                     } else if in_msg {
                         if tag == "From" {
                             in_from = true;
+                        } else if tag == "ExtendedProperty" {
+                            in_ext_prop = true;
+                            ext_prop_is_sender_smtp = false;
+                        } else if in_ext_prop && tag == "ExtendedFieldURI" {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == "PropertyTag" {
+                                    let val = attr.unescape_value().unwrap_or_default();
+                                    if val.eq_ignore_ascii_case("0x5d01")
+                                        || val.eq_ignore_ascii_case("0x5d02")
+                                    {
+                                        ext_prop_is_sender_smtp = true;
+                                    }
+                                }
+                            }
                         } else if tag == "ItemId" {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == "Id" {
@@ -288,7 +661,18 @@ impl MailProvider for EwsProvider {
                 }
                 Ok(Event::Empty(e)) if in_msg => {
                     let tag = local_name(e.name().as_ref());
-                    if tag == "ItemId" {
+                    if in_ext_prop && tag == "ExtendedFieldURI" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "PropertyTag" {
+                                let val = attr.unescape_value().unwrap_or_default();
+                                if val.eq_ignore_ascii_case("0x5d01")
+                                    || val.eq_ignore_ascii_case("0x5d02")
+                                {
+                                    ext_prop_is_sender_smtp = true;
+                                }
+                            }
+                        }
+                    } else if tag == "ItemId" {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == "Id" {
                                 id = attr.unescape_value().unwrap_or_default().into_owned();
@@ -306,12 +690,16 @@ impl MailProvider for EwsProvider {
                     let txt = t.unescape().unwrap_or_default().into_owned();
                     match cur_tag.as_str() {
                         "Subject" => subject.push_str(&txt),
+                        "Preview" => preview.push_str(&txt),
                         "DateTimeReceived" => received.push_str(&txt),
                         "IsRead" => is_read = txt.eq_ignore_ascii_case("true"),
                         "HasAttachments" => has_attachments = txt.eq_ignore_ascii_case("true"),
                         "FlagStatus" => flagged = txt.eq_ignore_ascii_case("flagged"),
                         "Name" if in_from => from_name.push_str(&txt),
                         "EmailAddress" if in_from => from_email.push_str(&txt),
+                        "Value" if in_ext_prop && ext_prop_is_sender_smtp && sender_smtp.is_empty() => {
+                            sender_smtp.push_str(&txt);
+                        }
                         _ => {}
                     }
                 }
@@ -319,6 +707,9 @@ impl MailProvider for EwsProvider {
                     let tag = local_name(e.name().as_ref());
                     if tag == "From" {
                         in_from = false;
+                    } else if tag == "ExtendedProperty" {
+                        in_ext_prop = false;
+                        ext_prop_is_sender_smtp = false;
                     } else if tag == "Message" && in_msg {
                         in_msg = false;
                         if !id.is_empty() {
@@ -327,14 +718,23 @@ impl MailProvider for EwsProvider {
                             } else {
                                 conv_id.clone()
                             };
-                            let display_from = if from_name.is_empty() {
-                                from_email
+                            let smtp_candidate = sender_smtp.trim();
+                            let effective_email = if !smtp_candidate.is_empty()
+                                && smtp_candidate.contains('@')
+                                && (from_email.trim().is_empty() || is_exchange_dn(&from_email))
+                            {
+                                smtp_candidate.to_string()
+                            } else {
+                                from_email.trim().to_string()
+                            };
+                            let display_from = if from_name.trim().is_empty() {
+                                effective_email
                                     .split('@')
                                     .next()
-                                    .unwrap_or(&from_email)
+                                    .unwrap_or(&effective_email)
                                     .to_string()
                             } else {
-                                from_name.clone()
+                                from_name.trim().to_string()
                             };
                             out.push(RemoteMessageSummary {
                                 remote_id: id.clone(),
@@ -346,14 +746,14 @@ impl MailProvider for EwsProvider {
                                     subject.trim().to_string()
                                 },
                                 from_name: display_from,
-                                from_email: from_email.trim().to_string(),
+                                from_email: effective_email,
                                 to_addrs: String::new(),
                                 cc_addrs: String::new(),
                                 received_at: parse_iso_timestamp(&received),
                                 unread: !is_read,
                                 starred: flagged,
                                 has_attachments,
-                                snippet: String::new(),
+                                snippet: normalize_snippet(&preview),
                             });
                         }
                     }
@@ -362,6 +762,19 @@ impl MailProvider for EwsProvider {
                 Ok(Event::Eof) => break,
                 Err(_) => break,
                 _ => {}
+            }
+        }
+
+        // Resolve any remaining internal Exchange X.500 DNs (`/O=FIRST ORGANIZATION/...`)
+        // to primary SMTP addresses via ResolveNames (cached per provider instance).
+        for msg in &mut out {
+            if is_exchange_dn(&msg.from_email) {
+                if let Some(smtp) = self.resolve_exchange_dn(&msg.from_email).await {
+                    if msg.from_name == msg.from_email || is_exchange_dn(&msg.from_name) {
+                        msg.from_name = smtp.split('@').next().unwrap_or(&smtp).to_string();
+                    }
+                    msg.from_email = smtp;
+                }
             }
         }
 
@@ -397,10 +810,12 @@ impl MailProvider for EwsProvider {
 
         let mut body_html = String::new();
         let mut attachments = Vec::new();
+        let mut cid_candidates: Vec<(usize, String, String, String, i64)> = Vec::new();
         let mut in_att = false;
         let mut att_id = String::new();
         let mut att_name = String::new();
         let mut att_ct = String::new();
+        let mut att_cid = String::new();
         let mut att_size: i64 = 0;
         let mut att_inline = false;
         let mut cur_tag = String::new();
@@ -414,6 +829,7 @@ impl MailProvider for EwsProvider {
                         att_id.clear();
                         att_name.clear();
                         att_ct.clear();
+                        att_cid.clear();
                         att_size = 0;
                         att_inline = false;
                     } else if in_att && tag == "AttachmentId" {
@@ -441,6 +857,7 @@ impl MailProvider for EwsProvider {
                         match cur_tag.as_str() {
                             "Name" => att_name.push_str(&txt),
                             "ContentType" => att_ct.push_str(&txt),
+                            "ContentId" => att_cid.push_str(&txt),
                             "Size" => att_size = txt.trim().parse().unwrap_or(0),
                             "IsInline" => att_inline = txt.eq_ignore_ascii_case("true"),
                             _ => {}
@@ -459,15 +876,25 @@ impl MailProvider for EwsProvider {
                             } else {
                                 att_ct.clone()
                             };
+                            let clean_cid = att_cid
+                                .trim()
+                                .trim_start_matches('<')
+                                .trim_end_matches('>')
+                                .trim()
+                                .to_string();
+                            let idx = attachments.len();
                             attachments.push(AttachmentMeta {
                                 id: Uuid::new_v4().to_string(),
                                 message_id: local_message_id.to_string(),
                                 remote_id: att_id.clone(),
                                 filename: att_name.clone(),
-                                content_type: ct,
+                                content_type: ct.clone(),
                                 size_bytes: att_size,
                                 is_inline: att_inline,
                             });
+                            if !clean_cid.is_empty() {
+                                cid_candidates.push((idx, att_id.clone(), clean_cid, ct, att_size));
+                            }
                         }
                     }
                     cur_tag.clear();
@@ -478,9 +905,39 @@ impl MailProvider for EwsProvider {
             }
         }
 
+        // Resolve inline `cid:` images (e.g. Outlook/Exchange embedded logos and screenshots)
+        // into `data:` URIs via a single batched `GetAttachment` call.
+        if !cid_candidates.is_empty() && !body_html.is_empty() {
+            const MAX_INLINE_BYTES: i64 = 5 * 1024 * 1024;
+            let body_lower = body_html.to_ascii_lowercase();
+            let needed: Vec<(usize, String, String, String)> = cid_candidates
+                .into_iter()
+                .filter(|(_, _, cid, _, size)| {
+                    *size <= MAX_INLINE_BYTES
+                        && body_lower.contains(&format!("cid:{}", cid.to_ascii_lowercase()))
+                })
+                .map(|(idx, att_id, cid, ct, _)| (idx, att_id, cid, ct))
+                .collect();
+
+            if !needed.is_empty() {
+                let ids: Vec<String> = needed.iter().map(|(_, id, _, _)| id.clone()).collect();
+                let fetched = self.fetch_attachments_b64(&ids).await;
+                for (idx, att_id, cid, ct) in needed {
+                    if let Some(b64) = fetched.get(&att_id) {
+                        let data_uri = format!("data:{ct};base64,{b64}");
+                        body_html = replace_cid_case_insensitive(&body_html, &cid, &data_uri);
+                        if let Some(meta) = attachments.get_mut(idx) {
+                            meta.is_inline = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let plain = strip_html_tags(&body_html);
         Ok(RemoteMessageBody {
             body_html: Some(body_html),
-            body_text: None,
+            body_text: if plain.is_empty() { None } else { Some(plain) },
             attachments,
         })
     }
@@ -802,5 +1259,55 @@ impl MailProvider for EwsProvider {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ews_urls() {
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com"),
+            "https://mail.epayuni.com/EWS/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com/"),
+            "https://mail.epayuni.com/EWS/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("mail.epayuni.com"),
+            "https://mail.epayuni.com/EWS/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com/EWS"),
+            "https://mail.epayuni.com/EWS/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com/ews/"),
+            "https://mail.epayuni.com/ews/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com/EWS/Exchange.asmx"),
+            "https://mail.epayuni.com/EWS/Exchange.asmx"
+        );
+        assert_eq!(
+            normalize_ews_endpoint_url("https://mail.epayuni.com:8443"),
+            "https://mail.epayuni.com:8443/EWS/Exchange.asmx"
+        );
+    }
+
+    #[test]
+    fn exchange_dn_detection_and_snippet_normalization() {
+        assert!(is_exchange_dn(
+            "/O=FIRST ORGANIZATION/OU=EXCHANGE ADMINISTRATIVE GROUP (FYDIBOHF23SPDLT)/CN=RECIPIENTS/CN=ASSIM"
+        ));
+        assert!(!is_exchange_dn("assim@epayuni.com"));
+        assert!(!is_exchange_dn(""));
+        assert_eq!(
+            normalize_snippet("  Hi Tahir,\r\n\n  I hope you're doing well.  "),
+            "Hi Tahir, I hope you're doing well."
+        );
     }
 }

@@ -411,10 +411,31 @@ function ShadowEmailBody({
     };
     shadow.addEventListener("click", handleShadowClick);
 
-    // Normalize tiny inline body font sizes (e.g. Zoho webmail's hardcoded `10pt` / `13px`)
-    // so they respect Courier's Reading Pane Font Size and match replies.
+    // Normalize small body font sizes (e.g. Zoho's `10pt`/`13px` or Outlook/Exchange's
+    // `11pt`/`12pt` in `<style>` blocks and inline styles) so they respect Courier's
+    // Reading Pane Font Size while preserving headings and fine print.
     const rootEl = shadow.querySelector(".email-root");
     if (rootEl) {
+      rootEl.querySelectorAll("style").forEach((styleEl) => {
+        const css = styleEl.textContent;
+        if (!css) return;
+        const next = css.replace(
+          /font-size\s*:\s*([0-9]*\.?[0-9]+)\s*(pt|px)\s*(!important)?\s*;?/gi,
+          (match, numStr: string, unit: string) => {
+            const val = parseFloat(numStr);
+            if (Number.isNaN(val)) return match;
+            const px = unit.toLowerCase() === "pt" ? val * (96 / 72) : val;
+            if (px >= 10 && px <= 16 && readingFontSize > px) {
+              return "";
+            }
+            return match;
+          },
+        );
+        if (next !== css) {
+          styleEl.textContent = next;
+        }
+      });
+
       rootEl.querySelectorAll("font[size]").forEach((el) => {
         const sizeAttr = Number(el.getAttribute("size"));
         if (!Number.isNaN(sizeAttr) && sizeAttr <= 3) {
@@ -440,7 +461,7 @@ function ShadowEmailBody({
         ) {
           px = 12;
         }
-        if (px !== null && px >= 10 && px <= 14.5 && readingFontSize > px) {
+        if (px !== null && px >= 10 && px <= 16 && readingFontSize > px) {
           el.style.removeProperty("font-size");
         }
       });

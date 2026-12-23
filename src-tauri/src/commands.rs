@@ -684,10 +684,13 @@ pub async fn connect_ews_account(
         ));
     }
 
-    let provider = EwsProvider::new(req.config.clone(), req.password.clone())?;
+    let mut config = req.config.clone();
+    config.endpoint_url =
+        crate::providers::ews::normalize_ews_endpoint_url(&config.endpoint_url);
+    let provider = EwsProvider::new(config.clone(), req.password.clone())?;
     provider.test_connection().await?;
 
-    let cfg_json = serde_json::to_string(&req.config)?;
+    let cfg_json = serde_json::to_string(&config)?;
     let color = next_account_color(state.inner(), req.color);
     let display_name = req
         .display_name
@@ -980,6 +983,9 @@ pub async fn get_thread_messages(
     let is_zoho = account_opt
         .as_ref()
         .is_some_and(|a| a.provider == ProviderKind::Zoho);
+    let is_ews = account_opt
+        .as_ref()
+        .is_some_and(|a| a.provider == ProviderKind::ExchangeEws);
     let missing_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -989,7 +995,11 @@ pub async fn get_thread_messages(
                     || (is_zoho
                         && m.body_html.as_deref().is_some_and(|h| {
                             h.contains("/mail/ImageDisplay") || h.contains("/zm/ImageDisplay")
-                        })))
+                        }))
+                    || (is_ews
+                        && m.body_html
+                            .as_deref()
+                            .is_some_and(|h| h.to_ascii_lowercase().contains("cid:"))))
         })
         .map(|(i, _)| i)
         .collect();

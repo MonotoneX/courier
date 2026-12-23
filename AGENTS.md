@@ -21,6 +21,7 @@ Courier is a lightweight email client (Tauri v2, Rust, React 19, SQLite). Keep e
 - **Secret storage**: Store OAuth client IDs/secrets, refresh tokens, and passwords exclusively in the OS keyring via `src-tauri/src/secrets.rs` (service `dev.courier.mail`). Keep `courier.db`, `settings.json`, and settings exports credential-free.
 - **Zoho Mail (`src-tauri/src/providers/zoho.rs`)**: Uses Zoho's native REST API (`Zoho-oauthtoken` header), 1-indexed pagination (`start=1`), null-safe deserializers (`de_string_or_null` / `de_opt_string`), and authenticated inline `cid:` image resolution to `data:` URIs.
 - **IMAP (`src-tauri/src/providers/imap.rs`)**: Encodes message `remote_id` as `folder\x1fuid` so folder moves and UID lookups stay unambiguous across mailboxes; `rename_folder` returns `Some(new_remote_id)`. IMAP accounts also run per-account `IDLE` watchers (`spawn_imap_idle_watchers` in `src-tauri/src/sync.rs`) for real-time INBOX push.
+- **Exchange EWS (`src-tauri/src/providers/ews.rs`, `src-tauri/src/providers/ntlm.rs`)**: Normalizes bare domains (e.g. `https://mail.company.com`) to `/EWS/Exchange.asmx` and auto-falls back from HTTP Basic to HTTP/1.1 NTLMv2 (`http1_only`, `pool_max_idle_per_host(1)`) when the server responds `401` with `WWW-Authenticate: NTLM`.
 
 ## Database, Drafts & Search
 

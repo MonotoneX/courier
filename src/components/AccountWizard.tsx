@@ -115,6 +115,21 @@ const COLORS = [
 
 const REDIRECT_URI = "http://127.0.0.1:8765/callback";
 
+function errorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim()) return err;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim()
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
 function ColorPicker({
   value,
   onChange,
@@ -333,10 +348,7 @@ export function AccountWizard() {
           setClientSecret("");
         },
         onError: (err) =>
-          showToast(
-            err instanceof Error ? err.message : "Failed to save credentials",
-            "error",
-          ),
+          showToast(errorMessage(err, "Failed to save credentials"), "error"),
       },
     );
   };
@@ -355,10 +367,7 @@ export function AccountWizard() {
           setOpen(false);
         },
         onError: (err) =>
-          showToast(
-            err instanceof Error ? err.message : "Failed to connect Zoho Mail",
-            "error",
-          ),
+          showToast(errorMessage(err, "Failed to connect Zoho Mail"), "error"),
       },
     );
   };
@@ -372,10 +381,7 @@ export function AccountWizard() {
           setOpen(false);
         },
         onError: (err) =>
-          showToast(
-            err instanceof Error ? err.message : "Failed to connect Google",
-            "error",
-          ),
+          showToast(errorMessage(err, "Failed to connect Google"), "error"),
       },
     );
   };
@@ -393,9 +399,7 @@ export function AccountWizard() {
         },
         onError: (err) =>
           showToast(
-            err instanceof Error
-              ? err.message
-              : "Failed to connect Microsoft 365",
+            errorMessage(err, "Failed to connect Microsoft 365"),
             "error",
           ),
       },
@@ -436,10 +440,7 @@ export function AccountWizard() {
           setOpen(false);
         },
         onError: (err) =>
-          showToast(
-            err instanceof Error ? err.message : "Failed to connect Yahoo Mail",
-            "error",
-          ),
+          showToast(errorMessage(err, "Failed to connect Yahoo Mail"), "error"),
       },
     );
   };
@@ -493,9 +494,7 @@ export function AccountWizard() {
         },
         onError: (err) =>
           showToast(
-            err instanceof Error
-              ? err.message
-              : "Failed to connect Proton Mail Bridge",
+            errorMessage(err, "Failed to connect Proton Mail Bridge"),
             "error",
           ),
       },
@@ -553,9 +552,7 @@ export function AccountWizard() {
         },
         onError: (err) =>
           showToast(
-            err instanceof Error
-              ? err.message
-              : "Failed to connect IMAP / SMTP account",
+            errorMessage(err, "Failed to connect IMAP / SMTP account"),
             "error",
           ),
       },
@@ -591,9 +588,7 @@ export function AccountWizard() {
         },
         onError: (err) =>
           showToast(
-            err instanceof Error
-              ? err.message
-              : "Failed to connect Exchange (EWS)",
+            errorMessage(err, "Failed to connect Exchange (EWS)"),
             "error",
           ),
       },
@@ -1544,16 +1539,19 @@ export function AccountWizard() {
                   <form onSubmit={handleConnectEws} className="space-y-4">
                     <label className="block space-y-1">
                       <span className="text-xs text-fg-muted">
-                        EWS Endpoint URL
+                        EWS Endpoint URL or Server Domain
                       </span>
                       <input
-                        type="url"
+                        type="text"
                         required
                         value={ewsEndpointUrl}
                         onChange={(e) => setEwsEndpointUrl(e.target.value)}
                         placeholder="https://mail.company.com/EWS/Exchange.asmx"
                         className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-muted/60 focus:border-accent focus:outline-none"
                       />
+                      <span className="block text-[11px] text-fg-muted">
+                        Bare domains (e.g. https://mail.company.com) auto-resolve to /EWS/Exchange.asmx. Supports Basic and NTLMv2 auth.
+                      </span>
                     </label>
 
                     <div className="grid gap-3 sm:grid-cols-2">
