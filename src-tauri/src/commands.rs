@@ -39,6 +39,17 @@ use crate::settings::{AppPaths, save_settings};
 use crate::sync::{build_provider, sync_account, sync_all_accounts};
 use crate::tray::{update_tray_mute_label, update_tray_unread};
 
+async fn run_blocking<T, F>(f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| AppError::Message(format!("background task failed: {err}")))?
+        .map_err(AppError::from)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingUiEvents {
@@ -286,8 +297,9 @@ pub fn import_settings(
 // ---------- Accounts & OAuth ----------
 
 #[tauri::command]
-pub fn list_accounts(state: State<'_, Arc<AppState>>) -> AppResult<Vec<Account>> {
-    Ok(state.db.list_accounts()?)
+pub async fn list_accounts(state: State<'_, Arc<AppState>>) -> AppResult<Vec<Account>> {
+    let db = state.db.clone();
+    run_blocking(move || db.list_accounts()).await
 }
 
 #[tauri::command]
@@ -723,10 +735,14 @@ pub async fn connect_ews_account(
 // ---------- Sync ----------
 
 #[tauri::command]
-pub fn get_sync_status(state: State<'_, Arc<AppState>>) -> AppResult<SyncStatus> {
-    let mut status = state.sync_status.lock().unwrap().clone();
-    status.unread_total = state.db.total_unread_inbox().unwrap_or(status.unread_total);
-    Ok(status)
+pub async fn get_sync_status(state: State<'_, Arc<AppState>>) -> AppResult<SyncStatus> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let mut status = st.sync_status.lock().unwrap().clone();
+        status.unread_total = st.db.total_unread_inbox().unwrap_or(status.unread_total);
+        Ok(status)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -752,11 +768,12 @@ pub async fn trigger_sync(
 // ---------- Folders, Threads & Messages ----------
 
 #[tauri::command]
-pub fn list_folders(
+pub async fn list_folders(
     state: State<'_, Arc<AppState>>,
     account_id: Option<String>,
 ) -> AppResult<Vec<Folder>> {
-    Ok(state.db.list_folders(account_id.as_deref())?)
+    let db = state.db.clone();
+    run_blocking(move || db.list_folders(account_id.as_deref())).await
 }
 
 #[tauri::command]
@@ -857,7 +874,7 @@ pub async fn delete_folder(
 }
 
 #[tauri::command]
-pub fn list_threads(
+pub async fn list_threads(
     state: State<'_, Arc<AppState>>,
     account_id: Option<String>,
     folder_id: Option<String>,
@@ -866,16 +883,20 @@ pub fn list_threads(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ThreadSummary>> {
-    let threaded = state.settings.lock().unwrap().threaded_view;
-    Ok(state.db.list_threads(
-        account_id.as_deref(),
-        folder_id.as_deref(),
-        folder_role.as_deref(),
-        starred_only,
-        threaded,
-        limit,
-        offset,
-    )?)
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let threaded = st.settings.lock().unwrap().threaded_view;
+        st.db.list_threads(
+            account_id.as_deref(),
+            folder_id.as_deref(),
+            folder_role.as_deref(),
+            starred_only,
+            threaded,
+            limit,
+            offset,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -965,11 +986,12 @@ pub async fn load_more_messages(
 }
 
 #[tauri::command]
-pub fn search_threads(
+pub async fn search_threads(
     state: State<'_, Arc<AppState>>,
     req: SearchQuery,
 ) -> AppResult<Vec<ThreadSummary>> {
-    Ok(state.db.search_threads(&req)?)
+    let db = state.db.clone();
+    run_blocking(move || db.search_threads(&req)).await
 }
 
 #[tauri::command]
@@ -2246,31 +2268,31 @@ pub fn delete_contact(state: State<'_, Arc<AppState>>, contact_id: String) -> Ap
 }
 
 #[tauri::command]
-pub fn save_local_draft(
-    app: AppHandle,
+pub async fn save_local_draft(
     state: State<'_, Arc<AppState>>,
     input: LocalDraftInput,
 ) -> AppResult<LocalDraftRecord> {
-    let saved = state.db.save_local_draft(&input)?;
-    let _ = app.emit("mail:synced", ());
-    Ok(saved)
+    let db = state.db.clone();
+    run_blocking(move || db.save_local_draft(&input)).await
 }
 
 #[tauri::command]
-pub fn get_local_draft(
+pub async fn get_local_draft(
     state: State<'_, Arc<AppState>>,
     draft_id: String,
 ) -> AppResult<Option<LocalDraftRecord>> {
-    Ok(state.db.get_local_draft(&draft_id)?)
+    let db = state.db.clone();
+    run_blocking(move || db.get_local_draft(&draft_id)).await
 }
 
 #[tauri::command]
-pub fn delete_local_draft(
+pub async fn delete_local_draft(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     draft_id: String,
 ) -> AppResult<()> {
-    state.db.delete_local_draft(&draft_id)?;
+    let db = state.db.clone();
+    run_blocking(move || db.delete_local_draft(&draft_id)).await?;
     let _ = app.emit("mail:synced", ());
     Ok(())
 }

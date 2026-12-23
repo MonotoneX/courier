@@ -817,9 +817,20 @@ export function useSaveLocalDraft() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (input: LocalDraftInput) => api.saveLocalDraft(input),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["threads"] });
-      void qc.invalidateQueries({ queryKey: ["folders"] });
+    onSuccess: (_data, variables) => {
+      void qc.invalidateQueries({
+        queryKey: ["threads"],
+        predicate: (query) => {
+          const params = query.queryKey[1] as
+            | { folderRole?: string | null; folderId?: string | null }
+            | undefined;
+          if (!params) return true;
+          return params.folderRole === "drafts" || Boolean(params.folderId);
+        },
+      });
+      if (!variables.draftId) {
+        void qc.invalidateQueries({ queryKey: ["folders"] });
+      }
     },
   });
 }

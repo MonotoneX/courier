@@ -269,7 +269,7 @@ export function ComposerTab({
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const sendMail = useSendMail();
   const scheduleSend = useScheduleSend();
-  const saveLocalDraft = useSaveLocalDraft();
+  const { mutateAsync: saveLocalDraftAsync } = useSaveLocalDraft();
   const deleteLocalDraft = useDeleteLocalDraft();
   const { mutateAsync: readAttachmentFileAsync } = useReadAttachmentFile();
 
@@ -316,6 +316,9 @@ export function ComposerTab({
   const initialQuotedTextRef = useRef("");
   const lastSavedSignatureRef = useRef<string>("");
   const autoSaveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef(false);
+  const pendingResaveRef = useRef(false);
+  const mountedRef = useRef(true);
   const latestFieldsRef = useRef({
     accountId: initial.accountId || "",
     to: initial.to,
@@ -334,6 +337,84 @@ export function ComposerTab({
   };
   const editorRef = useRef<Editor | null>(null);
 
+  const runAutoSave = useCallback(() => {
+    if (!mountedRef.current) return;
+    if (saveInFlightRef.current) {
+      pendingResaveRef.current = true;
+      return;
+    }
+    const ed = editorRef.current;
+    if (!ed) return;
+    const fields = latestFieldsRef.current;
+    if (!fields.accountId) return;
+
+    const hasMeaningfulInput =
+      bodyDirtyRef.current ||
+      fields.to.trim().length > 0 ||
+      fields.cc.trim().length > 0 ||
+      fields.bcc.trim().length > 0 ||
+      fields.subject.trim().length > 0 ||
+      fields.attachments.length > 0;
+    if (!hasMeaningfulInput) return;
+
+    const html = ed.getHTML();
+    const text = ed.getText();
+    const snapshot = JSON.stringify({
+      accountId: fields.accountId,
+      to: fields.to.trim(),
+      cc: fields.cc.trim(),
+      bcc: fields.bcc.trim(),
+      subject: fields.subject.trim(),
+      html,
+      attachments: fields.attachments.map((a) => `${a.filename}:${a.sizeBytes}`),
+    });
+    if (snapshot === lastSavedSignatureRef.current) {
+      if (draftIdRef.current) {
+        setDraftSaveState("saved");
+      }
+      return;
+    }
+
+    saveInFlightRef.current = true;
+    pendingResaveRef.current = false;
+    setDraftSaveState("saving");
+    void saveLocalDraftAsync({
+      draftId: draftIdRef.current,
+      accountId: fields.accountId,
+      to: fields.to.trim(),
+      cc: fields.cc.trim() || null,
+      bcc: fields.bcc.trim() || null,
+      subject: fields.subject.trim(),
+      bodyHtml: html,
+      bodyText: text,
+      inReplyTo: initial.inReplyTo,
+      attachments: fields.attachments,
+    })
+      .then((saved) => {
+        draftIdRef.current = saved.draftId;
+        lastSavedSignatureRef.current = snapshot;
+        if (!mountedRef.current) return;
+        setDraftId(saved.draftId);
+        setLastDraftSavedAt(Date.now());
+        if (autoSaveTimerRef.current !== null || pendingResaveRef.current) {
+          setDraftSaveState("idle");
+        } else {
+          setDraftSaveState("saved");
+        }
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        setDraftSaveState("error");
+      })
+      .finally(() => {
+        saveInFlightRef.current = false;
+        if (mountedRef.current && pendingResaveRef.current) {
+          pendingResaveRef.current = false;
+          runAutoSave();
+        }
+      });
+  }, [initial.inReplyTo, saveLocalDraftAsync]);
+
   const scheduleAutoSave = useCallback(() => {
     if (!initializedRef.current) return;
     // Mark draft as dirty immediately so closing within the 1.5s debounce window prompts/protects edits
@@ -343,59 +424,9 @@ export function ComposerTab({
     }
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
-      const ed = editorRef.current;
-      if (!ed) return;
-      const fields = latestFieldsRef.current;
-      if (!fields.accountId) return;
-
-      const hasMeaningfulInput =
-        bodyDirtyRef.current ||
-        fields.to.trim().length > 0 ||
-        fields.cc.trim().length > 0 ||
-        fields.bcc.trim().length > 0 ||
-        fields.subject.trim().length > 0 ||
-        fields.attachments.length > 0;
-      if (!hasMeaningfulInput) return;
-
-      const html = ed.getHTML();
-      const text = ed.getText();
-      const snapshot = JSON.stringify({
-        accountId: fields.accountId,
-        to: fields.to.trim(),
-        cc: fields.cc.trim(),
-        bcc: fields.bcc.trim(),
-        subject: fields.subject.trim(),
-        html,
-        attachments: fields.attachments.map((a) => `${a.filename}:${a.sizeBytes}`),
-      });
-      if (snapshot === lastSavedSignatureRef.current) return;
-
-      setDraftSaveState("saving");
-      void saveLocalDraft
-        .mutateAsync({
-          draftId: draftIdRef.current,
-          accountId: fields.accountId,
-          to: fields.to.trim(),
-          cc: fields.cc.trim() || null,
-          bcc: fields.bcc.trim() || null,
-          subject: fields.subject.trim(),
-          bodyHtml: html,
-          bodyText: text,
-          inReplyTo: initial.inReplyTo,
-          attachments: fields.attachments,
-        })
-        .then((saved) => {
-          draftIdRef.current = saved.draftId;
-          setDraftId(saved.draftId);
-          lastSavedSignatureRef.current = snapshot;
-          setDraftSaveState("saved");
-          setLastDraftSavedAt(Date.now());
-        })
-        .catch(() => {
-          setDraftSaveState("error");
-        });
+      runAutoSave();
     }, 1500);
-  }, [initial.inReplyTo, saveLocalDraft]);
+  }, [runAutoSave]);
 
   const editor = useEditor({
     shouldRerenderOnTransaction: false,
@@ -572,7 +603,9 @@ export function ComposerTab({
   }, [accountId, attachments, bcc, cc, scheduleAutoSave, subject, to]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
