@@ -331,7 +331,7 @@ export function Sidebar() {
       </div>
 
       {/* Scrollable nav */}
-      <div className="flex-1 overflow-y-auto px-2 py-1">
+      <div className="scroll-pane flex-1 overflow-y-auto px-2 py-1">
         {/* Unified mailboxes */}
         <div className="mb-3">
           <div className="px-2 pb-1.5 text-xs font-semibold uppercase tracking-widest text-fg-muted">
@@ -367,7 +367,7 @@ export function Sidebar() {
                       label: item.label,
                     })
                   }
-                  className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors ${
+                  className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs ${
                     isActive
                       ? "bg-surface-2 font-medium text-fg"
                       : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"
@@ -478,7 +478,7 @@ export function Sidebar() {
 
                     return (
                       <div key={account.id}>
-                        <div className="group/acc flex items-center gap-0.5 rounded-md transition-colors hover:bg-surface-2/60">
+                        <div className="group/acc flex items-center gap-0.5 rounded-md hover:bg-surface-2/60">
                           <button
                             type="button"
                             aria-expanded={!isCollapsed}
@@ -524,7 +524,7 @@ export function Sidebar() {
                             }}
                             title="New custom folder"
                             aria-label={`New custom folder for ${account.displayName || account.email}`}
-                            className="mr-1 shrink-0 rounded p-1 text-fg-muted opacity-0 transition-opacity hover:bg-surface-2 hover:text-fg focus-visible:opacity-100 group-hover/acc:opacity-100 group-focus-within/acc:opacity-100"
+                            className="mr-1 shrink-0 rounded p-1 text-fg-muted opacity-0 hover:bg-surface-2 hover:text-fg focus-visible:opacity-100 group-hover/acc:opacity-100 group-focus-within/acc:opacity-100"
                           >
                             <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -543,7 +543,7 @@ export function Sidebar() {
                               return (
                                 <div
                                   key={folder.id}
-                                  className={`group/fld flex items-center rounded-md transition-colors ${
+                                  className={`group/fld flex items-center rounded-md ${
                                     isActive
                                       ? "bg-surface-2 font-medium text-fg"
                                       : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"
@@ -569,7 +569,13 @@ export function Sidebar() {
                                       </span>
                                     </span>
                                     {folder.unreadCount > 0 && (
-                                      <span className="ml-2 font-mono text-xs tabular-nums text-fg-muted group-hover/fld:hidden group-focus-within/fld:hidden">
+                                      <span
+                                        className={`ml-2 font-mono text-xs tabular-nums text-fg-muted ${
+                                          isCustom
+                                            ? "group-hover/fld:hidden group-focus-within/fld:hidden"
+                                            : ""
+                                        }`}
+                                      >
                                         {folder.unreadCount}
                                       </span>
                                     )}
@@ -623,7 +629,7 @@ export function Sidebar() {
           type="button"
           aria-current={activeView === "contacts" ? "page" : undefined}
           onClick={() => setActiveView("contacts")}
-          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors ${
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs ${
             activeView === "contacts"
               ? "bg-surface-2 font-medium text-fg"
               : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"
@@ -639,7 +645,7 @@ export function Sidebar() {
           type="button"
           aria-current={activeView === "settings" ? "page" : undefined}
           onClick={() => setActiveView("settings")}
-          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs transition-colors ${
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs ${
             activeView === "settings"
               ? "bg-surface-2 font-medium text-fg"
               : "text-fg-muted hover:bg-surface-2/60 hover:text-fg"

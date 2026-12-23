@@ -794,6 +794,7 @@ dependencies = [
  "clap",
  "directories",
  "futures-util",
+ "glib",
  "html2text",
  "keyring",
  "lettre",
@@ -822,6 +823,8 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+ "webkit2gtk",
+ "webkit2gtk-sys",
  "webpki-roots 0.26.11",
 ]
 

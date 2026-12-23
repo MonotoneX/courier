@@ -245,6 +245,7 @@ fn configure_linux_webview(win: &tauri::WebviewWindow<Wry>) {
         };
 
         settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+        settings.set_enable_smooth_scrolling(true);
 
         // Disable WebKit's default 60 FPS page-rendering throttle so high-refresh
         // monitors can present at native refresh rate (e.g. 120–165 Hz under X11/XWayland).

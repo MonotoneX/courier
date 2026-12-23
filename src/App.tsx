@@ -15,7 +15,6 @@ import {
   useSettings,
   useTauriSyncEvents,
 } from "@/lib/queries";
-import { installWebKitWheelBoost } from "@/lib/scrollBoost";
 import { useUiStore } from "@/store/uiStore";
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -166,11 +165,11 @@ export function App() {
   const clearToast = useUiStore((s) => s.clearToast);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
+  const isMailWorkspace =
+    activeTabId === "mail" || activeTab?.kind === "mailbox";
   const pendingCloseTab = pendingCloseTabId
     ? (tabs.find((t) => t.id === pendingCloseTabId) ?? null)
     : null;
-
-  useEffect(() => installWebKitWheelBoost(), []);
 
   // Apply theme, UI scale, font sizes to root document
   useEffect(() => {
@@ -297,12 +296,18 @@ export function App() {
         <TabBar />
 
         <div id="main-content" className="flex min-h-0 flex-1 overflow-hidden">
-          {(activeTabId === "mail" || activeTab?.kind === "mailbox") && (
-            <>
-              <ThreadList />
-              <ThreadView />
-            </>
-          )}
+          {/* Keep the shared mail workspace mounted while hidden so switching back from
+              another tab is instantaneous and preserves scroll + Shadow DOM state */}
+          <div
+            className={
+              isMailWorkspace
+                ? "flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                : "hidden"
+            }
+          >
+            <ThreadList />
+            <ThreadView />
+          </div>
 
           {activeTab?.kind === "thread" && (
             <ThreadView
