@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  SendHorizontal,
   Settings,
   ShieldAlert,
   Star,
@@ -32,7 +33,10 @@ import {
   useCreateFolder,
   useDeleteFolder,
   useFolders,
+  useOutbox,
+  usePendingActions,
   useRenameFolder,
+  useScheduledSends,
   useSettings,
   useSyncStatus,
   useTriggerSync,
@@ -51,6 +55,8 @@ function folderIcon(role: string) {
       return Send;
     case "drafts":
       return FileText;
+    case "outbox":
+      return SendHorizontal;
     case "archive":
       return Archive;
     case "trash":
@@ -68,6 +74,7 @@ const UNIFIED_ITEMS = [
   { id: "starred", label: "Starred", role: null, starredOnly: true, icon: Star },
   { id: "sent", label: "Sent", role: "sent", starredOnly: false, icon: Send },
   { id: "drafts", label: "Drafts", role: "drafts", starredOnly: false, icon: FileText },
+  { id: "outbox", label: "Outbox", role: "outbox", starredOnly: false, icon: SendHorizontal },
   { id: "archive", label: "Archive", role: "archive", starredOnly: false, icon: Archive },
   { id: "spam", label: "Spam", role: "spam", starredOnly: false, icon: ShieldAlert },
   { id: "trash", label: "Trash", role: "trash", starredOnly: false, icon: Trash2 },
@@ -91,6 +98,9 @@ export function Sidebar() {
 
   const { data: accounts = [] } = useAccounts();
   const { data: allFolders = [] } = useFolders(null);
+  const { data: pendingActions = [] } = usePendingActions();
+  const { data: scheduledSends = [] } = useScheduledSends();
+  const { data: outboxItems = [] } = useOutbox();
   const { data: syncStatus } = useSyncStatus();
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const updateSettings = useUpdateSettings();
@@ -212,6 +222,11 @@ export function Sidebar() {
       unifiedDraftsCount += f.totalCount;
     }
   }
+
+  const unifiedOutboxCount =
+    pendingActions.filter((a) => a.kind === "send").length +
+    scheduledSends.length +
+    outboxItems.length;
 
   for (const list of foldersByAccount.values()) {
     list.sort((a, b) => a.sortOrder - b.sortOrder);
@@ -340,33 +355,41 @@ export function Sidebar() {
           <nav aria-label="Unified mailboxes" className="space-y-0.5">
             {UNIFIED_ITEMS.map((item) => {
               const Icon = item.icon;
-              const isActive =
-                activeView === "mail" &&
-                selectedAccountId === null &&
-                selectedFolderId === null &&
-                (item.starredOnly
-                  ? starredOnly
-                  : !starredOnly && selectedFolderRole === item.role);
+              const isOutboxItem = item.id === "outbox";
+              const isActive = isOutboxItem
+                ? activeView === "outbox"
+                : activeView === "mail" &&
+                  selectedAccountId === null &&
+                  selectedFolderId === null &&
+                  (item.starredOnly
+                    ? starredOnly
+                    : !starredOnly && selectedFolderRole === item.role);
 
               const badge =
                 item.id === "inbox" && unifiedInboxUnread > 0
                   ? unifiedInboxUnread
                   : item.id === "drafts" && unifiedDraftsCount > 0
                     ? unifiedDraftsCount
-                    : null;
+                    : isOutboxItem && unifiedOutboxCount > 0
+                      ? unifiedOutboxCount
+                      : null;
 
               return (
                 <button
                   key={item.id}
                   type="button"
                   aria-current={isActive ? "page" : undefined}
-                  onClick={() =>
-                    selectUnifiedView({
-                      folderRole: item.role,
-                      starredOnly: item.starredOnly,
-                      label: item.label,
-                    })
-                  }
+                  onClick={() => {
+                    if (isOutboxItem) {
+                      setActiveView("outbox");
+                    } else {
+                      selectUnifiedView({
+                        folderRole: item.role,
+                        starredOnly: item.starredOnly,
+                        label: item.label,
+                      });
+                    }
+                  }}
                   className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs ${
                     isActive
                       ? "bg-surface-2 font-medium text-fg"
@@ -387,10 +410,12 @@ export function Sidebar() {
                       aria-label={
                         item.id === "inbox"
                           ? `${badge} unread`
-                          : `${badge} drafts`
+                          : isOutboxItem
+                            ? `${badge} outgoing`
+                            : `${badge} drafts`
                       }
                       className={`ml-2 font-mono text-xs tabular-nums ${
-                        item.id === "inbox"
+                        item.id === "inbox" || isOutboxItem
                           ? "font-semibold text-accent"
                           : "text-fg-muted"
                       }`}

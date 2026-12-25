@@ -111,6 +111,7 @@ pub struct MessageDetail {
     pub from_email: String,
     pub to_addrs: String,
     pub cc_addrs: String,
+    pub bcc_addrs: String,
     pub received_at: i64,
     pub unread: bool,
     pub starred: bool,
@@ -541,6 +542,9 @@ pub struct PendingActionInfo {
     pub threads: Vec<ThreadRef>,
     pub expires_at_ms: i64,
     pub total_seconds: u32,
+    pub account_id: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

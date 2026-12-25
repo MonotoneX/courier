@@ -365,9 +365,10 @@ fn classify_ms_folder(name: &str) -> (&'static str, i64) {
         "inbox" => ("inbox", 1),
         "sent items" | "sent" => ("sent", 2),
         "drafts" => ("drafts", 3),
-        "archive" => ("archive", 4),
-        "junk email" | "junk" | "spam" => ("spam", 5),
-        "deleted items" | "trash" => ("trash", 6),
+        "outbox" => ("outbox", 4),
+        "archive" => ("archive", 5),
+        "junk email" | "junk" | "spam" => ("spam", 6),
+        "deleted items" | "trash" => ("trash", 7),
         _ => ("custom", 50),
     }
 }
@@ -743,6 +744,9 @@ impl MailProvider for MicrosoftProvider {
             body_html,
             body_text,
             attachments,
+            to_addrs: None,
+            cc_addrs: None,
+            bcc_addrs: None,
         })
     }
 

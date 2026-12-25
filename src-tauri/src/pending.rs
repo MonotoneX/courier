@@ -138,6 +138,15 @@ pub fn schedule_pending_action(
     let id = format!("{}:{}", kind_prefix(kind), Uuid::new_v4());
     let expires_at_ms = Utc::now().timestamp_millis() + (clamped_secs as i64) * 1000;
 
+    let (account_id, to, subject) = match &payload {
+        PendingActionPayload::Send(req) => (
+            Some(req.account_id.clone()),
+            Some(req.to.clone()),
+            Some(req.subject.clone()),
+        ),
+        _ => (None, None, None),
+    };
+
     let info = PendingActionInfo {
         id: id.clone(),
         kind,
@@ -145,6 +154,9 @@ pub fn schedule_pending_action(
         threads,
         expires_at_ms,
         total_seconds: clamped_secs,
+        account_id,
+        to,
+        subject,
     };
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -348,6 +360,9 @@ mod tests {
             threads: vec![],
             expires_at_ms: 2000,
             total_seconds: 5,
+            account_id: Some("acc-1".into()),
+            to: Some("alice@example.com".into()),
+            subject: Some("Hello".into()),
         };
         mgr.insert(info, PendingActionPayload::Send(sample_send_req()), tx);
         assert!(mgr.has_pending());
@@ -375,6 +390,9 @@ mod tests {
                 threads: vec![],
                 expires_at_ms: 5000,
                 total_seconds: 5,
+                account_id: None,
+                to: None,
+                subject: None,
             },
             PendingActionPayload::Archive(vec![]),
             tx1,
@@ -387,6 +405,9 @@ mod tests {
                 threads: vec![],
                 expires_at_ms: 1000,
                 total_seconds: 5,
+                account_id: None,
+                to: None,
+                subject: None,
             },
             PendingActionPayload::Trash(vec![]),
             tx2,

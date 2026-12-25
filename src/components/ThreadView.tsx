@@ -1536,6 +1536,7 @@ export function ThreadView({
                     `From: ${latestMessage.fromName ? `"${latestMessage.fromName}" ` : ""}<${latestMessage.fromEmail}>`,
                     `To: ${latestMessage.toAddrs}`,
                     latestMessage.ccAddrs ? `Cc: ${latestMessage.ccAddrs}` : null,
+                    latestMessage.bccAddrs ? `Bcc: ${latestMessage.bccAddrs}` : null,
                     `Subject: ${decodeHtmlEntities(latestMessage.subject || "(No subject)")}`,
                     `Date: ${new Date(latestMessage.receivedAt > 1e12 ? latestMessage.receivedAt : latestMessage.receivedAt * 1000).toUTCString()}`,
                     "MIME-Version: 1.0",
@@ -1646,6 +1647,7 @@ export function ThreadView({
 
             const cleanTo = cleanAddressHeader(msg.toAddrs);
             const cleanCc = cleanAddressHeader(msg.ccAddrs);
+            const cleanBcc = cleanAddressHeader(msg.bccAddrs);
             const cleanSenderName = decodeHtmlEntities(
               formatSenderLabel(msg.fromName, msg.fromEmail),
             );
@@ -1711,6 +1713,12 @@ export function ThreadView({
                             <div className="truncate">
                               <span className="text-fg-muted/80">Cc: </span>
                               {cleanCc}
+                            </div>
+                          )}
+                          {cleanBcc && (
+                            <div className="truncate">
+                              <span className="text-fg-muted/80">Bcc: </span>
+                              {cleanBcc}
                             </div>
                           )}
                         </div>
@@ -2090,6 +2098,9 @@ export function ThreadView({
                   `To: ${sourceModalMessage.toAddrs}`,
                   sourceModalMessage.ccAddrs
                     ? `Cc: ${sourceModalMessage.ccAddrs}`
+                    : null,
+                  sourceModalMessage.bccAddrs
+                    ? `Bcc: ${sourceModalMessage.bccAddrs}`
                     : null,
                   `Date: ${formatFullDate(sourceModalMessage.receivedAt)}`,
                   `Subject: ${decodeHtmlEntities(sourceModalMessage.subject)}`,

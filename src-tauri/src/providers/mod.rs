@@ -71,6 +71,9 @@ pub struct RemoteMessageBody {
     pub body_html: Option<String>,
     pub body_text: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
+    pub to_addrs: Option<String>,
+    pub cc_addrs: Option<String>,
+    pub bcc_addrs: Option<String>,
 }
 
 #[derive(Debug, Clone)]

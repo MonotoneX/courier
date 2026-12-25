@@ -444,10 +444,33 @@ fn classify_ews_folder(name: &str) -> (&'static str, i64) {
         "inbox" => ("inbox", 1),
         "sent items" | "sent" => ("sent", 2),
         "drafts" => ("drafts", 3),
-        "archive" | "archived" => ("archive", 4),
-        "junk email" | "spam" | "junk" => ("spam", 5),
-        "deleted items" | "trash" => ("trash", 6),
+        "outbox" => ("outbox", 4),
+        "archive" | "archived" => ("archive", 5),
+        "junk email" | "spam" | "junk" => ("spam", 6),
+        "deleted items" | "trash" => ("trash", 7),
         _ => ("custom", 50),
+    }
+}
+
+fn normalize_ews_display_list(raw: &str) -> String {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_ews_mailbox(name: &str, email: &str) -> Option<String> {
+    let n = name.trim();
+    let e = email.trim();
+    if !n.is_empty() && !e.is_empty() && !n.eq_ignore_ascii_case(e) {
+        Some(format!("{n} <{e}>"))
+    } else if !e.is_empty() {
+        Some(e.to_string())
+    } else if !n.is_empty() {
+        Some(n.to_string())
+    } else {
+        None
     }
 }
 
@@ -565,6 +588,8 @@ impl MailProvider for EwsProvider {
       <t:FieldURI FieldURI="item:DateTimeReceived" />
       <t:FieldURI FieldURI="item:HasAttachments" />
       <t:FieldURI FieldURI="item:Preview" />
+      <t:FieldURI FieldURI="item:DisplayTo" />
+      <t:FieldURI FieldURI="item:DisplayCc" />
       <t:FieldURI FieldURI="message:IsRead" />
       <t:FieldURI FieldURI="message:From" />
       <t:FieldURI FieldURI="item:Flag" />
@@ -601,6 +626,8 @@ impl MailProvider for EwsProvider {
         let mut from_name = String::new();
         let mut from_email = String::new();
         let mut sender_smtp = String::new();
+        let mut display_to = String::new();
+        let mut display_cc = String::new();
         let mut received = String::new();
         let mut is_read = false;
         let mut has_attachments = false;
@@ -622,6 +649,8 @@ impl MailProvider for EwsProvider {
                         from_name.clear();
                         from_email.clear();
                         sender_smtp.clear();
+                        display_to.clear();
+                        display_cc.clear();
                         received.clear();
                         is_read = false;
                         has_attachments = false;
@@ -691,6 +720,8 @@ impl MailProvider for EwsProvider {
                     match cur_tag.as_str() {
                         "Subject" => subject.push_str(&txt),
                         "Preview" => preview.push_str(&txt),
+                        "DisplayTo" => display_to.push_str(&txt),
+                        "DisplayCc" => display_cc.push_str(&txt),
                         "DateTimeReceived" => received.push_str(&txt),
                         "IsRead" => is_read = txt.eq_ignore_ascii_case("true"),
                         "HasAttachments" => has_attachments = txt.eq_ignore_ascii_case("true"),
@@ -747,8 +778,8 @@ impl MailProvider for EwsProvider {
                                 },
                                 from_name: display_from,
                                 from_email: effective_email,
-                                to_addrs: String::new(),
-                                cc_addrs: String::new(),
+                                to_addrs: normalize_ews_display_list(&display_to),
+                                cc_addrs: normalize_ews_display_list(&display_cc),
                                 received_at: parse_iso_timestamp(&received),
                                 unread: !is_read,
                                 starred: flagged,
@@ -796,6 +827,9 @@ impl MailProvider for EwsProvider {
     <t:AdditionalProperties>
       <t:FieldURI FieldURI="item:Body" />
       <t:FieldURI FieldURI="item:Attachments" />
+      <t:FieldURI FieldURI="message:ToRecipients" />
+      <t:FieldURI FieldURI="message:CcRecipients" />
+      <t:FieldURI FieldURI="message:BccRecipients" />
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:ItemIds>
@@ -811,6 +845,13 @@ impl MailProvider for EwsProvider {
         let mut body_html = String::new();
         let mut attachments = Vec::new();
         let mut cid_candidates: Vec<(usize, String, String, String, i64)> = Vec::new();
+        let mut to_recips: Vec<(String, String)> = Vec::new();
+        let mut cc_recips: Vec<(String, String)> = Vec::new();
+        let mut bcc_recips: Vec<(String, String)> = Vec::new();
+        let mut recip_section: Option<&'static str> = None;
+        let mut in_mailbox = false;
+        let mut mb_name = String::new();
+        let mut mb_email = String::new();
         let mut in_att = false;
         let mut att_id = String::new();
         let mut att_name = String::new();
@@ -832,6 +873,16 @@ impl MailProvider for EwsProvider {
                         att_cid.clear();
                         att_size = 0;
                         att_inline = false;
+                    } else if tag == "ToRecipients" {
+                        recip_section = Some("to");
+                    } else if tag == "CcRecipients" {
+                        recip_section = Some("cc");
+                    } else if tag == "BccRecipients" {
+                        recip_section = Some("bcc");
+                    } else if recip_section.is_some() && tag == "Mailbox" {
+                        in_mailbox = true;
+                        mb_name.clear();
+                        mb_email.clear();
                     } else if in_att && tag == "AttachmentId" {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == "Id" {
@@ -862,13 +913,33 @@ impl MailProvider for EwsProvider {
                             "IsInline" => att_inline = txt.eq_ignore_ascii_case("true"),
                             _ => {}
                         }
+                    } else if in_mailbox {
+                        match cur_tag.as_str() {
+                            "Name" => mb_name.push_str(&txt),
+                            "EmailAddress" => mb_email.push_str(&txt),
+                            _ => {}
+                        }
                     } else if cur_tag == "Body" {
                         body_html.push_str(&txt);
                     }
                 }
                 Ok(Event::End(e)) => {
                     let tag = local_name(e.name().as_ref());
-                    if tag == "FileAttachment" && in_att {
+                    if tag == "Mailbox" && in_mailbox {
+                        in_mailbox = false;
+                        let entry = (mb_name.trim().to_string(), mb_email.trim().to_string());
+                        if !entry.0.is_empty() || !entry.1.is_empty() {
+                            match recip_section {
+                                Some("to") => to_recips.push(entry),
+                                Some("cc") => cc_recips.push(entry),
+                                Some("bcc") => bcc_recips.push(entry),
+                                _ => {}
+                            }
+                        }
+                    } else if tag == "ToRecipients" || tag == "CcRecipients" || tag == "BccRecipients" {
+                        recip_section = None;
+                        in_mailbox = false;
+                    } else if tag == "FileAttachment" && in_att {
                         in_att = false;
                         if !att_id.is_empty() {
                             let ct = if att_ct.is_empty() {
@@ -934,11 +1005,38 @@ impl MailProvider for EwsProvider {
             }
         }
 
+        // Resolve any Exchange X.500 DNs in To/Cc/Bcc recipients to SMTP addresses
+        let format_list = async |list: Vec<(String, String)>| -> Option<String> {
+            let mut formatted = Vec::with_capacity(list.len());
+            for (name, mut email) in list {
+                if is_exchange_dn(&email) {
+                    if let Some(smtp) = self.resolve_exchange_dn(&email).await {
+                        email = smtp;
+                    }
+                }
+                if let Some(addr) = format_ews_mailbox(&name, &email) {
+                    formatted.push(addr);
+                }
+            }
+            if formatted.is_empty() {
+                None
+            } else {
+                Some(formatted.join(", "))
+            }
+        };
+
+        let to_addrs = format_list(to_recips).await;
+        let cc_addrs = format_list(cc_recips).await;
+        let bcc_addrs = format_list(bcc_recips).await;
+
         let plain = strip_html_tags(&body_html);
         Ok(RemoteMessageBody {
             body_html: Some(body_html),
             body_text: if plain.is_empty() { None } else { Some(plain) },
             attachments,
+            to_addrs,
+            cc_addrs,
+            bcc_addrs,
         })
     }
 

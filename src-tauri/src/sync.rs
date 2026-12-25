@@ -445,6 +445,9 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                                     body.body_html.as_deref(),
                                     body.body_text.as_deref(),
                                     &snippet,
+                                    body.to_addrs.as_deref(),
+                                    body.cc_addrs.as_deref(),
+                                    body.bcc_addrs.as_deref(),
                                 );
                                 let _ =
                                     db.replace_message_attachments(&local_id, &body.attachments);

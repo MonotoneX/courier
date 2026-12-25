@@ -934,6 +934,8 @@ export function useTauriSyncEvents() {
         void qc.invalidateQueries({ queryKey: queryKeys.accounts });
         void qc.invalidateQueries({ queryKey: queryKeys.syncStatus });
         void qc.invalidateQueries({ queryKey: ["threadMessages"] });
+        void qc.invalidateQueries({ queryKey: queryKeys.scheduledSends });
+        void qc.invalidateQueries({ queryKey: queryKeys.outbox });
       };
 
       try {

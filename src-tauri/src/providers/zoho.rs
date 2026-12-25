@@ -534,12 +534,14 @@ fn classify_zoho_folder(name: &str, folder_type: Option<&str>) -> (&'static str,
         ("sent", 2)
     } else if ft == "drafts" || n == "drafts" {
         ("drafts", 3)
+    } else if ft == "outbox" || n == "outbox" {
+        ("outbox", 4)
     } else if ft == "archive" || n == "archive" || n == "archived" {
-        ("archive", 4)
+        ("archive", 5)
     } else if ft == "spam" || n == "spam" || n == "junk" {
-        ("spam", 5)
+        ("spam", 6)
     } else if ft == "trash" || n == "trash" || n == "deleted" {
-        ("trash", 6)
+        ("trash", 7)
     } else {
         ("custom", 50)
     }
@@ -968,6 +970,9 @@ impl MailProvider for ZohoProvider {
             body_html: Some(html),
             body_text: Some(plain),
             attachments,
+            to_addrs: None,
+            cc_addrs: None,
+            bcc_addrs: None,
         })
     }
 

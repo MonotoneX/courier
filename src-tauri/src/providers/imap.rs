@@ -294,12 +294,14 @@ fn classify_imap_folder(name: &str, attrs: &[async_imap::types::NameAttribute<'_
         ("sent", 2)
     } else if leaf.contains("draft") {
         ("drafts", 3)
+    } else if leaf == "outbox" {
+        ("outbox", 4)
     } else if leaf.contains("archive") || leaf == "all mail" {
-        ("archive", 4)
+        ("archive", 5)
     } else if leaf.contains("spam") || leaf.contains("junk") || leaf.contains("bulk") {
-        ("spam", 5)
+        ("spam", 6)
     } else if leaf.contains("trash") || leaf.contains("deleted") || leaf == "bin" {
-        ("trash", 6)
+        ("trash", 7)
     } else {
         ("custom", 50)
     }
@@ -652,6 +654,9 @@ impl MailProvider for ImapProvider {
             body_html: html,
             body_text: plain,
             attachments,
+            to_addrs: None,
+            cc_addrs: None,
+            bcc_addrs: None,
         })
     }
 

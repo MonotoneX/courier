@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { LocalAttachmentFile } from "@/types/courier";
 
-export type ActiveView = "mail" | "contacts" | "settings";
+export type ActiveView = "mail" | "outbox" | "contacts" | "settings";
 
 export interface SelectedThread {
   accountId: string;
@@ -40,6 +40,12 @@ export type OpenTab =
       initial: Omit<ComposerState, "open">;
       isDirty?: boolean;
       preview?: false;
+    }
+  | {
+      id: string;
+      kind: "outbox";
+      title: string;
+      preview?: boolean;
     }
   | {
       id: string;
@@ -277,7 +283,12 @@ export const useUiStore = create<UiState>((set, get) => ({
         : upsertPreviewTab(snapped.tabs, {
             id: tabId,
             kind: activeView,
-            title: activeView === "contacts" ? "Contacts" : "Settings",
+            title:
+              activeView === "outbox"
+                ? "Outbox"
+                : activeView === "contacts"
+                  ? "Contacts"
+                  : "Settings",
             preview: true,
           });
       return {
@@ -388,11 +399,13 @@ export const useUiStore = create<UiState>((set, get) => ({
         tabs: snapped.tabs,
         activeTabId: tab.id,
         activeView:
-          tab.kind === "contacts"
-            ? "contacts"
-            : tab.kind === "settings"
-              ? "settings"
-              : "mail",
+          tab.kind === "outbox"
+            ? "outbox"
+            : tab.kind === "contacts"
+              ? "contacts"
+              : tab.kind === "settings"
+                ? "settings"
+                : "mail",
       };
     }),
 
@@ -448,11 +461,13 @@ export const useUiStore = create<UiState>((set, get) => ({
         pendingCloseTabId: nextPendingCloseTabId,
         activeTabId: fallback.id,
         activeView:
-          fallback.kind === "contacts"
-            ? "contacts"
-            : fallback.kind === "settings"
-              ? "settings"
-              : "mail",
+          fallback.kind === "outbox"
+            ? "outbox"
+            : fallback.kind === "contacts"
+              ? "contacts"
+              : fallback.kind === "settings"
+                ? "settings"
+                : "mail",
       };
     }),
 

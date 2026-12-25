@@ -117,6 +117,7 @@ impl Database {
                 from_email TEXT NOT NULL DEFAULT '',
                 to_addrs TEXT NOT NULL DEFAULT '',
                 cc_addrs TEXT NOT NULL DEFAULT '',
+                bcc_addrs TEXT NOT NULL DEFAULT '',
                 received_at INTEGER NOT NULL,
                 unread INTEGER NOT NULL DEFAULT 0,
                 starred INTEGER NOT NULL DEFAULT 0,
@@ -280,6 +281,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN bcc_addrs TEXT NOT NULL DEFAULT ''",
             [],
         );
         Ok(())
@@ -738,6 +743,9 @@ impl Database {
         body_html: Option<&str>,
         body_text: Option<&str>,
         snippet: &str,
+        to_addrs: Option<&str>,
+        cc_addrs: Option<&str>,
+        bcc_addrs: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -745,10 +753,15 @@ impl Database {
             UPDATE messages
             SET body_html = COALESCE(?2, body_html),
                 body_text = COALESCE(?3, body_text),
-                snippet = CASE WHEN ?4 != '' THEN ?4 ELSE snippet END
+                snippet = CASE WHEN ?4 != '' THEN ?4 ELSE snippet END,
+                to_addrs = CASE WHEN ?5 IS NOT NULL AND ?5 != '' THEN ?5 ELSE to_addrs END,
+                cc_addrs = CASE WHEN ?6 IS NOT NULL AND ?6 != '' THEN ?6 ELSE cc_addrs END,
+                bcc_addrs = CASE WHEN ?7 IS NOT NULL AND ?7 != '' THEN ?7 ELSE bcc_addrs END
             WHERE id = ?1
             "#,
-            params![message_id, body_html, body_text, snippet],
+            params![
+                message_id, body_html, body_text, snippet, to_addrs, cc_addrs, bcc_addrs
+            ],
         )?;
         Ok(())
     }
@@ -890,7 +903,7 @@ impl Database {
             r#"
             SELECT
                 id, account_id, folder_id, remote_id, remote_folder_id, thread_id,
-                subject, from_name, from_email, to_addrs, cc_addrs, received_at,
+                subject, from_name, from_email, to_addrs, cc_addrs, bcc_addrs, received_at,
                 unread, starred, has_attachments, body_html, body_text, snippet
             FROM messages
             WHERE account_id = ?1 AND thread_id = ?2
@@ -911,13 +924,14 @@ impl Database {
                     from_email: r.get(8)?,
                     to_addrs: r.get(9)?,
                     cc_addrs: r.get(10)?,
-                    received_at: r.get(11)?,
-                    unread: r.get::<_, i64>(12)? != 0,
-                    starred: r.get::<_, i64>(13)? != 0,
-                    has_attachments: r.get::<_, i64>(14)? != 0,
-                    body_html: r.get(15)?,
-                    body_text: r.get(16)?,
-                    snippet: r.get(17)?,
+                    bcc_addrs: r.get(11)?,
+                    received_at: r.get(12)?,
+                    unread: r.get::<_, i64>(13)? != 0,
+                    starred: r.get::<_, i64>(14)? != 0,
+                    has_attachments: r.get::<_, i64>(15)? != 0,
+                    body_html: r.get(16)?,
+                    body_text: r.get(17)?,
+                    snippet: r.get(18)?,
                     attachments: Vec::new(),
                 })
             })?

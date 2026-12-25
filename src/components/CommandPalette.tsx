@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  SendHorizontal,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -194,6 +195,14 @@ export function CommandPalette() {
                 >
                   <FileText className="h-3.5 w-3.5 text-fg-muted" />
                   Go to Drafts
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() => runAndClose(() => setActiveView("outbox"))}
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
+                >
+                  <SendHorizontal className="h-3.5 w-3.5 text-fg-muted" />
+                  Go to Outbox
                 </Command.Item>
 
                 <Command.Item

@@ -74,6 +74,7 @@ export interface MessageDetail {
   fromEmail: string;
   toAddrs: string;
   ccAddrs: string;
+  bccAddrs: string;
   receivedAt: number;
   unread: boolean;
   starred: boolean;
@@ -388,6 +389,9 @@ export interface PendingActionInfo {
   threads: ThreadRef[];
   expiresAtMs: number;
   totalSeconds: number;
+  accountId: string | null;
+  to: string | null;
+  subject: string | null;
 }
 
 export interface PendingActionResultEvent {

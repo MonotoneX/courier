@@ -30,7 +30,7 @@ const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GMAIL_ARCHIVE_QUERY: &str =
-    "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats";
+    "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats -in:scheduled";
 const PEOPLE_API_URL: &str = "https://people.googleapis.com/v1/people/me/connections";
 
 #[derive(Debug, Clone)]
@@ -1031,6 +1031,9 @@ impl MailProvider for GoogleProvider {
             body_html,
             body_text,
             attachments,
+            to_addrs: None,
+            cc_addrs: None,
+            bcc_addrs: None,
         })
     }
 

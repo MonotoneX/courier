@@ -1098,9 +1098,13 @@ pub async fn get_thread_messages(
                             h.contains("/mail/ImageDisplay") || h.contains("/zm/ImageDisplay")
                         }))
                     || (is_ews
-                        && m.body_html
+                        && (m
+                            .body_html
                             .as_deref()
-                            .is_some_and(|h| h.to_ascii_lowercase().contains("cid:"))))
+                            .is_some_and(|h| h.to_ascii_lowercase().contains("cid:"))
+                            || (m.to_addrs.is_empty()
+                                && m.cc_addrs.is_empty()
+                                && m.bcc_addrs.is_empty()))))
         })
         .map(|(i, _)| i)
         .collect();
@@ -1135,6 +1139,9 @@ pub async fn get_thread_messages(
                             body.body_html.as_deref(),
                             body.body_text.as_deref(),
                             &snippet,
+                            body.to_addrs.as_deref(),
+                            body.cc_addrs.as_deref(),
+                            body.bcc_addrs.as_deref(),
                         );
                         let _ = state
                             .db
@@ -1142,6 +1149,15 @@ pub async fn get_thread_messages(
                         messages[idx].body_html = body.body_html;
                         messages[idx].body_text = body.body_text;
                         messages[idx].attachments = body.attachments;
+                        if let Some(to) = body.to_addrs.filter(|s| !s.is_empty()) {
+                            messages[idx].to_addrs = to;
+                        }
+                        if let Some(cc) = body.cc_addrs.filter(|s| !s.is_empty()) {
+                            messages[idx].cc_addrs = cc;
+                        }
+                        if let Some(bcc) = body.bcc_addrs.filter(|s| !s.is_empty()) {
+                            messages[idx].bcc_addrs = bcc;
+                        }
                     }
                 }
             }
