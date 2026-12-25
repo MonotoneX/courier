@@ -222,8 +222,20 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
                 let _ = app.emit("settings:updated", updated);
             }
             "quit" => {
-                state_for_menu.allow_exit();
-                app.exit(0);
+                if state_for_menu.pending_actions.has_pending() {
+                    if state_for_menu.try_begin_exit() {
+                        let app_clone = app.clone();
+                        let st = state_for_menu.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::pending::flush_all_pending_actions(&app_clone, &st).await;
+                            st.allow_exit();
+                            app_clone.exit(0);
+                        });
+                    }
+                } else {
+                    state_for_menu.allow_exit();
+                    app.exit(0);
+                }
             }
             _ => {}
         })

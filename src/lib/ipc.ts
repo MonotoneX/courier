@@ -5,6 +5,7 @@ import type {
   AppSettings,
   AttachmentPreviewData,
   BulkThreadAction,
+  CancelPendingActionResult,
   Contact,
   ContactInput,
   EwsConnectRequest,
@@ -19,6 +20,8 @@ import type {
   MessageDetail,
   MicrosoftConnectRequest,
   OutboxItem,
+  PendingActionInfo,
+  PendingActionKind,
   PendingUiEvents,
   ScheduledSendItem,
   SnoozedThread,
@@ -210,4 +213,23 @@ export const api = {
 
   // Pending cold-start UI events (tray Compose / notification click)
   takePendingUiEvents: () => invoke<PendingUiEvents>("take_pending_ui_events"),
+
+  // Backend-owned undo timers (survive WebView destroy-on-close)
+  listPendingActions: () => invoke<PendingActionInfo[]>("list_pending_actions"),
+  schedulePendingSend: (req: SendMailRequest, delaySeconds: number) =>
+    invoke<PendingActionInfo>("schedule_pending_send", { req, delaySeconds }),
+  schedulePendingThreadAction: (params: {
+    kind: Extract<PendingActionKind, "archive" | "trash">;
+    label: string;
+    threads: ThreadRef[];
+    delaySeconds?: number;
+  }) =>
+    invoke<PendingActionInfo>("schedule_pending_thread_action", {
+      kind: params.kind,
+      label: params.label,
+      threads: params.threads,
+      delaySeconds: params.delaySeconds ?? 5,
+    }),
+  cancelPendingAction: (actionId: string) =>
+    invoke<CancelPendingActionResult>("cancel_pending_action", { actionId }),
 };

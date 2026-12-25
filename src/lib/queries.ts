@@ -20,6 +20,9 @@ import type {
   LocalDraftInput,
   MailRuleInput,
   MicrosoftConnectRequest,
+  PendingActionInfo,
+  PendingActionKind,
+  PendingActionResultEvent,
   ProviderCredentialsInput,
   SearchQuery,
   SendMailRequest,
@@ -72,6 +75,7 @@ export const queryKeys = {
   scheduledSends: ["scheduledSends"] as const,
   mailRules: ["mailRules"] as const,
   providerCredentials: ["providerCredentials"] as const,
+  pendingActions: ["pendingActions"] as const,
 };
 
 export function useSettings() {
@@ -853,6 +857,68 @@ export function useReadAttachmentFile() {
   });
 }
 
+export function usePendingActions() {
+  return useQuery({
+    queryKey: queryKeys.pendingActions,
+    queryFn: () => api.listPendingActions(),
+    staleTime: Infinity,
+  });
+}
+
+export function useSchedulePendingSend() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      req,
+      delaySeconds,
+    }: {
+      req: SendMailRequest;
+      delaySeconds: number;
+    }) => api.schedulePendingSend(req, delaySeconds),
+    onSuccess: (created) => {
+      qc.setQueryData<PendingActionInfo[]>(queryKeys.pendingActions, (prev) => {
+        const list = prev ?? [];
+        if (list.some((a) => a.id === created.id)) return list;
+        return [...list, created].sort((a, b) => a.expiresAtMs - b.expiresAtMs);
+      });
+    },
+  });
+}
+
+export function useSchedulePendingThreadAction() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      kind: Extract<PendingActionKind, "archive" | "trash">;
+      label: string;
+      threads: ThreadRef[];
+      delaySeconds?: number;
+    }) => api.schedulePendingThreadAction(params),
+    onSuccess: (created) => {
+      qc.setQueryData<PendingActionInfo[]>(queryKeys.pendingActions, (prev) => {
+        const list = prev ?? [];
+        if (list.some((a) => a.id === created.id)) return list;
+        return [...list, created].sort((a, b) => a.expiresAtMs - b.expiresAtMs);
+      });
+    },
+  });
+}
+
+export function useCancelPendingAction() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (actionId: string) => api.cancelPendingAction(actionId),
+    onSuccess: (res, actionId) => {
+      if (res.cancelled) {
+        qc.setQueryData<PendingActionInfo[]>(
+          queryKeys.pendingActions,
+          (prev) => (prev ?? []).filter((a) => a.id !== actionId),
+        );
+      }
+    },
+  });
+}
+
 export function useTauriSyncEvents() {
   const qc = useQueryClient();
 
@@ -929,6 +995,49 @@ export function useTauriSyncEvents() {
         });
         if (active) unlisteners.push(u5);
         else u5();
+
+        const u6 = await listen<PendingActionInfo[]>(
+          "pending:updated",
+          (event) => {
+            const nextList = event.payload ?? [];
+            const prevList =
+              qc.getQueryData<PendingActionInfo[]>(queryKeys.pendingActions) ??
+              [];
+            const nextIds = new Set(nextList.map((a) => a.id));
+            // Keep threads of expired archive/trash actions hidden briefly while mail:synced refetches
+            const expiredThreads: ThreadRef[] = [];
+            for (const prev of prevList) {
+              if (
+                !nextIds.has(prev.id) &&
+                (prev.kind === "archive" || prev.kind === "trash") &&
+                Date.now() >= prev.expiresAtMs - 500
+              ) {
+                expiredThreads.push(...prev.threads);
+              }
+            }
+            if (expiredThreads.length > 0) {
+              useUiStore.getState().hideThreadsTemporarily(expiredThreads, 1500);
+            }
+            qc.setQueryData(queryKeys.pendingActions, nextList);
+          },
+        );
+        if (active) unlisteners.push(u6);
+        else u6();
+
+        const u7 = await listen<PendingActionResultEvent>(
+          "pending:completed",
+          (event) => {
+            const payload = event.payload;
+            if (!payload) return;
+            if (!payload.ok && payload.message) {
+              useUiStore.getState().showToast(payload.message, "error");
+            } else if (payload.ok && payload.message) {
+              useUiStore.getState().showToast(payload.message, "success");
+            }
+          },
+        );
+        if (active) unlisteners.push(u7);
+        else u7();
 
         // Drain any UI events queued while the WebView was cold-starting
         if (active) {

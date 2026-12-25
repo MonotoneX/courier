@@ -32,7 +32,6 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api } from "@/lib/ipc";
 import {
   DEFAULT_SETTINGS,
   useAccounts,
@@ -40,6 +39,7 @@ import {
   useDeleteLocalDraft,
   useReadAttachmentFile,
   useSaveLocalDraft,
+  useSchedulePendingSend,
   useScheduleSend,
   useSendMail,
   useSettings,
@@ -257,8 +257,6 @@ export function ComposerTab({
   const updateTabTitle = useUiStore((s) => s.updateTabTitle);
   const setTabDirty = useUiStore((s) => s.setTabDirty);
   const showToast = useUiStore((s) => s.showToast);
-  const pendingUndoSend = useUiStore((s) => s.pendingUndoSend);
-  const setPendingUndoSend = useUiStore((s) => s.setPendingUndoSend);
   const isActiveTab = useUiStore((s) => s.activeTabId === tabId);
   const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
   const accountWizardOpen = useUiStore((s) => s.accountWizardOpen);
@@ -268,6 +266,7 @@ export function ComposerTab({
   const { data: contacts = [] } = useContacts("");
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const sendMail = useSendMail();
+  const schedulePendingSend = useSchedulePendingSend();
   const scheduleSend = useScheduleSend();
   const { mutateAsync: saveLocalDraftAsync } = useSaveLocalDraft();
   const deleteLocalDraft = useDeleteLocalDraft();
@@ -944,48 +943,19 @@ export function ComposerTab({
     const delaySecs = settings.undoSendSeconds ?? 0;
 
     if (delaySecs > 0) {
-      // Flush any previous pending undo send immediately
-      if (pendingUndoSend) {
-        window.clearTimeout(pendingUndoSend.timerId);
-        void api.sendMail(pendingUndoSend.req).catch((err) => {
-          useUiStore
-            .getState()
-            .showToast(
-              err instanceof Error ? err.message : "Failed to send message",
+      schedulePendingSend.mutate(
+        { req, delaySeconds: delaySecs },
+        {
+          onSuccess: () => {
+            forceCloseThisTab();
+          },
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : "Failed to schedule send",
               "error",
-            );
-        });
-      }
-
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const timerId = window.setTimeout(() => {
-        const current = useUiStore.getState().pendingUndoSend;
-        if (current?.id === id) {
-          useUiStore.getState().setPendingUndoSend(null);
-          void api
-            .sendMail(req)
-            .then(() => {
-              useUiStore.getState().showToast("Message sent", "success");
-            })
-            .catch((err) => {
-              useUiStore
-                .getState()
-                .showToast(
-                  err instanceof Error ? err.message : "Failed to send message",
-                  "error",
-                );
-            });
-        }
-      }, delaySecs * 1000);
-
-      setPendingUndoSend({
-        id,
-        req,
-        expiresAt: Date.now() + delaySecs * 1000,
-        totalSeconds: delaySecs,
-        timerId,
-      });
-      forceCloseThisTab();
+            ),
+        },
+      );
       return;
     }
 

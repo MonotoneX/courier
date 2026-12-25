@@ -12,10 +12,13 @@ import { AccountWizard } from "@/components/AccountWizard";
 import { CommandPalette } from "@/components/CommandPalette";
 import {
   DEFAULT_SETTINGS,
+  useCancelPendingAction,
+  usePendingActions,
   useSettings,
   useTauriSyncEvents,
 } from "@/lib/queries";
 import { useUiStore } from "@/store/uiStore";
+import type { PendingActionInfo } from "@/types/courier";
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -28,100 +31,63 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-function UndoSendBanner() {
-  const pendingUndoSend = useUiStore((s) => s.pendingUndoSend);
-  const setPendingUndoSend = useUiStore((s) => s.setPendingUndoSend);
+function PendingActionBanners() {
+  const { data: pendingActions = [] } = usePendingActions();
+  const cancelPendingAction = useCancelPendingAction();
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
-
-  const [secondsLeft, setSecondsLeft] = useState(0);
-
-  useEffect(() => {
-    if (!pendingUndoSend) return;
-
-    const update = () => {
-      const remaining = Math.max(
-        0,
-        Math.ceil((pendingUndoSend.expiresAt - Date.now()) / 1000),
-      );
-      setSecondsLeft(remaining);
-    };
-
-    update();
-    const interval = window.setInterval(update, 200);
-    return () => window.clearInterval(interval);
-  }, [pendingUndoSend]);
-
-  if (!pendingUndoSend) return null;
-
-  const handleUndo = () => {
-    window.clearTimeout(pendingUndoSend.timerId);
-    const { req } = pendingUndoSend;
-    setPendingUndoSend(null);
-    openComposer({
-      mode: req.draftId ? "draft" : "new",
-      accountId: req.accountId,
-      to: req.to,
-      cc: req.cc ?? "",
-      bcc: req.bcc ?? "",
-      subject: req.subject,
-      inReplyTo: req.inReplyTo ?? null,
-      initialBodyHtml: req.bodyHtml,
-      initialAttachments: req.attachments.map((a) => ({
-        filename: a.filename,
-        contentType: a.contentType,
-        dataBase64: a.dataBase64,
-        sizeBytes: Math.floor((a.dataBase64.length * 3) / 4),
-      })),
-      draftId: req.draftId ?? null,
-    });
-    showToast("Sending cancelled");
-  };
-
-  return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="flex w-full sm:w-auto sm:min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3 text-sm shadow-2xl"
-    >
-      <span className="text-fg">
-        Sending message in{" "}
-        <span className="font-mono font-semibold tabular-nums text-accent">
-          {secondsLeft}s
-        </span>
-        ...
-      </span>
-      <button
-        type="button"
-        onClick={handleUndo}
-        className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg transition-opacity hover:opacity-90"
-      >
-        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-        Undo
-      </button>
-    </div>
-  );
-}
-
-function UndoActionBanners() {
-  const pendingUndoActions = useUiStore((s) => s.pendingUndoActions);
-  const cancelUndoAction = useUiStore((s) => s.cancelUndoAction);
   const [, setTick] = useState(0);
 
   useEffect(() => {
-    if (pendingUndoActions.length === 0) return;
+    if (pendingActions.length === 0) return;
     const interval = window.setInterval(() => setTick((t) => t + 1), 200);
     return () => window.clearInterval(interval);
-  }, [pendingUndoActions.length]);
+  }, [pendingActions.length]);
 
-  if (pendingUndoActions.length === 0) return null;
+  if (pendingActions.length === 0) return null;
+
+  const handleUndo = (action: PendingActionInfo) => {
+    cancelPendingAction.mutate(action.id, {
+      onSuccess: (res) => {
+        if (!res.cancelled) return;
+        if (action.kind === "send" && res.sendRequest) {
+          const req = res.sendRequest;
+          openComposer({
+            mode: req.draftId ? "draft" : "new",
+            accountId: req.accountId,
+            to: req.to,
+            cc: req.cc ?? "",
+            bcc: req.bcc ?? "",
+            subject: req.subject,
+            inReplyTo: req.inReplyTo ?? null,
+            initialBodyHtml: req.bodyHtml,
+            initialAttachments: req.attachments.map((a) => ({
+              filename: a.filename,
+              contentType: a.contentType,
+              dataBase64: a.dataBase64,
+              sizeBytes: Math.floor((a.dataBase64.length * 3) / 4),
+            })),
+            draftId: req.draftId ?? null,
+            remoteDraftMessageId: req.remoteDraftMessageId ?? null,
+            remoteDraftFolderId: req.remoteDraftFolderId ?? null,
+          });
+          showToast("Sending cancelled");
+        } else {
+          showToast("Action undone");
+        }
+      },
+      onError: (err) => {
+        showToast(err instanceof Error ? err.message : String(err), "error");
+      },
+    });
+  };
 
   return (
     <>
-      {pendingUndoActions.map((action) => {
+      {pendingActions.map((action) => {
         const remaining = Math.max(
           0,
-          Math.ceil((action.expiresAt - Date.now()) / 1000),
+          Math.ceil((action.expiresAtMs - Date.now()) / 1000),
         );
         return (
           <div
@@ -130,16 +96,27 @@ function UndoActionBanners() {
             aria-live="polite"
             className="flex w-full sm:w-auto sm:min-w-[20rem] max-w-md items-center justify-between gap-4 rounded-xl border border-border-strong bg-surface px-4 py-3 text-sm shadow-2xl"
           >
-            <div className="flex items-center gap-2 text-fg">
-              <span>{action.label}</span>
-              <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-accent">
-                {remaining}s
+            {action.kind === "send" ? (
+              <span className="text-fg">
+                Sending message in{" "}
+                <span className="font-mono font-semibold tabular-nums text-accent">
+                  {remaining}s
+                </span>
+                ...
               </span>
-            </div>
+            ) : (
+              <div className="flex items-center gap-2 text-fg">
+                <span>{action.label}</span>
+                <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-accent">
+                  {remaining}s
+                </span>
+              </div>
+            )}
             <button
               type="button"
-              onClick={() => cancelUndoAction(action.id)}
-              className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg transition-opacity hover:opacity-90"
+              onClick={() => handleUndo(action)}
+              disabled={cancelPendingAction.isPending}
+              className="flex shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 py-1.5 text-xs font-semibold text-bg transition-opacity hover:opacity-90 disabled:opacity-60"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               Undo
@@ -378,8 +355,7 @@ export function App() {
       {/* Bottom-right notification stack */}
       <div className="pointer-events-none fixed bottom-3 left-3 right-3 z-50 flex flex-col items-end gap-2.5 sm:bottom-5 sm:left-auto sm:right-5">
         <div className="pointer-events-auto flex w-full flex-col items-end gap-2.5 sm:w-auto">
-          <UndoSendBanner />
-          <UndoActionBanners />
+          <PendingActionBanners />
           {toastMessage && (
             <div
               role={toastMessage.tone === "error" ? "alert" : "status"}

@@ -378,3 +378,26 @@ export interface SettingsImportResult {
   accountsUpdated: number;
   accountsSkipped: number;
 }
+
+export type PendingActionKind = "send" | "archive" | "trash";
+
+export interface PendingActionInfo {
+  id: string;
+  kind: PendingActionKind;
+  label: string;
+  threads: ThreadRef[];
+  expiresAtMs: number;
+  totalSeconds: number;
+}
+
+export interface PendingActionResultEvent {
+  id: string;
+  kind: PendingActionKind;
+  ok: boolean;
+  message: string;
+}
+
+export interface CancelPendingActionResult {
+  cancelled: boolean;
+  sendRequest: SendMailRequest | null;
+}

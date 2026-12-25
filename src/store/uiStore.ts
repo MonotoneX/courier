@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { LocalAttachmentFile, SendMailRequest } from "@/types/courier";
+import type { LocalAttachmentFile } from "@/types/courier";
 
 export type ActiveView = "mail" | "contacts" | "settings";
 
@@ -77,24 +77,6 @@ export interface ToastMessage {
   id: string;
   text: string;
   tone?: "default" | "success" | "error";
-}
-
-export interface PendingUndoSend {
-  id: string;
-  req: SendMailRequest;
-  expiresAt: number;
-  totalSeconds: number;
-  timerId: number;
-}
-
-export interface PendingUndoAction {
-  id: string;
-  kind: "archive" | "trash";
-  label: string;
-  threads: SelectedThread[];
-  expiresAt: number;
-  totalSeconds: number;
-  timerId: number;
 }
 
 const initialComposerState: ComposerState = {
@@ -193,8 +175,6 @@ interface UiState {
   accountWizardOpen: boolean;
   mobileSidebarOpen: boolean;
   toastMessage: ToastMessage | null;
-  pendingUndoSend: PendingUndoSend | null;
-  pendingUndoActions: PendingUndoAction[];
   hiddenThreadKeys: Record<string, true>;
   pinnedMailState: MailboxTabState;
   tabs: OpenTab[];
@@ -248,17 +228,7 @@ interface UiState {
   toggleMobileSidebar: () => void;
   showToast: (text: string, tone?: "default" | "success" | "error") => void;
   clearToast: () => void;
-  setPendingUndoSend: (pending: PendingUndoSend | null) => void;
-  scheduleUndoAction: (opts: {
-    kind: "archive" | "trash";
-    label: string;
-    accountId?: string;
-    threadId?: string;
-    threads?: SelectedThread[];
-    durationSeconds?: number;
-    onCommit: () => void;
-  }) => void;
-  cancelUndoAction: (actionId: string) => void;
+  hideThreadsTemporarily: (threads: SelectedThread[], ms?: number) => void;
 }
 
 let toastTimer: number | null = null;
@@ -280,8 +250,6 @@ export const useUiStore = create<UiState>((set, get) => ({
   accountWizardOpen: false,
   mobileSidebarOpen: false,
   toastMessage: null,
-  pendingUndoSend: null,
-  pendingUndoActions: [],
   hiddenThreadKeys: {},
   pinnedMailState: defaultPinnedMailState,
   tabs: [],
@@ -918,85 +886,24 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ toastMessage: null });
   },
 
-  setPendingUndoSend: (pendingUndoSend) => set({ pendingUndoSend }),
-
-  scheduleUndoAction: ({
-    kind,
-    label,
-    accountId,
-    threadId,
-    threads,
-    durationSeconds = 5,
-    onCommit,
-  }) => {
-    const targetThreads: SelectedThread[] =
-      threads && threads.length > 0
-        ? threads
-        : accountId && threadId
-          ? [{ accountId, threadId }]
-          : [];
-    if (targetThreads.length === 0) return;
-
-    const id = `${kind}:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const keys = targetThreads.map((t) => threadKey(t.accountId, t.threadId));
-    const expiresAt = Date.now() + durationSeconds * 1000;
-
-    const timerId = window.setTimeout(() => {
-      set((state) => ({
-        pendingUndoActions: state.pendingUndoActions.filter((a) => a.id !== id),
-      }));
-      onCommit();
-      // Keep keys hidden briefly while mutation invalidates cache, then clear
-      window.setTimeout(() => {
-        set((state) => {
-          const nextHidden = { ...state.hiddenThreadKeys };
-          for (const key of keys) {
-            delete nextHidden[key];
-          }
-          return { hiddenThreadKeys: nextHidden };
-        });
-      }, 1500);
-    }, durationSeconds * 1000);
-
+  hideThreadsTemporarily: (threads, ms = 1500) => {
+    if (threads.length === 0) return;
+    const keys = threads.map((t) => threadKey(t.accountId, t.threadId));
     set((state) => {
       const nextHidden = { ...state.hiddenThreadKeys };
       for (const key of keys) {
         nextHidden[key] = true;
       }
-      return {
-        pendingUndoActions: [
-          ...state.pendingUndoActions,
-          {
-            id,
-            kind,
-            label,
-            threads: targetThreads,
-            expiresAt,
-            totalSeconds: durationSeconds,
-            timerId,
-          },
-        ],
-        hiddenThreadKeys: nextHidden,
-      };
+      return { hiddenThreadKeys: nextHidden };
     });
-  },
-
-  cancelUndoAction: (actionId) => {
-    const action = get().pendingUndoActions.find((a) => a.id === actionId);
-    if (!action) return;
-    window.clearTimeout(action.timerId);
-    set((state) => {
-      const nextHidden = { ...state.hiddenThreadKeys };
-      for (const t of action.threads) {
-        delete nextHidden[threadKey(t.accountId, t.threadId)];
-      }
-      return {
-        pendingUndoActions: state.pendingUndoActions.filter(
-          (a) => a.id !== actionId,
-        ),
-        hiddenThreadKeys: nextHidden,
-      };
-    });
-    get().showToast("Action undone");
+    window.setTimeout(() => {
+      set((state) => {
+        const nextHidden = { ...state.hiddenThreadKeys };
+        for (const key of keys) {
+          delete nextHidden[key];
+        }
+        return { hiddenThreadKeys: nextHidden };
+      });
+    }, ms);
   },
 }));

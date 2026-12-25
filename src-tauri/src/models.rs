@@ -523,3 +523,38 @@ pub struct SettingsImportResult {
     pub accounts_updated: usize,
     pub accounts_skipped: usize,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingActionKind {
+    Send,
+    Archive,
+    Trash,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingActionInfo {
+    pub id: String,
+    pub kind: PendingActionKind,
+    pub label: String,
+    pub threads: Vec<ThreadRef>,
+    pub expires_at_ms: i64,
+    pub total_seconds: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingActionResultEvent {
+    pub id: String,
+    pub kind: PendingActionKind,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelPendingActionResult {
+    pub cancelled: bool,
+    pub send_request: Option<SendMailRequest>,
+}

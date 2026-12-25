@@ -15,13 +15,16 @@ use uuid::Uuid;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction, Contact,
-    ContactInput, EwsConnectRequest, ExportedAccountSettings, Folder, GoogleConnectRequest,
-    ImapConnectRequest, LocalAttachmentFile, LocalDraftInput, LocalDraftRecord, MailRule,
-    MailRuleInput, MessageDetail, MicrosoftConnectRequest, OutboxItem, ProviderCredentialsInput,
-    ProviderCredentialsStatus, ProviderKind, ScheduledSendItem, SearchQuery, SendMailRequest,
-    SettingsExportBundle, SettingsImportResult, SnoozedThread, SyncStatus, ThreadRef,
-    ThreadSummary, ZohoConnectRequest,
+    Account, AccountUpdateRequest, AppSettings, AttachmentPreviewData, BulkThreadAction,
+    CancelPendingActionResult, Contact, ContactInput, EwsConnectRequest, ExportedAccountSettings,
+    Folder, GoogleConnectRequest, ImapConnectRequest, LocalAttachmentFile, LocalDraftInput,
+    LocalDraftRecord, MailRule, MailRuleInput, MessageDetail, MicrosoftConnectRequest, OutboxItem,
+    PendingActionInfo, PendingActionKind, ProviderCredentialsInput, ProviderCredentialsStatus,
+    ProviderKind, ScheduledSendItem, SearchQuery, SendMailRequest, SettingsExportBundle,
+    SettingsImportResult, SnoozedThread, SyncStatus, ThreadRef, ThreadSummary, ZohoConnectRequest,
+};
+use crate::pending::{
+    PendingActionManager, PendingActionPayload, emit_pending_updated, schedule_pending_action,
 };
 use crate::oauth::{OAUTH_REDIRECT_URI, PkcePair, run_browser_oauth_flow};
 use crate::providers::ews::EwsProvider;
@@ -62,11 +65,13 @@ pub struct AppState {
     pub paths: AppPaths,
     pub settings: Mutex<AppSettings>,
     pub sync_status: Mutex<SyncStatus>,
+    pub pending_actions: PendingActionManager,
     providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
     syncing_accounts: Mutex<HashSet<String>>,
     pending_open_thread: Mutex<Option<ThreadRef>>,
     pending_compose: AtomicBool,
     exit_allowed: AtomicBool,
+    exiting: AtomicBool,
     window_focused: AtomicBool,
 }
 
@@ -83,11 +88,13 @@ impl AppState {
                 last_error: None,
                 unread_total,
             }),
+            pending_actions: PendingActionManager::new(),
             providers: Mutex::new(HashMap::new()),
             syncing_accounts: Mutex::new(HashSet::new()),
             pending_open_thread: Mutex::new(None),
             pending_compose: AtomicBool::new(false),
             exit_allowed: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
             window_focused: AtomicBool::new(false),
         }
     }
@@ -153,6 +160,10 @@ impl AppState {
         self.exit_allowed.load(Ordering::SeqCst)
     }
 
+    pub fn try_begin_exit(&self) -> bool {
+        !self.exiting.swap(true, Ordering::SeqCst)
+    }
+
     pub fn set_window_focused(&self, focused: bool) {
         self.window_focused.store(focused, Ordering::SeqCst);
     }
@@ -172,6 +183,74 @@ pub fn get_settings(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
 #[tauri::command]
 pub fn take_pending_ui_events(state: State<'_, Arc<AppState>>) -> PendingUiEvents {
     state.take_pending_ui_events()
+}
+
+#[tauri::command]
+pub fn list_pending_actions(state: State<'_, Arc<AppState>>) -> Vec<PendingActionInfo> {
+    state.pending_actions.list()
+}
+
+#[tauri::command]
+pub fn schedule_pending_send(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: SendMailRequest,
+    delay_seconds: u32,
+) -> PendingActionInfo {
+    schedule_pending_action(
+        app,
+        state.inner().clone(),
+        PendingActionKind::Send,
+        "Sending message".into(),
+        Vec::new(),
+        PendingActionPayload::Send(req),
+        delay_seconds,
+    )
+}
+
+#[tauri::command]
+pub fn schedule_pending_thread_action(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    kind: PendingActionKind,
+    label: String,
+    threads: Vec<ThreadRef>,
+    delay_seconds: Option<u32>,
+) -> AppResult<PendingActionInfo> {
+    if threads.is_empty() {
+        return Err(AppError::Message("No threads provided".into()));
+    }
+    let payload = match kind {
+        PendingActionKind::Archive => PendingActionPayload::Archive(threads.clone()),
+        PendingActionKind::Trash => PendingActionPayload::Trash(threads.clone()),
+        PendingActionKind::Send => {
+            return Err(AppError::Message(
+                "Use schedule_pending_send for send actions".into(),
+            ));
+        }
+    };
+    Ok(schedule_pending_action(
+        app,
+        state.inner().clone(),
+        kind,
+        label,
+        threads,
+        payload,
+        delay_seconds.unwrap_or(5),
+    ))
+}
+
+#[tauri::command]
+pub fn cancel_pending_action(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    action_id: String,
+) -> CancelPendingActionResult {
+    let result = state.pending_actions.cancel(&action_id);
+    if result.cancelled {
+        emit_pending_updated(&app, &state);
+    }
+    result
 }
 
 #[tauri::command]
@@ -1393,6 +1472,16 @@ pub async fn bulk_thread_action(
     threads: Vec<ThreadRef>,
     action: BulkThreadAction,
 ) -> AppResult<usize> {
+    bulk_thread_action_inner(&app, state.inner(), threads, action, false).await
+}
+
+pub(crate) async fn bulk_thread_action_inner(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    threads: Vec<ThreadRef>,
+    action: BulkThreadAction,
+    wait_for_remote: bool,
+) -> AppResult<usize> {
     if threads.is_empty() {
         return Ok(0);
     }
@@ -1592,12 +1681,13 @@ pub async fn bulk_thread_action(
     }
 
     let unread_total = state.db.total_unread_inbox().unwrap_or(0);
-    update_tray_unread(&app, unread_total);
+    update_tray_unread(app, unread_total);
     let _ = app.emit("mail:synced", ());
 
     // Propagate remote provider changes in the background so local UI stays instant
-    let st_bg = state.inner().clone();
-    tauri::async_runtime::spawn(async move {
+    // (or await them when flushing on explicit exit)
+    let st_bg = state.clone();
+    let handle = tauri::async_runtime::spawn(async move {
         for (account_id, ops) in remote_ops_by_account {
             if ops.is_empty() {
                 continue;
@@ -1681,6 +1771,10 @@ pub async fn bulk_thread_action(
             }
         }
     });
+
+    if wait_for_remote {
+        let _ = handle.await;
+    }
 
     Ok(succeeded)
 }
@@ -1868,6 +1962,14 @@ pub async fn send_mail(
     state: State<'_, Arc<AppState>>,
     req: SendMailRequest,
 ) -> AppResult<()> {
+    send_mail_inner(&app, state.inner(), req).await
+}
+
+pub(crate) async fn send_mail_inner(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    req: SendMailRequest,
+) -> AppResult<()> {
     let account = state
         .db
         .get_account(&req.account_id)?
@@ -1935,7 +2037,7 @@ pub async fn send_mail(
     // (or remote draft) appears in Sent/Drafts right away without waiting for the
     // periodic sync interval.
     let app_clone = app.clone();
-    let st_clone = state.inner().clone();
+    let st_clone = state.clone();
     let acc_clone = account.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;

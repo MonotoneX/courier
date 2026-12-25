@@ -4,6 +4,7 @@ mod error;
 mod models;
 mod notifications;
 mod oauth;
+mod pending;
 mod providers;
 mod secrets;
 mod settings;
@@ -108,6 +109,10 @@ pub fn run(start_minimized: bool) {
             commands::add_trusted_sender,
             commands::remove_trusted_sender,
             commands::take_pending_ui_events,
+            commands::list_pending_actions,
+            commands::schedule_pending_send,
+            commands::schedule_pending_thread_action,
+            commands::cancel_pending_action,
         ])
         .setup(move |app| {
             if let Err(err) = setup_tray(app.handle(), state_for_setup.clone()) {
@@ -134,8 +139,22 @@ pub fn run(start_minimized: bool) {
             RunEvent::ExitRequested { api, .. } => {
                 let close_to_tray = state_for_run.settings.lock().unwrap().close_to_tray;
                 if close_to_tray && !state_for_run.is_exit_allowed() {
-                    // Keep Rust background sync & tray alive when main WebView is destroyed
+                    // Keep Rust background sync, tray, and pending undo timers alive when main WebView is destroyed
                     api.prevent_exit();
+                } else if !state_for_run.is_exit_allowed()
+                    && state_for_run.pending_actions.has_pending()
+                {
+                    // Flush any pending undo actions before allowing explicit process exit
+                    api.prevent_exit();
+                    if state_for_run.try_begin_exit() {
+                        let app_clone = app_handle.clone();
+                        let st = state_for_run.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::pending::flush_all_pending_actions(&app_clone, &st).await;
+                            st.allow_exit();
+                            app_clone.exit(0);
+                        });
+                    }
                 }
             }
             #[cfg(target_os = "macos")]

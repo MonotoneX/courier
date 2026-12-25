@@ -21,17 +21,17 @@ import {
   DEFAULT_SETTINGS,
   queryKeys,
   useAccounts,
-  useArchiveThread,
   useBulkThreadAction,
   useEmptyFolder,
   useFolders,
   useLoadMoreMessages,
+  usePendingActions,
+  useSchedulePendingThreadAction,
   useSearchThreads,
   useSettings,
   useThreads,
   useToggleStarred,
   useToggleUnread,
-  useTrashThread,
 } from "@/lib/queries";
 import {
   decodeHtmlEntities,
@@ -390,7 +390,6 @@ export function ThreadList() {
   const selectAllThreads = useUiStore((s) => s.selectAllThreads);
   const clearSelection = useUiStore((s) => s.clearSelection);
   const openThreadTab = useUiStore((s) => s.openThreadTab);
-  const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
   const showToast = useUiStore((s) => s.showToast);
   const queryClient = useQueryClient();
 
@@ -414,6 +413,8 @@ export function ThreadList() {
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
   const { data: folders = [] } = useFolders(selectedAccountId);
+  const { data: pendingActions = [] } = usePendingActions();
+  const schedulePendingThreadAction = useSchedulePendingThreadAction();
   const loadMoreMessages = useLoadMoreMessages();
 
   // Reset pagination when switching folder/account/filter
@@ -461,23 +462,34 @@ export function ThreadList() {
     debouncedSearch.length > 0,
   );
 
+  const pendingHiddenKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const action of pendingActions) {
+      if (action.kind === "archive" || action.kind === "trash") {
+        for (const t of action.threads) {
+          keys.add(`${t.accountId}:${t.threadId}`);
+        }
+      }
+    }
+    return keys;
+  }, [pendingActions]);
+
   const rawThreads: ThreadSummary[] = isSearching
     ? (searchQuery.data ?? [])
     : (threadsQuery.data ?? []);
   const threads = useMemo(
     () =>
-      rawThreads.filter(
-        (t) => !hiddenThreadKeys[`${t.accountId}:${t.threadId}`],
-      ),
-    [rawThreads, hiddenThreadKeys],
+      rawThreads.filter((t) => {
+        const key = `${t.accountId}:${t.threadId}`;
+        return !hiddenThreadKeys[key] && !pendingHiddenKeys.has(key);
+      }),
+    [rawThreads, hiddenThreadKeys, pendingHiddenKeys],
   );
   const isLoading = isSearching ? searchQuery.isLoading : threadsQuery.isLoading;
   const activeError = isSearching ? searchQuery.error : threadsQuery.error;
 
   const toggleUnread = useToggleUnread();
   const toggleStarred = useToggleStarred();
-  const archiveThread = useArchiveThread();
-  const trashThread = useTrashThread();
   const bulkThreadAction = useBulkThreadAction();
   const emptyFolder = useEmptyFolder();
   const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
@@ -512,49 +524,45 @@ export function ThreadList() {
   const runBulkArchive = useCallback(
     (targets: Array<{ accountId: string; threadId: string }>) => {
       if (targets.length === 0) return;
-      scheduleUndoAction({
-        kind: "archive",
-        label: `${targets.length} conversations archived`,
-        threads: targets,
-        onCommit: () =>
-          bulkThreadAction.mutate(
-            { threads: targets, action: "archive" },
-            {
-              onError: (err) =>
-                showToast(
-                  err instanceof Error ? err.message : String(err),
-                  "error",
-                ),
-            },
-          ),
-      });
+      schedulePendingThreadAction.mutate(
+        {
+          kind: "archive",
+          label: `${targets.length} conversations archived`,
+          threads: targets,
+        },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
       clearSelection();
     },
-    [scheduleUndoAction, bulkThreadAction, clearSelection, showToast],
+    [schedulePendingThreadAction, clearSelection, showToast],
   );
 
   const runBulkTrash = useCallback(
     (targets: Array<{ accountId: string; threadId: string }>) => {
       if (targets.length === 0) return;
-      scheduleUndoAction({
-        kind: "trash",
-        label: `${targets.length} conversations moved to Trash`,
-        threads: targets,
-        onCommit: () =>
-          bulkThreadAction.mutate(
-            { threads: targets, action: "trash" },
-            {
-              onError: (err) =>
-                showToast(
-                  err instanceof Error ? err.message : String(err),
-                  "error",
-                ),
-            },
-          ),
-      });
+      schedulePendingThreadAction.mutate(
+        {
+          kind: "trash",
+          label: `${targets.length} conversations moved to Trash`,
+          threads: targets,
+        },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
       clearSelection();
     },
-    [scheduleUndoAction, bulkThreadAction, clearSelection, showToast],
+    [schedulePendingThreadAction, clearSelection, showToast],
   );
 
   const runBulkUnread = useCallback(
@@ -714,18 +722,25 @@ export function ThreadList() {
         accountId: thread.accountId,
         threadId: thread.threadId,
       };
-      scheduleUndoAction({
-        kind: "archive",
-        label: "Thread archived",
-        accountId: target.accountId,
-        threadId: target.threadId,
-        onCommit: () => archiveThread.mutate(target),
-      });
+      schedulePendingThreadAction.mutate(
+        {
+          kind: "archive",
+          label: "Thread archived",
+          threads: [target],
+        },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
       if (isSelected) {
         setSelectedThread(null);
       }
     },
-    [scheduleUndoAction, archiveThread, setSelectedThread],
+    [schedulePendingThreadAction, setSelectedThread, showToast],
   );
 
   const handleRowTrash = useCallback(
@@ -734,18 +749,25 @@ export function ThreadList() {
         accountId: thread.accountId,
         threadId: thread.threadId,
       };
-      scheduleUndoAction({
-        kind: "trash",
-        label: "Moved to Trash",
-        accountId: target.accountId,
-        threadId: target.threadId,
-        onCommit: () => trashThread.mutate(target),
-      });
+      schedulePendingThreadAction.mutate(
+        {
+          kind: "trash",
+          label: "Moved to Trash",
+          threads: [target],
+        },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
       if (isSelected) {
         setSelectedThread(null);
       }
     },
-    [scheduleUndoAction, trashThread, setSelectedThread],
+    [schedulePendingThreadAction, setSelectedThread, showToast],
   );
 
   const handleRowToggleUnread = useCallback(
@@ -864,13 +886,20 @@ export function ThreadList() {
             accountId: current.accountId,
             threadId: current.threadId,
           };
-          scheduleUndoAction({
-            kind: "archive",
-            label: "Thread archived",
-            accountId: target.accountId,
-            threadId: target.threadId,
-            onCommit: () => archiveThread.mutate(target),
-          });
+          schedulePendingThreadAction.mutate(
+            {
+              kind: "archive",
+              label: "Thread archived",
+              threads: [target],
+            },
+            {
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                ),
+            },
+          );
           const next = threads[currentIndex + 1] ?? threads[currentIndex - 1];
           setSelectedThread(
             next
@@ -883,13 +912,20 @@ export function ThreadList() {
             accountId: current.accountId,
             threadId: current.threadId,
           };
-          scheduleUndoAction({
-            kind: "trash",
-            label: "Moved to Trash",
-            accountId: target.accountId,
-            threadId: target.threadId,
-            onCommit: () => trashThread.mutate(target),
-          });
+          schedulePendingThreadAction.mutate(
+            {
+              kind: "trash",
+              label: "Moved to Trash",
+              threads: [target],
+            },
+            {
+              onError: (err) =>
+                showToast(
+                  err instanceof Error ? err.message : String(err),
+                  "error",
+                ),
+            },
+          );
           const next = threads[currentIndex + 1] ?? threads[currentIndex - 1];
           setSelectedThread(
             next
@@ -934,11 +970,10 @@ export function ThreadList() {
     selectAllThreads,
     clearSelection,
     virtualizer,
-    archiveThread,
-    trashThread,
     toggleStarred,
     toggleUnread,
-    scheduleUndoAction,
+    schedulePendingThreadAction,
+    showToast,
     runBulkArchive,
     runBulkTrash,
     runBulkStarred,

@@ -40,18 +40,17 @@ import {
   DEFAULT_SETTINGS,
   useAccounts,
   useAddTrustedSender,
-  useArchiveThread,
   useBulkThreadAction,
   useDeleteThreadPermanently,
   useFolders,
   useMarkThreadSpam,
   useMoveThread,
+  useSchedulePendingThreadAction,
   useSettings,
   useSnoozeThread,
   useThreadMessages,
   useToggleStarred,
   useToggleUnread,
-  useTrashThread,
   useTrustedSenders,
 } from "@/lib/queries";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -525,7 +524,6 @@ export function ThreadView({
   const openThreadTab = useUiStore((s) => s.openThreadTab);
   const openComposer = useUiStore((s) => s.openComposer);
   const showToast = useUiStore((s) => s.showToast);
-  const scheduleUndoAction = useUiStore((s) => s.scheduleUndoAction);
 
   const { data: settings = DEFAULT_SETTINGS } = useSettings();
   const { data: accounts = [] } = useAccounts();
@@ -535,8 +533,7 @@ export function ThreadView({
 
   const toggleUnread = useToggleUnread();
   const toggleStarred = useToggleStarred();
-  const archiveThread = useArchiveThread();
-  const trashThread = useTrashThread();
+  const schedulePendingThreadAction = useSchedulePendingThreadAction();
   const moveThread = useMoveThread();
   const markThreadSpam = useMarkThreadSpam();
   const deleteThreadPermanently = useDeleteThreadPermanently();
@@ -733,25 +730,23 @@ export function ThreadView({
     const count = selectedThreads.length;
     const handleBulkUndo = (kind: "archive" | "trash") => {
       const targets = [...selectedThreads];
-      scheduleUndoAction({
-        kind,
-        label:
-          kind === "archive"
-            ? `${targets.length} conversations archived`
-            : `${targets.length} conversations moved to Trash`,
-        threads: targets,
-        onCommit: () =>
-          bulkThreadAction.mutate(
-            { threads: targets, action: kind },
-            {
-              onError: (err) =>
-                showToast(
-                  err instanceof Error ? err.message : String(err),
-                  "error",
-                ),
-            },
-          ),
-      });
+      schedulePendingThreadAction.mutate(
+        {
+          kind,
+          label:
+            kind === "archive"
+              ? `${targets.length} conversations archived`
+              : `${targets.length} conversations moved to Trash`,
+          threads: targets,
+        },
+        {
+          onError: (err) =>
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              "error",
+            ),
+        },
+      );
       clearSelection();
     };
 
@@ -1198,13 +1193,20 @@ export function ThreadView({
                 accountId: selectedThread.accountId,
                 threadId: selectedThread.threadId,
               };
-              scheduleUndoAction({
-                kind: "archive",
-                label: "Thread archived",
-                accountId: target.accountId,
-                threadId: target.threadId,
-                onCommit: () => archiveThread.mutate(target),
-              });
+              schedulePendingThreadAction.mutate(
+                {
+                  kind: "archive",
+                  label: "Thread archived",
+                  threads: [target],
+                },
+                {
+                  onError: (err) =>
+                    showToast(
+                      err instanceof Error ? err.message : String(err),
+                      "error",
+                    ),
+                },
+              );
               handleCloseThread();
             }}
             title="Archive (e)"
@@ -1402,13 +1404,20 @@ export function ThreadView({
                   accountId: selectedThread.accountId,
                   threadId: selectedThread.threadId,
                 };
-                scheduleUndoAction({
-                  kind: "trash",
-                  label: "Moved to Trash",
-                  accountId: target.accountId,
-                  threadId: target.threadId,
-                  onCommit: () => trashThread.mutate(target),
-                });
+                schedulePendingThreadAction.mutate(
+                  {
+                    kind: "trash",
+                    label: "Moved to Trash",
+                    threads: [target],
+                  },
+                  {
+                    onError: (err) =>
+                      showToast(
+                        err instanceof Error ? err.message : String(err),
+                        "error",
+                      ),
+                  },
+                );
                 handleCloseThread();
               }}
               title="Trash (#)"
