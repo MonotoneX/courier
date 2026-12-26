@@ -31,6 +31,7 @@ const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo
 const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GMAIL_ARCHIVE_QUERY: &str =
     "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats -in:scheduled";
+const GMAIL_SCHEDULED_QUERY: &str = "in:scheduled";
 const PEOPLE_API_URL: &str = "https://people.googleapis.com/v1/people/me/connections";
 
 #[derive(Debug, Clone)]
@@ -681,18 +682,22 @@ impl MailProvider for GoogleProvider {
 
         let mut folders = Vec::new();
         let mut has_archive = false;
+        let mut has_outbox = false;
 
         for label in body.labels {
             let mapped = match label.id.as_str() {
                 "INBOX" => Some(("Inbox".to_string(), "inbox", 1)),
                 "SENT" => Some(("Sent".to_string(), "sent", 2)),
                 "DRAFT" => Some(("Drafts".to_string(), "drafts", 3)),
-                "SPAM" => Some(("Spam".to_string(), "spam", 5)),
-                "TRASH" => Some(("Trash".to_string(), "trash", 6)),
+                "SPAM" => Some(("Spam".to_string(), "spam", 6)),
+                "TRASH" => Some(("Trash".to_string(), "trash", 7)),
                 _ if label.label_type.eq_ignore_ascii_case("user") => {
                     if label.name.eq_ignore_ascii_case("archive") {
                         has_archive = true;
-                        Some((label.name, "archive", 4))
+                        Some((label.name, "archive", 5))
+                    } else if label.name.eq_ignore_ascii_case("outbox") {
+                        has_outbox = true;
+                        Some((label.name, "outbox", 4))
                     } else {
                         Some((label.name, "custom", 50))
                     }
@@ -710,12 +715,21 @@ impl MailProvider for GoogleProvider {
             }
         }
 
+        if !has_outbox {
+            folders.push(RemoteFolder {
+                remote_id: "SCHEDULED".to_string(),
+                name: "Outbox".to_string(),
+                role: "outbox".to_string(),
+                sort_order: 4,
+            });
+        }
+
         if !has_archive {
             folders.push(RemoteFolder {
                 remote_id: "ARCHIVE".to_string(),
                 name: "Archive".to_string(),
                 role: "archive".to_string(),
-                sort_order: 4,
+                sort_order: 5,
             });
         }
 
@@ -804,6 +818,7 @@ impl MailProvider for GoogleProvider {
         let mut target_ids: Vec<String> = Vec::with_capacity(limit);
 
         let is_archive = remote_folder_id.eq_ignore_ascii_case("ARCHIVE");
+        let is_scheduled = remote_folder_id.eq_ignore_ascii_case("SCHEDULED");
         let is_all = remote_folder_id.eq_ignore_ascii_case("ALL");
         let include_spam_trash =
             remote_folder_id == "SPAM" || remote_folder_id == "TRASH";
@@ -819,6 +834,9 @@ impl MailProvider for GoogleProvider {
             if is_archive {
                 url.push_str("&q=");
                 url.push_str(&urlencoding::encode(GMAIL_ARCHIVE_QUERY));
+            } else if is_scheduled {
+                url.push_str("&q=");
+                url.push_str(&urlencoding::encode(GMAIL_SCHEDULED_QUERY));
             } else if !is_all {
                 url.push_str("&labelIds=");
                 url.push_str(&urlencoding::encode(remote_folder_id));

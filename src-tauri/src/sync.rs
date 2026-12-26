@@ -119,7 +119,10 @@ fn select_messages_for_sync(
     cutoff_ts: i64,
     is_first_page: bool,
 ) -> (Vec<RemoteMessageSummary>, bool) {
-    if cutoff_ts <= 0 || role.eq_ignore_ascii_case("drafts") {
+    if cutoff_ts <= 0
+        || role.eq_ignore_ascii_case("drafts")
+        || role.eq_ignore_ascii_case("outbox")
+    {
         return (messages, false);
     }
 
@@ -228,9 +231,12 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         let mut start: usize = 1;
         let mut fetched: usize = 0;
         let mut new_in_folder: usize = 0;
-        let is_drafts_folder = role.eq_ignore_ascii_case("drafts");
+        let is_full_reconcile_folder =
+            role.eq_ignore_ascii_case("drafts") || role.eq_ignore_ascii_case("outbox");
         let mut seen_remote_ids: HashSet<String> = HashSet::new();
+        let mut min_seen_ts: Option<i64> = None;
         let mut reached_folder_end = false;
+        let mut fetch_ok = true;
 
         while fetched < max_messages {
             let messages = match provider
@@ -243,6 +249,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                         "Failed to list messages for account {} folder {} (start={}): {err}",
                         account.email, remote_folder_id, start
                     );
+                    fetch_ok = false;
                     break;
                 }
             };
@@ -253,15 +260,21 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             }
 
             let batch_len = messages.len();
+            for msg in &messages {
+                seen_remote_ids.insert(msg.remote_id.clone());
+                if msg.received_at > 0 {
+                    min_seen_ts = Some(match min_seen_ts {
+                        Some(cur) => cur.min(msg.received_at),
+                        None => msg.received_at,
+                    });
+                }
+            }
+
             let (selected, hit_cutoff) =
                 select_messages_for_sync(messages, &role, cutoff_ts, start == 1);
             let mut new_in_batch: usize = 0;
 
             for msg in selected {
-                if is_drafts_folder {
-                    seen_remote_ids.insert(msg.remote_id.clone());
-                }
-
                 let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
                     account_id: account.id.clone(),
                     folder_id: local_folder_id.clone(),
@@ -339,31 +352,42 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                 reached_folder_end = true;
                 break;
             }
-            if hit_cutoff || (!is_initial_sync && !is_drafts_folder && new_in_batch == 0) {
+            if hit_cutoff || (!is_initial_sync && !is_full_reconcile_folder && new_in_batch == 0) {
                 break;
             }
         }
 
-        // Reconcile Drafts folder so remote drafts that were sent or deleted
-        // on the server (e.g. Zoho Mail / Gmail) are removed from local cache.
+        // Reconcile cached folder contents against what the server returned.
+        // When the entire folder was fetched (`reached_folder_end`), prune any missing
+        // remote message; otherwise prune only within the fetched newest window
+        // (`received_at > min_seen_ts`) so older backfilled history stays intact.
         let mut pruned_in_folder = 0usize;
-        if is_drafts_folder && reached_folder_end {
+        if fetch_ok && (reached_folder_end || min_seen_ts.is_some()) {
+            let min_received_at = if reached_folder_end {
+                None
+            } else {
+                min_seen_ts
+            };
             match state.db.prune_folder_remote_messages(
                 &account.id,
                 &local_folder_id,
                 &seen_remote_ids,
+                min_received_at,
             ) {
                 Ok(pruned) => {
                     pruned_in_folder = pruned;
                     if pruned > 0 {
                         info!(
-                            "Pruned {} stale remote drafts for {}",
-                            pruned, account.email
+                            "Pruned {} stale remote message(s) in {} ({}) for {}",
+                            pruned, remote_folder_id, role, account.email
                         );
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to prune stale drafts for {}: {err}", account.email);
+                    warn!(
+                        "Failed to prune stale messages in {} for {}: {err}",
+                        remote_folder_id, account.email
+                    );
                 }
             }
         }

@@ -211,6 +211,7 @@ export function Sidebar() {
   const foldersByAccount = new Map<string, Folder[]>();
   let unifiedInboxUnread = 0;
   let unifiedDraftsCount = 0;
+  let unifiedRemoteOutboxCount = 0;
 
   for (const f of allFolders) {
     const list = foldersByAccount.get(f.accountId) ?? [];
@@ -220,13 +221,16 @@ export function Sidebar() {
       unifiedInboxUnread += f.unreadCount;
     } else if (f.role === "drafts") {
       unifiedDraftsCount += f.totalCount;
+    } else if (f.role === "outbox") {
+      unifiedRemoteOutboxCount += f.totalCount;
     }
   }
 
   const unifiedOutboxCount =
     pendingActions.filter((a) => a.kind === "send").length +
     scheduledSends.length +
-    outboxItems.length;
+    outboxItems.length +
+    unifiedRemoteOutboxCount;
 
   for (const list of foldersByAccount.values()) {
     list.sort((a, b) => a.sortOrder - b.sortOrder);

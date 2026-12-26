@@ -2048,13 +2048,16 @@ impl Database {
         Ok(())
     }
 
-    /// Removes cached remote messages in `folder_id` that no longer exist on the server
-    /// (e.g. drafts that were sent or discarded remotely). Preserves `local-draft:*` rows.
+    /// Removes cached remote messages in `folder_id` that no longer exist on the server.
+    /// When `min_received_at` is `Some(ts)`, only messages strictly newer than `ts` are
+    /// eligible for pruning so older backfilled/paginated history stays intact.
+    /// Preserves `local-draft:*` rows.
     pub fn prune_folder_remote_messages(
         &self,
         account_id: &str,
         folder_id: &str,
         valid_remote_ids: &HashSet<String>,
+        min_received_at: Option<i64>,
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2064,10 +2067,11 @@ impl Database {
             WHERE account_id = ?1
               AND folder_id = ?2
               AND remote_id NOT LIKE 'local-draft:%'
+              AND (?3 IS NULL OR received_at > ?3)
             "#,
         )?;
         let rows: Vec<(String, String)> = stmt
-            .query_map(params![account_id, folder_id], |r| {
+            .query_map(params![account_id, folder_id, min_received_at], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .filter_map(|r| r.ok())
@@ -2502,9 +2506,15 @@ mod tests {
             })
             .unwrap();
 
-        // Remote server reports 0 drafts
+        // Window-bounded prune with min_received_at >= message timestamp leaves older message intact
+        let pruned_window = db
+            .prune_folder_remote_messages(&acc.id, &drafts_id, &HashSet::new(), Some(1_700_000_000))
+            .unwrap();
+        assert_eq!(pruned_window, 0);
+
+        // Full prune (reached folder end) removes the stale remote draft
         let pruned = db
-            .prune_folder_remote_messages(&acc.id, &drafts_id, &HashSet::new())
+            .prune_folder_remote_messages(&acc.id, &drafts_id, &HashSet::new(), None)
             .unwrap();
         assert_eq!(pruned, 1);
 

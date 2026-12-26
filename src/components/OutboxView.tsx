@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   AlertCircle,
   Clock,
+  Mail,
   RotateCcw,
   Send,
   Trash2,
@@ -15,8 +16,9 @@ import {
   useOutbox,
   usePendingActions,
   useScheduledSends,
+  useThreads,
 } from "@/lib/queries";
-import { formatFullDate, formatShortDate } from "@/lib/format";
+import { decodeHtmlEntities, formatFullDate, formatShortDate } from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
 import type { PendingActionInfo } from "@/types/courier";
 
@@ -26,11 +28,18 @@ export function OutboxView() {
   const { data: scheduledSends = [], isLoading: loadingScheduled } =
     useScheduledSends();
   const { data: outboxItems = [], isLoading: loadingOutbox } = useOutbox();
+  const { data: remoteOutboxThreads = [], isLoading: loadingRemoteOutbox } =
+    useThreads({
+      folderRole: "outbox",
+      limit: 100,
+      offset: 0,
+    });
 
   const cancelPendingAction = useCancelPendingAction();
   const cancelScheduledSend = useCancelScheduledSend();
   const deleteOutboxItem = useDeleteOutboxItem();
   const openComposer = useUiStore((s) => s.openComposer);
+  const openThreadTab = useUiStore((s) => s.openThreadTab);
   const showToast = useUiStore((s) => s.showToast);
 
   const pendingSends = pendingActions.filter((a) => a.kind === "send");
@@ -44,8 +53,11 @@ export function OutboxView() {
 
   const accountById = new Map(accounts.map((a) => [a.id, a]));
   const totalCount =
-    pendingSends.length + scheduledSends.length + outboxItems.length;
-  const isLoading = loadingScheduled || loadingOutbox;
+    pendingSends.length +
+    scheduledSends.length +
+    outboxItems.length +
+    remoteOutboxThreads.length;
+  const isLoading = loadingScheduled || loadingOutbox || loadingRemoteOutbox;
 
   const handleUndoPendingSend = (action: PendingActionInfo) => {
     cancelPendingAction.mutate(action.id, {
@@ -255,6 +267,73 @@ export function OutboxView() {
                           Cancel
                         </button>
                       </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Server-side scheduled / outbox messages (e.g. Gmail Scheduled, Exchange/Zoho Outbox) */}
+            {remoteOutboxThreads.length > 0 && (
+              <div>
+                <h2 className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-fg-muted">
+                  <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                  Server Scheduled / Outbox ({remoteOutboxThreads.length})
+                </h2>
+                <div className="space-y-2">
+                  {remoteOutboxThreads.map((thread) => {
+                    const subject =
+                      decodeHtmlEntities(thread.subject).trim() ||
+                      "(No subject)";
+                    const snippet = decodeHtmlEntities(thread.snippet).trim();
+                    return (
+                      <button
+                        key={`${thread.accountId}:${thread.threadId}`}
+                        type="button"
+                        onClick={() =>
+                          openThreadTab({
+                            accountId: thread.accountId,
+                            threadId: thread.threadId,
+                            title: subject,
+                          })
+                        }
+                        className="flex w-full flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-2/60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor:
+                                  thread.accountColor || "#0070f3",
+                              }}
+                            />
+                            <span className="truncate text-sm font-medium text-fg">
+                              {subject}
+                            </span>
+                          </div>
+                          {snippet && (
+                            <p className="mt-1 truncate text-xs text-fg-muted">
+                              {snippet}
+                            </p>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-fg-muted">
+                            <span className="truncate font-mono text-fg-muted/80">
+                              {thread.accountEmail}
+                            </span>
+                            {thread.lastMessageAt > 0 && (
+                              <span className="flex items-center gap-1 text-accent">
+                                <Clock
+                                  className="h-3 w-3 shrink-0"
+                                  aria-hidden="true"
+                                />
+                                {formatFullDate(thread.lastMessageAt)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
                     );
                   })}
                 </div>
