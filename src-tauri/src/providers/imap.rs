@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +30,9 @@ use crate::providers::{
 };
 
 pub const IMAP_ID_SEP: char = '\x1f';
+
+const GMAIL_IMAP_ARCHIVE_SEARCH: &str =
+    r#"X-GM-RAW "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats""#;
 
 pub fn encode_imap_remote_id(folder: &str, uid: u32) -> String {
     format!("{folder}{IMAP_ID_SEP}{uid}")
@@ -172,11 +175,32 @@ fn build_tls_config(accept_invalid_certs: bool) -> Arc<ClientConfig> {
 pub struct ImapProvider {
     config: ImapProviderConfig,
     password: String,
+    all_mail_folders: Arc<RwLock<HashSet<String>>>,
 }
 
 impl ImapProvider {
     pub fn new(config: ImapProviderConfig, password: String) -> Self {
-        Self { config, password }
+        Self {
+            config,
+            password,
+            all_mail_folders: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    fn is_all_mail_folder(&self, remote_folder_id: &str) -> bool {
+        if self
+            .all_mail_folders
+            .read()
+            .map(|set| set.contains(remote_folder_id))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let lower = remote_folder_id.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "[gmail]/all mail" | "[google mail]/all mail"
+        )
     }
 
     async fn connect(&self) -> Result<ImapSession> {
@@ -273,6 +297,53 @@ impl ImapProvider {
             async_imap::extensions::idle::IdleResponse::NewData(_)
         ))
     }
+}
+
+/// Returns `true` for virtual IMAP mailboxes that only mirror messages already
+/// present in primary folders (e.g. Gmail's `[Gmail]/Starred` and `[Gmail]/Important`).
+/// Courier already exposes Starred via the `\Flagged` message flag, so syncing these
+/// virtual folders creates duplicate message rows per email.
+fn is_virtual_duplicate_imap_folder(
+    name: &str,
+    attrs: &[async_imap::types::NameAttribute<'_>],
+) -> bool {
+    for attr in attrs {
+        match attr {
+            async_imap::types::NameAttribute::Flagged => return true,
+            async_imap::types::NameAttribute::Extension(ext)
+                if ext.eq_ignore_ascii_case("\\Important")
+                    || ext.eq_ignore_ascii_case("Important") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "[gmail]/important"
+            | "[google mail]/important"
+            | "[gmail]/starred"
+            | "[google mail]/starred"
+    )
+}
+
+fn is_all_mail_attr_or_name(
+    name: &str,
+    attrs: &[async_imap::types::NameAttribute<'_>],
+) -> bool {
+    if attrs
+        .iter()
+        .any(|a| matches!(a, async_imap::types::NameAttribute::All))
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "[gmail]/all mail" | "[google mail]/all mail"
+    )
 }
 
 fn classify_imap_folder(name: &str, attrs: &[async_imap::types::NameAttribute<'_>]) -> (&'static str, i64) {
@@ -381,19 +452,23 @@ impl MailProvider for ImapProvider {
         let _ = session.logout().await;
 
         let mut out = Vec::new();
+        let mut detected_all_mail = HashSet::new();
         for name in names {
             let raw_name = name.name().to_string();
             if raw_name.is_empty() {
                 continue;
             }
-            let is_noselect = name
-                .attributes()
+            let attrs = name.attributes();
+            let is_noselect = attrs
                 .iter()
-                .any(|a| format!("{a:?}").contains("NoSelect"));
-            if is_noselect {
+                .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect));
+            if is_noselect || is_virtual_duplicate_imap_folder(&raw_name, attrs) {
                 continue;
             }
-            let (role, sort_order) = classify_imap_folder(&raw_name, name.attributes());
+            if is_all_mail_attr_or_name(&raw_name, attrs) {
+                detected_all_mail.insert(raw_name.clone());
+            }
+            let (role, sort_order) = classify_imap_folder(&raw_name, attrs);
             let display_name = raw_name
                 .rsplit(['/', '.'])
                 .next()
@@ -405,6 +480,9 @@ impl MailProvider for ImapProvider {
                 role: role.to_string(),
                 sort_order,
             });
+        }
+        if let Ok(mut guard) = self.all_mail_folders.write() {
+            *guard = detected_all_mail;
         }
         Ok(out)
     }
@@ -468,23 +546,63 @@ impl MailProvider for ImapProvider {
 
         // `start` is 1-indexed from newest message
         let offset = start.saturating_sub(1);
-        if offset >= total {
+
+        // Gmail's `[Gmail]/All Mail` (`\All`) mirrors every message in INBOX, Sent, Drafts, etc.
+        // When the server supports `X-GM-EXT-1`, filter it to truly archived messages only so
+        // messages are not duplicated across INBOX/Sent/Drafts and Archive.
+        let use_gmail_archive_search = self.is_all_mail_folder(remote_folder_id)
+            && session
+                .capabilities()
+                .await
+                .map(|caps| caps.has_str("X-GM-EXT-1"))
+                .unwrap_or(false);
+
+        let fetches = if use_gmail_archive_search {
+            let mut uids: Vec<u32> = session
+                .uid_search(GMAIL_IMAP_ARCHIVE_SEARCH)
+                .await
+                .with_context(|| {
+                    format!("IMAP Gmail archive UID SEARCH failed for '{remote_folder_id}'")
+                })?
+                .into_iter()
+                .collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            let page_uids: Vec<u32> = uids.into_iter().skip(offset).take(limit).collect();
+            if page_uids.is_empty() {
+                let _ = session.logout().await;
+                return Ok(Vec::new());
+            }
+            let uid_seq = page_uids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches_stream = session
+                .uid_fetch(&uid_seq, "(UID FLAGS INTERNALDATE ENVELOPE)")
+                .await?;
+            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
             let _ = session.logout().await;
-            return Ok(Vec::new());
-        }
+            fetches.sort_by(|a, b| b.uid.cmp(&a.uid));
+            fetches
+        } else {
+            if offset >= total {
+                let _ = session.logout().await;
+                return Ok(Vec::new());
+            }
+            let seq_end = total - offset;
+            let seq_start = seq_end.saturating_sub(limit).saturating_add(1).max(1);
+            let range = format!("{seq_start}:{seq_end}");
 
-        let seq_end = total - offset;
-        let seq_start = seq_end.saturating_sub(limit).saturating_add(1).max(1);
-        let range = format!("{seq_start}:{seq_end}");
+            let fetches_stream = session
+                .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE)")
+                .await?;
+            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
+            let _ = session.logout().await;
 
-        let fetches_stream = session
-            .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE)")
-            .await?;
-        let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
-        let _ = session.logout().await;
-
-        // Newest first
-        fetches.reverse();
+            // Newest first
+            fetches.reverse();
+            fetches
+        };
 
         let mut out = Vec::with_capacity(fetches.len());
         for fetch in fetches {
@@ -731,6 +849,9 @@ impl MailProvider for ImapProvider {
         dest_remote_folder_id: &str,
     ) -> Result<()> {
         let (folder, uid) = decode_imap_remote_id(remote_message_id)?;
+        if folder == dest_remote_folder_id {
+            return Ok(());
+        }
         let mut session = self.connect().await?;
         session.select(folder).await?;
         if session
@@ -880,5 +1001,57 @@ impl MailProvider for ImapProvider {
             .await
             .map_err(|e| anyhow!("SMTP send failed: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_imap::types::NameAttribute;
+    use std::borrow::Cow;
+
+    #[test]
+    fn skips_gmail_virtual_duplicate_folders() {
+        assert!(is_virtual_duplicate_imap_folder(
+            "[Gmail]/Starred",
+            &[NameAttribute::Flagged]
+        ));
+        assert!(is_virtual_duplicate_imap_folder(
+            "[Gmail]/Yıldızlı",
+            &[NameAttribute::Flagged]
+        ));
+        assert!(is_virtual_duplicate_imap_folder(
+            "[Gmail]/Important",
+            &[NameAttribute::Extension(Cow::Borrowed("\\Important"))]
+        ));
+        assert!(is_virtual_duplicate_imap_folder(
+            "[Gmail]/Önemli",
+            &[NameAttribute::Extension(Cow::Borrowed("\\Important"))]
+        ));
+        assert!(is_virtual_duplicate_imap_folder("[Gmail]/Important", &[]));
+        assert!(is_virtual_duplicate_imap_folder("[Google Mail]/Starred", &[]));
+
+        assert!(!is_virtual_duplicate_imap_folder("INBOX", &[]));
+        assert!(!is_virtual_duplicate_imap_folder(
+            "[Gmail]/All Mail",
+            &[NameAttribute::All]
+        ));
+        assert!(!is_virtual_duplicate_imap_folder(
+            "[Gmail]/Sent Mail",
+            &[NameAttribute::Sent]
+        ));
+        assert!(!is_virtual_duplicate_imap_folder("Work", &[]));
+    }
+
+    #[test]
+    fn detects_all_mail_folder_by_attr_or_name() {
+        assert!(is_all_mail_attr_or_name(
+            "[Gmail]/Tüm Postalar",
+            &[NameAttribute::All]
+        ));
+        assert!(is_all_mail_attr_or_name("[Gmail]/All Mail", &[]));
+        assert!(is_all_mail_attr_or_name("[Google Mail]/All Mail", &[]));
+        assert!(!is_all_mail_attr_or_name("Archive", &[NameAttribute::Archive]));
+        assert!(!is_all_mail_attr_or_name("INBOX", &[]));
     }
 }

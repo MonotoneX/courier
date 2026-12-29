@@ -902,40 +902,47 @@ impl Database {
         let mut stmt = conn.prepare(
             r#"
             SELECT
-                id, account_id, folder_id, remote_id, remote_folder_id, thread_id,
-                subject, from_name, from_email, to_addrs, cc_addrs, bcc_addrs, received_at,
-                unread, starred, has_attachments, body_html, body_text, snippet
-            FROM messages
-            WHERE account_id = ?1 AND thread_id = ?2
-            ORDER BY received_at ASC
+                m.id, m.account_id, m.folder_id, m.remote_id, m.remote_folder_id, m.thread_id,
+                m.subject, m.from_name, m.from_email, m.to_addrs, m.cc_addrs, m.bcc_addrs, m.received_at,
+                m.unread, m.starred, m.has_attachments, m.body_html, m.body_text, m.snippet,
+                f.role
+            FROM messages m
+            JOIN folders f ON f.id = m.folder_id
+            WHERE m.account_id = ?1 AND m.thread_id = ?2
+            ORDER BY m.received_at ASC, m.id ASC
             "#,
         )?;
-        let mut messages: Vec<MessageDetail> = stmt
+        let raw_messages: Vec<(MessageDetail, String)> = stmt
             .query_map(params![account_id, thread_id], |r| {
-                Ok(MessageDetail {
-                    id: r.get(0)?,
-                    account_id: r.get(1)?,
-                    folder_id: r.get(2)?,
-                    remote_id: r.get(3)?,
-                    remote_folder_id: r.get(4)?,
-                    thread_id: r.get(5)?,
-                    subject: r.get(6)?,
-                    from_name: r.get(7)?,
-                    from_email: r.get(8)?,
-                    to_addrs: r.get(9)?,
-                    cc_addrs: r.get(10)?,
-                    bcc_addrs: r.get(11)?,
-                    received_at: r.get(12)?,
-                    unread: r.get::<_, i64>(13)? != 0,
-                    starred: r.get::<_, i64>(14)? != 0,
-                    has_attachments: r.get::<_, i64>(15)? != 0,
-                    body_html: r.get(16)?,
-                    body_text: r.get(17)?,
-                    snippet: r.get(18)?,
-                    attachments: Vec::new(),
-                })
+                Ok((
+                    MessageDetail {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        folder_id: r.get(2)?,
+                        remote_id: r.get(3)?,
+                        remote_folder_id: r.get(4)?,
+                        thread_id: r.get(5)?,
+                        subject: r.get(6)?,
+                        from_name: r.get(7)?,
+                        from_email: r.get(8)?,
+                        to_addrs: r.get(9)?,
+                        cc_addrs: r.get(10)?,
+                        bcc_addrs: r.get(11)?,
+                        received_at: r.get(12)?,
+                        unread: r.get::<_, i64>(13)? != 0,
+                        starred: r.get::<_, i64>(14)? != 0,
+                        has_attachments: r.get::<_, i64>(15)? != 0,
+                        body_html: r.get(16)?,
+                        body_text: r.get(17)?,
+                        snippet: r.get(18)?,
+                        attachments: Vec::new(),
+                    },
+                    r.get::<_, String>(19)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut messages = deduplicate_cross_folder_messages(raw_messages);
 
         let mut att_stmt = conn.prepare(
             r#"
@@ -2088,6 +2095,53 @@ impl Database {
     }
 }
 
+fn folder_role_priority(role: &str) -> u8 {
+    match role {
+        "inbox" => 0,
+        "sent" => 1,
+        "drafts" => 2,
+        "outbox" => 3,
+        "custom" => 4,
+        "archive" => 5,
+        "spam" => 6,
+        "trash" => 7,
+        _ => 8,
+    }
+}
+
+/// Deduplicates copies of the same underlying email mirrored across different folders
+/// (e.g. Gmail IMAP labels like `INBOX`, `[Gmail]/All Mail`, `[Gmail]/Important`, or
+/// custom labels). Distinct messages within the same folder are never collapsed.
+fn deduplicate_cross_folder_messages(
+    rows: Vec<(MessageDetail, String)>,
+) -> Vec<MessageDetail> {
+    let mut kept: Vec<(MessageDetail, String)> = Vec::with_capacity(rows.len());
+    for (msg, role) in rows {
+        if msg.received_at > 0 && !msg.remote_id.starts_with("local-draft:") {
+            let from_key = msg.from_email.trim().to_ascii_lowercase();
+            let to_key = msg.to_addrs.trim().to_ascii_lowercase();
+            if let Some(existing) = kept.iter_mut().find(|(other, _)| {
+                other.folder_id != msg.folder_id
+                    && other.received_at == msg.received_at
+                    && other.subject == msg.subject
+                    && other.from_email.trim().to_ascii_lowercase() == from_key
+                    && other.to_addrs.trim().to_ascii_lowercase() == to_key
+            }) {
+                let new_prio = folder_role_priority(&role);
+                let old_prio = folder_role_priority(&existing.1);
+                let new_has_body = msg.body_html.is_some() || msg.body_text.is_some();
+                let old_has_body = existing.0.body_html.is_some() || existing.0.body_text.is_some();
+                if (new_prio, !new_has_body) < (old_prio, !old_has_body) {
+                    *existing = (msg, role);
+                }
+                continue;
+            }
+        }
+        kept.push((msg, role));
+    }
+    kept.into_iter().map(|(m, _)| m).collect()
+}
+
 fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let prov: String = r.get(1)?;
     Ok(Account {
@@ -2573,5 +2627,114 @@ mod tests {
         let remaining = db.list_folders(Some(&acc.id)).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].remote_id, "f-inbox");
+    }
+
+    #[test]
+    fn get_thread_messages_deduplicates_cross_folder_imap_copies() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-imap-dedup".into(),
+                provider: ProviderKind::Imap,
+                email: "user@gmail.com".into(),
+                display_name: "User".into(),
+                color: "#ef4444".into(),
+                remote_account_id: "user@gmail.com".into(),
+                dc: None,
+                provider_config: None,
+                sync_window_days: 90,
+                notifications_enabled: true,
+                signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+
+        let inbox_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "INBOX".into(),
+                name: "INBOX".into(),
+                role: "inbox".into(),
+                sort_order: 1,
+            })
+            .unwrap();
+        let all_mail_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "[Gmail]/All Mail".into(),
+                name: "All Mail".into(),
+                role: "archive".into(),
+                sort_order: 4,
+            })
+            .unwrap();
+        let important_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "[Gmail]/Important".into(),
+                name: "Important".into(),
+                role: "custom".into(),
+                sort_order: 50,
+            })
+            .unwrap();
+
+        // Same email mirrored across All Mail, Important, and INBOX
+        for (fid, rfid, rid) in [
+            (&all_mail_id, "[Gmail]/All Mail", "[Gmail]/All Mail\x1f3160"),
+            (&important_id, "[Gmail]/Important", "[Gmail]/Important\x1f351"),
+            (&inbox_id, "INBOX", "INBOX\x1f2640"),
+        ] {
+            db.upsert_message(&UpsertMessage {
+                account_id: acc.id.clone(),
+                folder_id: fid.clone(),
+                remote_id: rid.into(),
+                remote_folder_id: rfid.into(),
+                thread_id: "subj:invoice".into(),
+                subject: "Invoice".into(),
+                from_name: "Billing".into(),
+                from_email: "billing@example.com".into(),
+                to_addrs: "user@gmail.com".into(),
+                cc_addrs: String::new(),
+                received_at: 1_797_401_957,
+                unread: false,
+                starred: false,
+                has_attachments: false,
+                snippet: String::new(),
+                body_html: None,
+                body_text: None,
+            })
+            .unwrap();
+        }
+
+        // Second distinct email in the same thread (in INBOX only)
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: inbox_id.clone(),
+            remote_id: "INBOX\x1f2641".into(),
+            remote_folder_id: "INBOX".into(),
+            thread_id: "subj:invoice".into(),
+            subject: "Invoice".into(),
+            from_name: "Billing".into(),
+            from_email: "billing@example.com".into(),
+            to_addrs: "user@gmail.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_797_402_000,
+            unread: true,
+            starred: false,
+            has_attachments: false,
+            snippet: String::new(),
+            body_html: None,
+            body_text: None,
+        })
+        .unwrap();
+
+        let msgs = db.get_thread_messages(&acc.id, "subj:invoice").unwrap();
+        assert_eq!(msgs.len(), 2);
+        // Prefers the INBOX copy over All Mail / Important
+        assert_eq!(msgs[0].remote_id, "INBOX\x1f2640");
+        assert_eq!(msgs[0].folder_id, inbox_id);
+        assert_eq!(msgs[1].remote_id, "INBOX\x1f2641");
     }
 }
