@@ -555,6 +555,29 @@ export function SettingsView() {
   const [exportingSettings, setExportingSettings] = useState(false);
   const importFileInputRef = useRef<HTMLInputElement>(null);
 
+  const [draftUiScale, setDraftUiScale] = useState<number | null>(null);
+  const [draftUiFontSize, setDraftUiFontSize] = useState<number | null>(null);
+  const [draftReadingFontSize, setDraftReadingFontSize] = useState<
+    number | null
+  >(null);
+
+  useEffect(() => {
+    setDraftUiScale(null);
+  }, [settings.uiScale]);
+
+  useEffect(() => {
+    setDraftUiFontSize(null);
+  }, [settings.uiFontSize]);
+
+  useEffect(() => {
+    setDraftReadingFontSize(null);
+  }, [settings.readingFontSize]);
+
+  const displayedUiScale = draftUiScale ?? settings.uiScale;
+  const displayedUiFontSize = draftUiFontSize ?? settings.uiFontSize;
+  const displayedReadingFontSize =
+    draftReadingFontSize ?? settings.readingFontSize;
+
   const handleExportSettings = async () => {
     setExportingSettings(true);
     try {
@@ -711,7 +734,17 @@ export function SettingsView() {
   };
 
   const patchSettings = (patch: Partial<AppSettings>) => {
-    updateSettings.mutate({ ...settings, ...patch });
+    updateSettings.mutate(
+      { ...settings, ...patch },
+      {
+        onError: () => {
+          if (patch.uiScale !== undefined) setDraftUiScale(null);
+          if (patch.uiFontSize !== undefined) setDraftUiFontSize(null);
+          if (patch.readingFontSize !== undefined)
+            setDraftReadingFontSize(null);
+        },
+      },
+    );
   };
 
   const handleSaveCreds = (e: React.FormEvent) => {
@@ -854,24 +887,25 @@ export function SettingsView() {
                     </div>
                   </div>
                   <span className="font-mono text-xs font-medium tabular-nums text-fg">
-                    {Math.round(settings.uiScale * 100)}%
+                    {Math.round(displayedUiScale * 100)}%
                   </span>
                 </div>
 
                 <Slider.Root
-                  value={[settings.uiScale]}
+                  value={[displayedUiScale]}
                   min={0.85}
                   max={1.35}
                   step={0.05}
                   onValueChange={([v]) => {
-                    document.documentElement.style.setProperty(
-                      "--ui-scale",
-                      String(Number(v.toFixed(2))),
+                    const next = Number(v.toFixed(2));
+                    setDraftUiScale(
+                      Math.abs(next - settings.uiScale) < 0.001 ? null : next,
                     );
                   }}
-                  onValueCommit={([v]) =>
-                    patchSettings({ uiScale: Number(v.toFixed(2)) })
-                  }
+                  onValueCommit={([v]) => {
+                    const next = Number(v.toFixed(2));
+                    patchSettings({ uiScale: next });
+                  }}
                   className="relative flex h-5 w-full touch-none items-center select-none"
                 >
                   <Slider.Track className="relative h-1 w-full grow rounded-full bg-border-strong">
@@ -885,13 +919,17 @@ export function SettingsView() {
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   {SCALE_PRESETS.map((p) => {
-                    const isSelected = Math.abs(settings.uiScale - p.value) < 0.01;
+                    const isSelected =
+                      Math.abs(displayedUiScale - p.value) < 0.01;
                     return (
                       <button
                         key={p.label}
                         type="button"
                         aria-pressed={isSelected}
-                        onClick={() => patchSettings({ uiScale: p.value })}
+                        onClick={() => {
+                          setDraftUiScale(null);
+                          patchSettings({ uiScale: p.value });
+                        }}
                         className={`rounded border px-2 py-0.5 font-mono text-xs tabular-nums transition-colors ${
                           isSelected
                             ? "border-fg bg-fg text-bg"
@@ -913,19 +951,16 @@ export function SettingsView() {
                       Interface Font Size
                     </span>
                     <span className="font-mono text-xs tabular-nums text-fg">
-                      {settings.uiFontSize}px
+                      {displayedUiFontSize}px
                     </span>
                   </div>
                   <Slider.Root
-                    value={[settings.uiFontSize]}
+                    value={[displayedUiFontSize]}
                     min={13}
                     max={22}
                     step={1}
                     onValueChange={([v]) => {
-                      document.documentElement.style.setProperty(
-                        "--ui-font-size",
-                        `${v}px`,
-                      );
+                      setDraftUiFontSize(v === settings.uiFontSize ? null : v);
                     }}
                     onValueCommit={([v]) => patchSettings({ uiFontSize: v })}
                     className="relative flex h-5 w-full touch-none items-center select-none"
@@ -946,18 +981,17 @@ export function SettingsView() {
                       Reading Pane Font Size
                     </span>
                     <span className="font-mono text-xs tabular-nums text-fg">
-                      {settings.readingFontSize}px
+                      {displayedReadingFontSize}px
                     </span>
                   </div>
                   <Slider.Root
-                    value={[settings.readingFontSize]}
+                    value={[displayedReadingFontSize]}
                     min={12}
                     max={24}
                     step={1}
                     onValueChange={([v]) => {
-                      document.documentElement.style.setProperty(
-                        "--reading-font-size",
-                        `${v}px`,
+                      setDraftReadingFontSize(
+                        v === settings.readingFontSize ? null : v,
                       );
                     }}
                     onValueCommit={([v]) =>
