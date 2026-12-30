@@ -287,6 +287,121 @@ impl Database {
             "ALTER TABLE messages ADD COLUMN bcc_addrs TEXT NOT NULL DEFAULT ''",
             [],
         );
+        Self::repair_encoded_headers(&conn)?;
+        Ok(())
+    }
+
+    /// Decodes any previously cached RFC 2047 encoded-words (`=?...?=`) in `messages` and
+    /// `contacts` (e.g. from earlier IMAP syncs before ENVELOPE decoding was added).
+    /// No-ops immediately when no encoded rows exist.
+    fn repair_encoded_headers(conn: &Connection) -> Result<()> {
+        use crate::providers::imap::{decode_rfc2047_header, normalize_thread_subject};
+
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, subject, from_name, to_addrs, cc_addrs, thread_id
+            FROM messages
+            WHERE subject LIKE '%=?%?=%'
+               OR from_name LIKE '%=?%?=%'
+               OR to_addrs LIKE '%=?%?=%'
+               OR cc_addrs LIKE '%=?%?=%'
+            "#,
+        )?;
+        let rows: Vec<(String, String, String, String, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        for (id, subject, from_name, to_addrs, cc_addrs, thread_id) in rows {
+            let new_subject = if subject.contains("=?") {
+                let d = decode_rfc2047_header(&subject);
+                if d.is_empty() { subject.clone() } else { d }
+            } else {
+                subject.clone()
+            };
+            let new_from_name = if from_name.contains("=?") {
+                decode_rfc2047_header(&from_name)
+            } else {
+                from_name.clone()
+            };
+            let new_to_addrs = if to_addrs.contains("=?") {
+                decode_rfc2047_header(&to_addrs)
+            } else {
+                to_addrs.clone()
+            };
+            let new_cc_addrs = if cc_addrs.contains("=?") {
+                decode_rfc2047_header(&cc_addrs)
+            } else {
+                cc_addrs.clone()
+            };
+            let new_thread_id = if thread_id.starts_with("subj:") && new_subject != subject {
+                let norm = normalize_thread_subject(&new_subject);
+                if !norm.is_empty() && norm != "(no subject)" {
+                    format!("subj:{norm}")
+                } else {
+                    thread_id.clone()
+                }
+            } else {
+                thread_id.clone()
+            };
+
+            if new_subject != subject
+                || new_from_name != from_name
+                || new_to_addrs != to_addrs
+                || new_cc_addrs != cc_addrs
+                || new_thread_id != thread_id
+            {
+                let _ = conn.execute(
+                    r#"
+                    UPDATE messages
+                    SET subject = ?2,
+                        from_name = ?3,
+                        to_addrs = ?4,
+                        cc_addrs = ?5,
+                        thread_id = ?6
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        id,
+                        new_subject,
+                        new_from_name,
+                        new_to_addrs,
+                        new_cc_addrs,
+                        new_thread_id
+                    ],
+                );
+            }
+        }
+
+        let mut cstmt = conn.prepare(
+            "SELECT id, name FROM contacts WHERE name LIKE '%=?%?=%'",
+        )?;
+        let contacts: Vec<(String, String)> = cstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(cstmt);
+
+        for (id, name) in contacts {
+            let decoded = decode_rfc2047_header(&name);
+            if decoded != name {
+                let _ = conn.execute(
+                    "UPDATE contacts SET name = ?2 WHERE id = ?1",
+                    params![id, decoded],
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -669,6 +784,7 @@ impl Database {
                 UPDATE messages
                 SET folder_id = ?2,
                     remote_folder_id = ?3,
+                    thread_id = CASE WHEN thread_id LIKE 'subj:%' AND ?16 != '' THEN ?16 ELSE thread_id END,
                     subject = ?4,
                     from_name = ?5,
                     from_email = ?6,
@@ -699,6 +815,7 @@ impl Database {
                     m.snippet,
                     m.body_html,
                     m.body_text,
+                    m.thread_id,
                 ],
             )?;
             return Ok((id, false));
@@ -2736,5 +2853,90 @@ mod tests {
         assert_eq!(msgs[0].remote_id, "INBOX\x1f2640");
         assert_eq!(msgs[0].folder_id, inbox_id);
         assert_eq!(msgs[1].remote_id, "INBOX\x1f2641");
+    }
+
+    #[test]
+    fn repair_encoded_headers_decodes_cached_rfc2047_messages_and_contacts() {
+        let db = Database::open_in_memory().unwrap();
+        let acc = db
+            .upsert_account(&Account {
+                id: "acc-imap-repair".into(),
+                provider: ProviderKind::Imap,
+                email: "user@gmail.com".into(),
+                display_name: "User".into(),
+                color: "#0070f3".into(),
+                remote_account_id: "user@gmail.com".into(),
+                dc: None,
+                provider_config: None,
+                sync_window_days: 30,
+                notifications_enabled: true,
+                signature: String::new(),
+                group_name: String::new(),
+                sort_order: 0,
+                last_synced_at: None,
+                created_at: 1000,
+            })
+            .unwrap();
+        let inbox_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "INBOX".into(),
+                name: "INBOX".into(),
+                role: "inbox".into(),
+                sort_order: 1,
+            })
+            .unwrap();
+
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: inbox_id,
+            remote_id: "INBOX\x1f42".into(),
+            remote_folder_id: "INBOX".into(),
+            thread_id: "subj:=?utf-8?q?16_aral=c4=b1k_tarihli_turknet_faturan=c4=b1z?=".into(),
+            subject: "=?UTF-8?Q?16_Aral=C4=B1k_Tarihli_TurkNet_Faturan=C4=B1z?=".into(),
+            from_name: "=?UTF-8?Q?TurkNet_M=C3=BC=C5=9Fteri_Hizmetleri?=".into(),
+            from_email: "info@turknet.net.tr".into(),
+            to_addrs: "user@gmail.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_798_500_000,
+            unread: true,
+            starred: false,
+            has_attachments: false,
+            snippet: String::new(),
+            body_html: None,
+            body_text: None,
+        })
+        .unwrap();
+
+        db.upsert_contact(
+            &ContactInput {
+                id: None,
+                account_id: Some(acc.id.clone()),
+                name: "=?UTF-8?Q?TurkNet_M=C3=BC=C5=9Fteri_Hizmetleri?=".into(),
+                email: "info@turknet.net.tr".into(),
+                phone: String::new(),
+                company: String::new(),
+                notes: String::new(),
+            },
+            "auto",
+            None,
+        )
+        .unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            Database::repair_encoded_headers(&conn).unwrap();
+        }
+
+        let msgs = db
+            .get_thread_messages(&acc.id, "subj:16 aralık tarihli turknet faturanız")
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].subject, "16 Aralık Tarihli TurkNet Faturanız");
+        assert_eq!(msgs[0].from_name, "TurkNet Müşteri Hizmetleri");
+
+        let contacts = db.list_contacts(Some("Müşteri")).unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].name, "TurkNet Müşteri Hizmetleri");
     }
 }

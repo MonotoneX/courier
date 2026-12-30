@@ -30,9 +30,11 @@ use crate::providers::{
 };
 
 pub const IMAP_ID_SEP: char = '\x1f';
+pub const GMAIL_IMAP_SCHEDULED_FOLDER_ID: &str = "__GMAIL_SCHEDULED__";
 
 const GMAIL_IMAP_ARCHIVE_SEARCH: &str =
-    r#"X-GM-RAW "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats""#;
+    r#"X-GM-RAW "-in:inbox -in:spam -in:trash -in:sent -in:draft -in:chats -in:scheduled""#;
+const GMAIL_IMAP_SCHEDULED_SEARCH: &str = r#"X-GM-RAW "in:scheduled""#;
 
 pub fn encode_imap_remote_id(folder: &str, uid: u32) -> String {
     format!("{folder}{IMAP_ID_SEP}{uid}")
@@ -203,6 +205,36 @@ impl ImapProvider {
         )
     }
 
+    async fn resolve_all_mail_folder(&self, session: &mut ImapSession) -> Result<String> {
+        if let Ok(guard) = self.all_mail_folders.read() {
+            if let Some(name) = guard.iter().next() {
+                return Ok(name.clone());
+            }
+        }
+        if let Ok(names_stream) = session.list(Some(""), Some("*")).await {
+            if let Ok(names) = names_stream.try_collect::<Vec<_>>().await {
+                let mut detected = HashSet::new();
+                for name in names {
+                    let raw_name = name.name().to_string();
+                    if raw_name.is_empty() {
+                        continue;
+                    }
+                    let attrs = name.attributes();
+                    if is_all_mail_attr_or_name(&raw_name, attrs) {
+                        detected.insert(raw_name);
+                    }
+                }
+                if let Some(first) = detected.iter().next().cloned() {
+                    if let Ok(mut guard) = self.all_mail_folders.write() {
+                        *guard = detected;
+                    }
+                    return Ok(first);
+                }
+            }
+        }
+        Ok("[Gmail]/All Mail".to_string())
+    }
+
     async fn connect(&self) -> Result<ImapSession> {
         let addr = format!("{}:{}", self.config.imap_host, self.config.imap_port);
         let tcp = tokio::time::timeout(
@@ -351,9 +383,9 @@ fn classify_imap_folder(name: &str, attrs: &[async_imap::types::NameAttribute<'_
         match format!("{attr:?}").as_str() {
             s if s.contains("Sent") => return ("sent", 2),
             s if s.contains("Drafts") => return ("drafts", 3),
-            s if s.contains("Archive") || s.contains("All") => return ("archive", 4),
-            s if s.contains("Junk") => return ("spam", 5),
-            s if s.contains("Trash") => return ("trash", 6),
+            s if s.contains("Archive") || s.contains("All") => return ("archive", 5),
+            s if s.contains("Junk") => return ("spam", 6),
+            s if s.contains("Trash") => return ("trash", 7),
             _ => {}
         }
     }
@@ -378,13 +410,68 @@ fn classify_imap_folder(name: &str, attrs: &[async_imap::types::NameAttribute<'_
     }
 }
 
+/// Unescapes IMAP `quoted` string escapes (`\"` -> `"`, `\\` -> `\`) that `imap-proto`
+/// preserves in its zero-copy slice when parsing `ENVELOPE` fields.
+fn unescape_imap_quoted(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Decodes RFC 2047 encoded-words (e.g. `=?UTF-8?B?...?=`, `=?UTF-8?Q?...?=`) and
+/// IMAP quoted-string escapes from raw `ENVELOPE` header values.
+pub fn decode_rfc2047_header(raw: &str) -> String {
+    let unescaped = unescape_imap_quoted(raw);
+    let trimmed = unescaped.trim();
+    if !trimmed.contains("=?") {
+        return trimmed.to_string();
+    }
+    let mut synthetic = Vec::with_capacity(trimmed.len() + 14);
+    synthetic.extend_from_slice(b"Subject: ");
+    for b in trimmed.bytes() {
+        if b == b'\r' || b == b'\n' {
+            synthetic.push(b' ');
+        } else {
+            synthetic.push(b);
+        }
+    }
+    synthetic.extend_from_slice(b"\r\n\r\n");
+    if let Some(parsed) = MessageParser::default().parse(&synthetic) {
+        if let Some(decoded) = parsed.subject() {
+            let cleaned = decoded.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn decode_imap_addr(
     addr: &async_imap::imap_proto::types::Address<'_>,
 ) -> (String, String) {
     let name = addr
         .name
         .as_deref()
-        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .map(|b| decode_rfc2047_header(&String::from_utf8_lossy(b)))
         .unwrap_or_default();
     let mailbox = addr
         .mailbox
@@ -425,7 +512,7 @@ fn format_addr_list(
         .join(", ")
 }
 
-fn normalize_thread_subject(subject: &str) -> String {
+pub fn normalize_thread_subject(subject: &str) -> String {
     let mut s = subject.trim();
     loop {
         let lower = s.to_ascii_lowercase();
@@ -447,12 +534,18 @@ fn normalize_thread_subject(subject: &str) -> String {
 impl MailProvider for ImapProvider {
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
         let mut session = self.connect().await?;
+        let has_gmail_ext = session
+            .capabilities()
+            .await
+            .map(|caps| caps.has_str("X-GM-EXT-1"))
+            .unwrap_or(false);
         let names_stream = session.list(Some(""), Some("*")).await?;
         let names: Vec<_> = names_stream.try_collect().await?;
         let _ = session.logout().await;
 
         let mut out = Vec::new();
         let mut detected_all_mail = HashSet::new();
+        let mut has_outbox = false;
         for name in names {
             let raw_name = name.name().to_string();
             if raw_name.is_empty() {
@@ -469,6 +562,9 @@ impl MailProvider for ImapProvider {
                 detected_all_mail.insert(raw_name.clone());
             }
             let (role, sort_order) = classify_imap_folder(&raw_name, attrs);
+            if role == "outbox" {
+                has_outbox = true;
+            }
             let display_name = raw_name
                 .rsplit(['/', '.'])
                 .next()
@@ -479,6 +575,14 @@ impl MailProvider for ImapProvider {
                 name: display_name,
                 role: role.to_string(),
                 sort_order,
+            });
+        }
+        if has_gmail_ext && !detected_all_mail.is_empty() && !has_outbox {
+            out.push(RemoteFolder {
+                remote_id: GMAIL_IMAP_SCHEDULED_FOLDER_ID.to_string(),
+                name: "Outbox".to_string(),
+                role: "outbox".to_string(),
+                sort_order: 4,
             });
         }
         if let Ok(mut guard) = self.all_mail_folders.write() {
@@ -532,14 +636,25 @@ impl MailProvider for ImapProvider {
         start: usize,
         limit: usize,
     ) -> Result<Vec<RemoteMessageSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
         let mut session = self.connect().await?;
+        let is_gmail_scheduled = remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID;
+        let target_mailbox = if is_gmail_scheduled {
+            self.resolve_all_mail_folder(&mut session).await?
+        } else {
+            remote_folder_id.to_string()
+        };
+
         let mailbox = session
-            .select(remote_folder_id)
+            .select(&target_mailbox)
             .await
-            .with_context(|| format!("IMAP SELECT '{remote_folder_id}' failed"))?;
+            .with_context(|| format!("IMAP SELECT '{target_mailbox}' failed"))?;
 
         let total = mailbox.exists as usize;
-        if total == 0 || limit == 0 {
+        if total == 0 {
             let _ = session.logout().await;
             return Ok(Vec::new());
         }
@@ -547,22 +662,36 @@ impl MailProvider for ImapProvider {
         // `start` is 1-indexed from newest message
         let offset = start.saturating_sub(1);
 
-        // Gmail's `[Gmail]/All Mail` (`\All`) mirrors every message in INBOX, Sent, Drafts, etc.
-        // When the server supports `X-GM-EXT-1`, filter it to truly archived messages only so
-        // messages are not duplicated across INBOX/Sent/Drafts and Archive.
-        let use_gmail_archive_search = self.is_all_mail_folder(remote_folder_id)
+        // Gmail's `[Gmail]/All Mail` (`\All`) mirrors every message in INBOX, Sent, Drafts,
+        // Scheduled, etc. When the server supports `X-GM-EXT-1`, filter Archive to truly
+        // archived messages (`-in:scheduled`, etc.) and query Scheduled (`in:scheduled`) for
+        // the virtual Outbox folder.
+        let has_gmail_ext = (is_gmail_scheduled || self.is_all_mail_folder(&target_mailbox))
             && session
                 .capabilities()
                 .await
                 .map(|caps| caps.has_str("X-GM-EXT-1"))
                 .unwrap_or(false);
 
-        let fetches = if use_gmail_archive_search {
+        if is_gmail_scheduled && !has_gmail_ext {
+            let _ = session.logout().await;
+            return Ok(Vec::new());
+        }
+
+        let gmail_search_query = if is_gmail_scheduled {
+            Some(GMAIL_IMAP_SCHEDULED_SEARCH)
+        } else if has_gmail_ext {
+            Some(GMAIL_IMAP_ARCHIVE_SEARCH)
+        } else {
+            None
+        };
+
+        let fetches = if let Some(search_query) = gmail_search_query {
             let mut uids: Vec<u32> = session
-                .uid_search(GMAIL_IMAP_ARCHIVE_SEARCH)
+                .uid_search(search_query)
                 .await
                 .with_context(|| {
-                    format!("IMAP Gmail archive UID SEARCH failed for '{remote_folder_id}'")
+                    format!("IMAP Gmail UID SEARCH ({search_query}) failed for '{target_mailbox}'")
                 })?
                 .into_iter()
                 .collect();
@@ -629,7 +758,7 @@ impl MailProvider for ImapProvider {
                     let subj = env
                         .subject
                         .as_deref()
-                        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                        .map(|b| decode_rfc2047_header(&String::from_utf8_lossy(b)))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "(No subject)".to_string());
                     let (fnm, fem) = env
@@ -649,7 +778,7 @@ impl MailProvider for ImapProvider {
                     let tid = if !norm_subj.is_empty() && norm_subj != "(no subject)" {
                         format!("subj:{norm_subj}")
                     } else {
-                        encode_imap_remote_id(remote_folder_id, uid)
+                        encode_imap_remote_id(&target_mailbox, uid)
                     };
                     (subj, display_from, fem, to, cc, tid)
                 } else {
@@ -659,13 +788,13 @@ impl MailProvider for ImapProvider {
                         String::new(),
                         String::new(),
                         String::new(),
-                        encode_imap_remote_id(remote_folder_id, uid),
+                        encode_imap_remote_id(&target_mailbox, uid),
                     )
                 };
 
             out.push(RemoteMessageSummary {
-                remote_id: encode_imap_remote_id(remote_folder_id, uid),
-                remote_folder_id: remote_folder_id.to_string(),
+                remote_id: encode_imap_remote_id(&target_mailbox, uid),
+                remote_folder_id: target_mailbox.clone(),
                 thread_id,
                 subject,
                 from_name,
@@ -690,7 +819,9 @@ impl MailProvider for ImapProvider {
         remote_message_id: &str,
     ) -> Result<RemoteMessageBody> {
         let (encoded_folder, uid) = decode_imap_remote_id(remote_message_id)?;
-        let folder = if remote_folder_id.is_empty() {
+        let folder = if remote_folder_id.is_empty()
+            || remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID
+        {
             encoded_folder
         } else {
             remote_folder_id
@@ -785,7 +916,9 @@ impl MailProvider for ImapProvider {
         remote_attachment_id: &str,
     ) -> Result<Vec<u8>> {
         let (encoded_folder, uid) = decode_imap_remote_id(remote_message_id)?;
-        let folder = if remote_folder_id.is_empty() {
+        let folder = if remote_folder_id.is_empty()
+            || remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID
+        {
             encoded_folder
         } else {
             remote_folder_id
@@ -876,7 +1009,9 @@ impl MailProvider for ImapProvider {
 
     async fn delete_message(&self, remote_folder_id: &str, remote_message_id: &str) -> Result<()> {
         let (encoded_folder, uid) = decode_imap_remote_id(remote_message_id)?;
-        let folder = if remote_folder_id.is_empty() {
+        let folder = if remote_folder_id.is_empty()
+            || remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID
+        {
             encoded_folder
         } else {
             remote_folder_id
@@ -1053,5 +1188,55 @@ mod tests {
         assert!(is_all_mail_attr_or_name("[Google Mail]/All Mail", &[]));
         assert!(!is_all_mail_attr_or_name("Archive", &[NameAttribute::Archive]));
         assert!(!is_all_mail_attr_or_name("INBOX", &[]));
+    }
+
+    #[test]
+    fn decodes_rfc2047_subjects_and_names_including_imap_escapes() {
+        // Multi-word UTF-8 Base64 Arabic subject (adjacent encoded-words separated by space)
+        let arabic_b64 = "=?UTF-8?B?4oCP2YfZitinINmG2KrYrdiv2ZHYqyDYudmGIA==?= =?UTF-8?B?2KPZh9iv2KfZgSDYudin2YUgMjAyN+KApuKAjw==?=";
+        assert_eq!(
+            decode_rfc2047_header(arabic_b64),
+            "\u{200f}هيا نتحدّث عن أهداف عام 2027…\u{200f}"
+        );
+
+        // Multi-word UTF-8 Q-encoded Arabic subject
+        let arabic_q = "=?UTF-8?Q?=D8=AA=D9=86=D8=A8=D9=8A=D9=87_=D8=A8=D8=B4=D8=A3=D9=86?= =?UTF-8?Q?_=D8=A3=D9=85=D8=A7=D9=86_=D8=AD=D8=B3=D8=A7=D8=A8_?= =?UTF-8?Q?tooot.tooota@gmail.com?=";
+        assert_eq!(
+            decode_rfc2047_header(arabic_q),
+            "تنبيه بشأن أمان حساب tooot.tooota@gmail.com"
+        );
+
+        // UTF-8 Q-encoded emoji + ASCII
+        assert_eq!(
+            decode_rfc2047_header("=?UTF-8?Q?=E2=9C=85_Amn,_finish_setting_up_your_Linux_with_Google?="),
+            "✅ Amn, finish setting up your Linux with Google"
+        );
+
+        // UTF-8 Q-encoded Turkish sender name
+        assert_eq!(
+            decode_rfc2047_header("=?UTF-8?Q?TurkNet_M=C3=BC=C5=9Fteri_Hizmetleri?="),
+            "TurkNet Müşteri Hizmetleri"
+        );
+
+        // UTF-8 Q-encoded Turkish subject with IMAP quoted-string escaped quotes (`\"`)
+        assert_eq!(
+            decode_rfc2047_header(r#"=?UTF-8?Q?Kargoya_verildi:_\"Sinbo_SHD-1726_BLDC_Sa=C3=A7...\"?="#),
+            r#"Kargoya verildi: "Sinbo SHD-1726 BLDC Saç...""#
+        );
+
+        // Plain ASCII with IMAP escaped quotes
+        assert_eq!(
+            decode_rfc2047_header(r#"Re: \"Hello\" \\ world"#),
+            r#"Re: "Hello" \ world"#
+        );
+    }
+
+    #[test]
+    fn gmail_imap_archive_excludes_scheduled_and_scheduled_queries_in_scheduled() {
+        assert!(GMAIL_IMAP_ARCHIVE_SEARCH.contains("-in:scheduled"));
+        assert!(GMAIL_IMAP_ARCHIVE_SEARCH.contains("-in:inbox"));
+        assert!(GMAIL_IMAP_ARCHIVE_SEARCH.contains("-in:sent"));
+        assert!(GMAIL_IMAP_ARCHIVE_SEARCH.contains("-in:draft"));
+        assert_eq!(GMAIL_IMAP_SCHEDULED_SEARCH, r#"X-GM-RAW "in:scheduled""#);
     }
 }
