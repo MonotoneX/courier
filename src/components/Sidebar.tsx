@@ -360,14 +360,13 @@ export function Sidebar() {
             {UNIFIED_ITEMS.map((item) => {
               const Icon = item.icon;
               const isOutboxItem = item.id === "outbox";
-              const isActive = isOutboxItem
-                ? activeView === "outbox"
-                : activeView === "mail" &&
-                  selectedAccountId === null &&
-                  selectedFolderId === null &&
-                  (item.starredOnly
-                    ? starredOnly
-                    : !starredOnly && selectedFolderRole === item.role);
+              const isActive =
+                activeView === "mail" &&
+                selectedAccountId === null &&
+                selectedFolderId === null &&
+                (item.starredOnly
+                  ? starredOnly
+                  : !starredOnly && selectedFolderRole === item.role);
 
               const badge =
                 item.id === "inbox" && unifiedInboxUnread > 0
@@ -383,17 +382,13 @@ export function Sidebar() {
                   key={item.id}
                   type="button"
                   aria-current={isActive ? "page" : undefined}
-                  onClick={() => {
-                    if (isOutboxItem) {
-                      setActiveView("outbox");
-                    } else {
-                      selectUnifiedView({
-                        folderRole: item.role,
-                        starredOnly: item.starredOnly,
-                        label: item.label,
-                      });
-                    }
-                  }}
+                  onClick={() =>
+                    selectUnifiedView({
+                      folderRole: item.role,
+                      starredOnly: item.starredOnly,
+                      label: item.label,
+                    })
+                  }
                   className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs ${
                     isActive
                       ? "bg-surface-2 font-medium text-fg"

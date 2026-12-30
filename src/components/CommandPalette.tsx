@@ -198,7 +198,11 @@ export function CommandPalette() {
                 </Command.Item>
 
                 <Command.Item
-                  onSelect={() => runAndClose(() => setActiveView("outbox"))}
+                  onSelect={() =>
+                    runAndClose(() =>
+                      selectUnifiedView({ folderRole: "outbox", label: "Outbox" }),
+                    )
+                  }
                   className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-xs text-fg aria-selected:bg-surface-2"
                 >
                   <SendHorizontal className="h-3.5 w-3.5 text-fg-muted" />

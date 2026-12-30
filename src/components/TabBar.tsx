@@ -363,9 +363,7 @@ export function TabBar() {
                 }
                 className="flex h-full min-w-0 items-center gap-1.5 rounded-l-md pl-2.5 pr-1 text-xs"
               >
-                {tab.kind === "outbox" ? (
-                  <SendHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
-                ) : tab.kind === "contacts" ? (
+                {tab.kind === "contacts" ? (
                   <Users className="h-3.5 w-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
                 ) : tab.kind === "settings" ? (
                   <Settings className="h-3.5 w-3.5 shrink-0 text-fg-muted" aria-hidden="true" />

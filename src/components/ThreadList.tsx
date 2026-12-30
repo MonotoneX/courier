@@ -25,8 +25,10 @@ import {
   useEmptyFolder,
   useFolders,
   useLoadMoreMessages,
+  useOutbox,
   usePendingActions,
   useSchedulePendingThreadAction,
+  useScheduledSends,
   useSearchThreads,
   useSettings,
   useThreads,
@@ -40,6 +42,7 @@ import {
 } from "@/lib/format";
 import { useUiStore } from "@/store/uiStore";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { OutboxQueueRows } from "@/components/OutboxQueueRows";
 import type { ThreadSummary } from "@/types/courier";
 
 function sanitizeHighlight(html: string): string {
@@ -414,6 +417,8 @@ export function ThreadList() {
   const { data: accounts = [] } = useAccounts();
   const { data: folders = [] } = useFolders(selectedAccountId);
   const { data: pendingActions = [] } = usePendingActions();
+  const { data: scheduledSends = [] } = useScheduledSends();
+  const { data: outboxItems = [] } = useOutbox();
   const schedulePendingThreadAction = useSchedulePendingThreadAction();
   const loadMoreMessages = useLoadMoreMessages();
 
@@ -431,6 +436,34 @@ export function ThreadList() {
 
   const effectiveAccountId = selectedAccountId ?? unifiedFilterAccountId;
   const isSearching = searchText.trim().length > 0;
+  const selectedFolderObj = selectedFolderId
+    ? folders.find((f) => f.id === selectedFolderId)
+    : undefined;
+  const isOutboxView =
+    !starredOnly &&
+    (selectedFolderRole === "outbox" || selectedFolderObj?.role === "outbox");
+  const localOutboxCount = useMemo(() => {
+    if (!isOutboxView || isSearching) return 0;
+    const pendingCount = pendingActions.filter(
+      (a) =>
+        a.kind === "send" &&
+        (!effectiveAccountId || a.accountId === effectiveAccountId),
+    ).length;
+    const scheduledCount = effectiveAccountId
+      ? scheduledSends.filter((s) => s.accountId === effectiveAccountId).length
+      : scheduledSends.length;
+    const queuedCount = effectiveAccountId
+      ? outboxItems.filter((o) => o.accountId === effectiveAccountId).length
+      : outboxItems.length;
+    return pendingCount + scheduledCount + queuedCount;
+  }, [
+    isOutboxView,
+    isSearching,
+    effectiveAccountId,
+    pendingActions,
+    scheduledSends,
+    outboxItems,
+  ]);
 
   const threadsQuery = useThreads({
     accountId: effectiveAccountId,
@@ -1209,10 +1242,10 @@ export function ThreadList() {
                 </button>
               )}
             <span
-              aria-label={`${threads.length} conversations`}
+              aria-label={`${threads.length + localOutboxCount} conversations`}
               className="shrink-0 font-mono text-xs tabular-nums text-fg-muted"
             >
-              {threads.length}
+              {threads.length + localOutboxCount}
             </span>
           </div>
         </div>
@@ -1327,16 +1360,22 @@ export function ThreadList() {
               {String(activeError)}
             </p>
           </div>
-        ) : threads.length === 0 ? (
+        ) : threads.length === 0 && localOutboxCount === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <Mail className="mb-2 h-6 w-6 text-fg-muted/60" aria-hidden="true" />
             <p className="text-sm font-medium text-fg">
-              {isSearching ? "No matching messages" : "All caught up"}
+              {isSearching
+                ? "No matching messages"
+                : isOutboxView
+                  ? "Outbox is empty"
+                  : "All caught up"}
             </p>
             <p className="mt-1 max-w-xs text-xs leading-relaxed text-fg-muted">
               {isSearching
                 ? `Try toggling Fuzzy search or adjusting "${searchText.trim()}"`
-                : "Messages in this mailbox will appear here."}
+                : isOutboxView
+                  ? "Scheduled emails, undo-send countdowns, and offline retries will appear here."
+                  : "Messages in this mailbox will appear here."}
             </p>
             {!isSearching && !starredOnly && accounts.length > 0 && !reachedRemoteEnd && (
               <button
@@ -1375,52 +1414,61 @@ export function ThreadList() {
           </div>
         ) : (
           <>
-            <div
-              style={{
-                height: `${virtualizer.getTotalSize()}px`,
-                width: "100%",
-                position: "relative",
-              }}
-            >
-            {virtualizer.getVirtualItems().map((vRow) => {
-              const thread = threads[vRow.index];
-              if (!thread) return null;
+            {isOutboxView && !isSearching && (
+              <OutboxQueueRows
+                accountId={effectiveAccountId}
+                showAccountStripe={!selectedAccountId && accounts.length > 1}
+              />
+            )}
 
-              const rowKey = `${thread.accountId}:${thread.threadId}`;
-              const isFocused =
-                selectedThread?.accountId === thread.accountId &&
-                selectedThread?.threadId === thread.threadId;
-              const isMultiSelected =
-                isMultiSelecting && selectedKeySet.has(rowKey);
+            {threads.length > 0 && (
+              <div
+                style={{
+                  height: `${virtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {virtualizer.getVirtualItems().map((vRow) => {
+                  const thread = threads[vRow.index];
+                  if (!thread) return null;
 
-              return (
-                <ThreadRow
-                  key={rowKey}
-                  thread={thread}
-                  index={vRow.index}
-                  start={vRow.start}
-                  height={rowHeight}
-                  density={settings.density}
-                  isFocused={isFocused}
-                  isMultiSelected={isMultiSelected}
-                  isMultiSelecting={isMultiSelecting}
-                  showAccountStripe={!selectedAccountId && accounts.length > 1}
-                  onRowClick={handleRowClick}
-                  onRowAuxClick={handleRowAuxClick}
-                  onRowDoubleClick={handleRowDoubleClick}
-                  onRowKeyDown={handleRowKeyDown}
-                  onPrefetch={handleRowPrefetch}
-                  onArchive={handleRowArchive}
-                  onTrash={handleRowTrash}
-                  onToggleUnread={handleRowToggleUnread}
-                  onToggleStarred={handleRowToggleStarred}
-                />
-              );
-            })}
-            </div>
+                  const rowKey = `${thread.accountId}:${thread.threadId}`;
+                  const isFocused =
+                    selectedThread?.accountId === thread.accountId &&
+                    selectedThread?.threadId === thread.threadId;
+                  const isMultiSelected =
+                    isMultiSelecting && selectedKeySet.has(rowKey);
+
+                  return (
+                    <ThreadRow
+                      key={rowKey}
+                      thread={thread}
+                      index={vRow.index}
+                      start={vRow.start}
+                      height={rowHeight}
+                      density={settings.density}
+                      isFocused={isFocused}
+                      isMultiSelected={isMultiSelected}
+                      isMultiSelecting={isMultiSelecting}
+                      showAccountStripe={!selectedAccountId && accounts.length > 1}
+                      onRowClick={handleRowClick}
+                      onRowAuxClick={handleRowAuxClick}
+                      onRowDoubleClick={handleRowDoubleClick}
+                      onRowKeyDown={handleRowKeyDown}
+                      onPrefetch={handleRowPrefetch}
+                      onArchive={handleRowArchive}
+                      onTrash={handleRowTrash}
+                      onToggleUnread={handleRowToggleUnread}
+                      onToggleStarred={handleRowToggleStarred}
+                    />
+                  );
+                })}
+              </div>
+            )}
 
             {/* Bottom pagination / load older emails footer */}
-            {!isSearching && !starredOnly && accounts.length > 0 && (
+            {threads.length > 0 && !isSearching && !starredOnly && accounts.length > 0 && (
               <div className="flex items-center justify-center border-t border-border px-3 py-3 text-xs text-fg-muted">
                 {loadMoreMessages.isPending ? (
                   <span className="flex items-center gap-2">

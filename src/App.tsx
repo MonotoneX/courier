@@ -5,7 +5,6 @@ import { TabBar } from "@/components/TabBar";
 import { ThreadList } from "@/components/ThreadList";
 import { ThreadView } from "@/components/ThreadView";
 import { ContactsView } from "@/components/ContactsView";
-import { OutboxView } from "@/components/OutboxView";
 import { SettingsView } from "@/components/SettingsView";
 import { ComposerTab } from "@/components/ComposerModal";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -296,16 +295,6 @@ export function App() {
             />
           )}
 
-          {activeTab?.kind === "outbox" && (
-            <div
-              className="flex min-h-0 min-w-0 flex-1"
-              onMouseDown={() => {
-                if (activeTab.preview) pinTab(activeTab.id);
-              }}
-            >
-              <OutboxView />
-            </div>
-          )}
           {activeTab?.kind === "contacts" && (
             <div
               className="flex min-h-0 min-w-0 flex-1"
