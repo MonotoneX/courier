@@ -48,6 +48,13 @@ pub struct UpsertMessage {
     pub body_text: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UpsertMessageOutcome {
+    pub id: String,
+    pub is_new: bool,
+    pub changed: bool,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
@@ -196,6 +203,14 @@ impl Database {
                 bool_arg INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS folder_sync_state (
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_folder_id TEXT NOT NULL,
+                sync_token TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (account_id, remote_folder_id)
             );
 
             CREATE TABLE IF NOT EXISTS snoozed_threads (
@@ -769,22 +784,160 @@ impl Database {
 
     /// Upserts a message and returns `(message_id, is_newly_inserted)`.
     pub fn upsert_message(&self, m: &UpsertMessage) -> Result<(String, bool)> {
+        let outcome = self.upsert_message_checked(m)?;
+        Ok((outcome.id, outcome.is_new))
+    }
+
+    /// Upserts a message while avoiding redundant SQLite / FTS5 writes when
+    /// nothing changed. Metadata-only updates (folder/read/star/attachments)
+    /// intentionally skip FTS-indexed columns so the `messages_au` trigger does
+    /// not re-index unchanged text.
+    pub fn upsert_message_checked(&self, m: &UpsertMessage) -> Result<UpsertMessageOutcome> {
         let conn = self.conn.lock().unwrap();
-        let existing: Option<String> = conn
+        let existing: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            String,
+        )> = conn
             .query_row(
-                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                r#"
+                SELECT id, folder_id, remote_folder_id, thread_id, subject,
+                       from_name, from_email, to_addrs, cc_addrs, received_at,
+                       unread, starred, has_attachments, snippet
+                FROM messages
+                WHERE account_id = ?1 AND remote_id = ?2
+                "#,
                 params![m.account_id, m.remote_id],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                    ))
+                },
             )
             .optional()?;
 
-        if let Some(id) = existing {
+        if let Some((
+            id,
+            cur_folder_id,
+            cur_remote_folder_id,
+            cur_thread_id,
+            cur_subject,
+            cur_from_name,
+            cur_from_email,
+            cur_to_addrs,
+            cur_cc_addrs,
+            cur_received_at,
+            cur_unread,
+            cur_starred,
+            cur_has_attachments,
+            cur_snippet,
+        )) = existing
+        {
+            let next_thread_id = if cur_thread_id.starts_with("subj:") && !m.thread_id.is_empty() {
+                m.thread_id.as_str()
+            } else {
+                cur_thread_id.as_str()
+            };
+            let next_snippet = if !m.snippet.is_empty() {
+                m.snippet.as_str()
+            } else {
+                cur_snippet.as_str()
+            };
+            let next_unread = m.unread as i64;
+            let next_starred = m.starred as i64;
+            let next_has_attachments = m.has_attachments as i64;
+
+            let fts_changed = cur_subject != m.subject
+                || cur_from_name != m.from_name
+                || cur_from_email != m.from_email
+                || cur_to_addrs != m.to_addrs
+                || cur_snippet != next_snippet
+                || m.body_text.is_some();
+
+            let meta_changed = cur_folder_id != m.folder_id
+                || cur_remote_folder_id != m.remote_folder_id
+                || cur_thread_id != next_thread_id
+                || cur_cc_addrs != m.cc_addrs
+                || cur_received_at != m.received_at
+                || cur_unread != next_unread
+                || cur_starred != next_starred
+                || cur_has_attachments != next_has_attachments
+                || m.body_html.is_some();
+
+            if !fts_changed && !meta_changed {
+                return Ok(UpsertMessageOutcome {
+                    id,
+                    is_new: false,
+                    changed: false,
+                });
+            }
+
+            if !fts_changed {
+                // Metadata-only update: avoid touching FTS5-triggered columns.
+                conn.execute(
+                    r#"
+                    UPDATE messages
+                    SET folder_id = ?2,
+                        remote_folder_id = ?3,
+                        thread_id = ?4,
+                        cc_addrs = ?5,
+                        received_at = ?6,
+                        unread = ?7,
+                        starred = ?8,
+                        has_attachments = ?9,
+                        body_html = COALESCE(?10, body_html)
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        id,
+                        m.folder_id,
+                        m.remote_folder_id,
+                        next_thread_id,
+                        m.cc_addrs,
+                        m.received_at,
+                        next_unread,
+                        next_starred,
+                        next_has_attachments,
+                        m.body_html,
+                    ],
+                )?;
+                return Ok(UpsertMessageOutcome {
+                    id,
+                    is_new: false,
+                    changed: true,
+                });
+            }
+
             conn.execute(
                 r#"
                 UPDATE messages
                 SET folder_id = ?2,
                     remote_folder_id = ?3,
-                    thread_id = CASE WHEN thread_id LIKE 'subj:%' AND ?16 != '' THEN ?16 ELSE thread_id END,
+                    thread_id = ?16,
                     subject = ?4,
                     from_name = ?5,
                     from_email = ?6,
@@ -794,7 +947,7 @@ impl Database {
                     unread = ?10,
                     starred = ?11,
                     has_attachments = ?12,
-                    snippet = CASE WHEN ?13 != '' THEN ?13 ELSE snippet END,
+                    snippet = ?13,
                     body_html = COALESCE(?14, body_html),
                     body_text = COALESCE(?15, body_text)
                 WHERE id = ?1
@@ -809,16 +962,20 @@ impl Database {
                     m.to_addrs,
                     m.cc_addrs,
                     m.received_at,
-                    m.unread as i64,
-                    m.starred as i64,
-                    m.has_attachments as i64,
-                    m.snippet,
+                    next_unread,
+                    next_starred,
+                    next_has_attachments,
+                    next_snippet,
                     m.body_html,
                     m.body_text,
-                    m.thread_id,
+                    next_thread_id,
                 ],
             )?;
-            return Ok((id, false));
+            return Ok(UpsertMessageOutcome {
+                id,
+                is_new: false,
+                changed: true,
+            });
         }
 
         let id = Uuid::new_v4().to_string();
@@ -851,7 +1008,11 @@ impl Database {
                 m.body_text,
             ],
         )?;
-        Ok((id, true))
+        Ok(UpsertMessageOutcome {
+            id,
+            is_new: true,
+            changed: true,
+        })
     }
 
     pub fn update_message_body(
@@ -1937,6 +2098,47 @@ impl Database {
         Ok(ids)
     }
 
+    // ---------- Per-Folder Sync State (e.g. IMAP UIDVALIDITY/UIDNEXT/HIGHESTMODSEQ) ----------
+
+    pub fn get_folder_sync_token(
+        &self,
+        account_id: &str,
+        remote_folder_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT sync_token
+            FROM folder_sync_state
+            WHERE account_id = ?1 AND remote_folder_id = ?2
+            "#,
+            params![account_id, remote_folder_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_folder_sync_token(
+        &self,
+        account_id: &str,
+        remote_folder_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO folder_sync_state (account_id, remote_folder_id, sync_token, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(account_id, remote_folder_id) DO UPDATE SET
+                sync_token = excluded.sync_token,
+                updated_at = excluded.updated_at
+            "#,
+            params![account_id, remote_folder_id, token, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
     // ---------- Snooze, Scheduled Send & Mail Rules ----------
 
     pub fn upsert_snoozed_thread(
@@ -2956,5 +3158,89 @@ mod tests {
         let contacts = db.list_contacts(Some("Müşteri")).unwrap();
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].name, "TurkNet Müşteri Hizmetleri");
+    }
+
+    #[test]
+    fn upsert_message_checked_skips_unchanged_and_persists_folder_sync_tokens() {
+        let dir = std::env::temp_dir().join(format!("courier-dirty-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+
+        let acc = Account {
+            id: "acc-dirty".into(),
+            provider: ProviderKind::Imap,
+            email: "user@example.com".into(),
+            display_name: "User".into(),
+            color: "#0070f3".into(),
+            remote_account_id: "user@example.com".into(),
+            dc: None,
+            provider_config: None,
+            sync_window_days: 30,
+            notifications_enabled: true,
+            signature: String::new(),
+            group_name: String::new(),
+            sort_order: 0,
+            last_synced_at: None,
+            created_at: 1000,
+        };
+        db.upsert_account(&acc).unwrap();
+        let inbox_id = db
+            .upsert_folder(&UpsertFolder {
+                account_id: acc.id.clone(),
+                remote_id: "INBOX".into(),
+                name: "INBOX".into(),
+                role: "inbox".into(),
+                sort_order: 0,
+            })
+            .unwrap();
+
+        let base = UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: inbox_id.clone(),
+            remote_id: "INBOX\x1f10".into(),
+            remote_folder_id: "INBOX".into(),
+            thread_id: "subj:hello".into(),
+            subject: "Hello".into(),
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            to_addrs: "user@example.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_798_500_000,
+            unread: true,
+            starred: false,
+            has_attachments: false,
+            snippet: "Initial snippet".into(),
+            body_html: None,
+            body_text: None,
+        };
+
+        let first = db.upsert_message_checked(&base).unwrap();
+        assert!(first.is_new);
+        assert!(first.changed);
+
+        // Identical payload must report changed == false (no redundant write)
+        let second = db.upsert_message_checked(&base).unwrap();
+        assert!(!second.is_new);
+        assert!(!second.changed);
+
+        // Metadata-only update (unread flag) reports changed == true
+        let mut read_msg = base.clone();
+        read_msg.unread = false;
+        let third = db.upsert_message_checked(&read_msg).unwrap();
+        assert!(!third.is_new);
+        assert!(third.changed);
+
+        // Per-folder sync token round-trip
+        assert_eq!(db.get_folder_sync_token(&acc.id, "INBOX").unwrap(), None);
+        db.set_folder_sync_token(&acc.id, "INBOX", "v:Some(1)|n:Some(11)|e:1|m:42")
+            .unwrap();
+        assert_eq!(
+            db.get_folder_sync_token(&acc.id, "INBOX")
+                .unwrap()
+                .as_deref(),
+            Some("v:Some(1)|n:Some(11)|e:1|m:42")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

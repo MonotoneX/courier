@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -173,11 +174,36 @@ fn build_tls_config(accept_invalid_certs: bool) -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
-#[derive(Debug, Clone)]
+/// Opaque persistent IMAP IDLE session handle held across keepalive cycles.
+pub struct ImapIdleSession(Option<ImapSession>);
+
+impl ImapIdleSession {
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+const IMAP_POOL_MAX_IDLE: Duration = Duration::from_secs(90);
+
+#[derive(Clone)]
 pub struct ImapProvider {
     config: ImapProviderConfig,
     password: String,
     all_mail_folders: Arc<RwLock<HashSet<String>>>,
+    pooled_session: Arc<tokio::sync::Mutex<Option<(ImapSession, Instant)>>>,
+}
+
+impl std::fmt::Debug for ImapProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapProvider")
+            .field("host", &self.config.imap_host)
+            .field("port", &self.config.imap_port)
+            .finish()
+    }
 }
 
 impl ImapProvider {
@@ -186,6 +212,31 @@ impl ImapProvider {
             config,
             password,
             all_mail_folders: Arc::new(RwLock::new(HashSet::new())),
+            pooled_session: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn acquire_session(&self) -> Result<(ImapSession, bool)> {
+        let cached = {
+            let mut guard = self.pooled_session.lock().await;
+            guard.take()
+        };
+        if let Some((mut session, stored_at)) = cached {
+            if stored_at.elapsed() < IMAP_POOL_MAX_IDLE {
+                return Ok((session, true));
+            }
+            let _ = session.logout().await;
+        }
+        Ok((self.connect().await?, false))
+    }
+
+    async fn release_session(&self, session: ImapSession) {
+        let displaced = {
+            let mut guard = self.pooled_session.lock().await;
+            guard.replace((session, Instant::now()))
+        };
+        if let Some((mut old_session, _)) = displaced {
+            let _ = old_session.logout().await;
         }
     }
 
@@ -310,24 +361,296 @@ impl ImapProvider {
         Ok(())
     }
 
-    /// Waits on IMAP IDLE for `INBOX` changes up to `max_wait`.
-    /// Returns `Ok(true)` if the server pushed a mailbox update, `Ok(false)` on normal timeout.
-    pub async fn wait_for_inbox_update(&self, max_wait: std::time::Duration) -> Result<bool> {
-        let mut session = self.connect().await?;
-        session
-            .select("INBOX")
-            .await
-            .context("IMAP IDLE failed to select INBOX")?;
+    /// Waits on IMAP IDLE for `INBOX` changes up to `max_wait`, reusing `idle_session`
+    /// across keepalive cycles so the connection does not perform a fresh TCP+TLS+LOGIN
+    /// every 4 minutes. Returns `Ok(true)` if the server pushed a mailbox update,
+    /// `Ok(false)` on normal timeout.
+    pub async fn wait_for_inbox_update_persistent(
+        &self,
+        idle_session: &mut ImapIdleSession,
+        max_wait: std::time::Duration,
+    ) -> Result<bool> {
+        let session = match idle_session.0.take() {
+            Some(s) => s,
+            None => {
+                let mut s = self.connect().await?;
+                s.select("INBOX")
+                    .await
+                    .context("IMAP IDLE failed to select INBOX")?;
+                s
+            }
+        };
         let mut idle = session.idle();
         idle.init().await.context("IMAP IDLE init failed")?;
         let (wait_fut, _interrupt) = idle.wait_with_timeout(max_wait);
         let outcome = wait_fut.await.context("IMAP IDLE wait failed")?;
-        let mut session = idle.done().await.context("IMAP IDLE DONE failed")?;
-        let _ = session.logout().await;
+        let session = idle.done().await.context("IMAP IDLE DONE failed")?;
+        idle_session.0 = Some(session);
         Ok(matches!(
             outcome,
             async_imap::extensions::idle::IdleResponse::NewData(_)
         ))
+    }
+
+    async fn list_folders_on_session(&self, session: &mut ImapSession) -> Result<Vec<RemoteFolder>> {
+        let has_gmail_ext = session
+            .capabilities()
+            .await
+            .map(|caps| caps.has_str("X-GM-EXT-1"))
+            .unwrap_or(false);
+        let names_stream = session.list(Some(""), Some("*")).await?;
+        let names: Vec<_> = names_stream.try_collect().await?;
+
+        let mut out = Vec::new();
+        let mut detected_all_mail = HashSet::new();
+        let mut has_outbox = false;
+        for name in names {
+            let raw_name = name.name().to_string();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let attrs = name.attributes();
+            let is_noselect = attrs
+                .iter()
+                .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect));
+            if is_noselect || is_virtual_duplicate_imap_folder(&raw_name, attrs) {
+                continue;
+            }
+            if is_all_mail_attr_or_name(&raw_name, attrs) {
+                detected_all_mail.insert(raw_name.clone());
+            }
+            let (role, sort_order) = classify_imap_folder(&raw_name, attrs);
+            if role == "outbox" {
+                has_outbox = true;
+            }
+            let display_name = raw_name
+                .rsplit(['/', '.'])
+                .next()
+                .unwrap_or(&raw_name)
+                .to_string();
+            out.push(RemoteFolder {
+                remote_id: raw_name,
+                name: display_name,
+                role: role.to_string(),
+                sort_order,
+            });
+        }
+        if has_gmail_ext && !detected_all_mail.is_empty() && !has_outbox {
+            out.push(RemoteFolder {
+                remote_id: GMAIL_IMAP_SCHEDULED_FOLDER_ID.to_string(),
+                name: "Outbox".to_string(),
+                role: "outbox".to_string(),
+                sort_order: 4,
+            });
+        }
+        if let Ok(mut guard) = self.all_mail_folders.write() {
+            *guard = detected_all_mail;
+        }
+        Ok(out)
+    }
+
+    async fn folder_sync_token_on_session(
+        &self,
+        session: &mut ImapSession,
+        remote_folder_id: &str,
+    ) -> Result<Option<String>> {
+        let is_gmail_scheduled = remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID;
+        let target_mailbox = if is_gmail_scheduled {
+            self.resolve_all_mail_folder(session).await?
+        } else {
+            remote_folder_id.to_string()
+        };
+        let mailbox = session
+            .examine(&target_mailbox)
+            .await
+            .with_context(|| format!("IMAP EXAMINE '{target_mailbox}' failed"))?;
+
+        // Only return a skip token when the server provides CONDSTORE HIGHESTMODSEQ,
+        // which guarantees flag changes (\Seen, \Flagged) also advance the token.
+        let Some(modseq) = mailbox.highest_modseq else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "v:{:?}|n:{:?}|e:{}|m:{}",
+            mailbox.uid_validity, mailbox.uid_next, mailbox.exists, modseq
+        )))
+    }
+
+    async fn list_messages_on_session(
+        &self,
+        session: &mut ImapSession,
+        remote_folder_id: &str,
+        start: usize,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let is_gmail_scheduled = remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID;
+        let target_mailbox = if is_gmail_scheduled {
+            self.resolve_all_mail_folder(session).await?
+        } else {
+            remote_folder_id.to_string()
+        };
+
+        let mailbox = session
+            .examine(&target_mailbox)
+            .await
+            .with_context(|| format!("IMAP EXAMINE '{target_mailbox}' failed"))?;
+
+        let total = mailbox.exists as usize;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+
+        // `start` is 1-indexed from newest message
+        let offset = start.saturating_sub(1);
+
+        // Gmail's `[Gmail]/All Mail` (`\All`) mirrors every message in INBOX, Sent, Drafts,
+        // Scheduled, etc. When the server supports `X-GM-EXT-1`, filter Archive to truly
+        // archived messages (`-in:scheduled`, etc.) and query Scheduled (`in:scheduled`) for
+        // the virtual Outbox folder.
+        let has_gmail_ext = (is_gmail_scheduled || self.is_all_mail_folder(&target_mailbox))
+            && session
+                .capabilities()
+                .await
+                .map(|caps| caps.has_str("X-GM-EXT-1"))
+                .unwrap_or(false);
+
+        if is_gmail_scheduled && !has_gmail_ext {
+            return Ok(Vec::new());
+        }
+
+        let gmail_search_query = if is_gmail_scheduled {
+            Some(GMAIL_IMAP_SCHEDULED_SEARCH)
+        } else if has_gmail_ext {
+            Some(GMAIL_IMAP_ARCHIVE_SEARCH)
+        } else {
+            None
+        };
+
+        let fetches = if let Some(search_query) = gmail_search_query {
+            let mut uids: Vec<u32> = session
+                .uid_search(search_query)
+                .await
+                .with_context(|| {
+                    format!("IMAP Gmail UID SEARCH ({search_query}) failed for '{target_mailbox}'")
+                })?
+                .into_iter()
+                .collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            let page_uids: Vec<u32> = uids.into_iter().skip(offset).take(limit).collect();
+            if page_uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let uid_seq = page_uids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches_stream = session
+                .uid_fetch(&uid_seq, "(UID FLAGS INTERNALDATE ENVELOPE)")
+                .await?;
+            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
+            fetches.sort_by(|a, b| b.uid.cmp(&a.uid));
+            fetches
+        } else {
+            if offset >= total {
+                return Ok(Vec::new());
+            }
+            let seq_end = total - offset;
+            let seq_start = seq_end.saturating_sub(limit).saturating_add(1).max(1);
+            let range = format!("{seq_start}:{seq_end}");
+
+            let fetches_stream = session
+                .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE)")
+                .await?;
+            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
+
+            // Newest first
+            fetches.reverse();
+            fetches
+        };
+
+        let mut out = Vec::with_capacity(fetches.len());
+        for fetch in fetches {
+            let Some(uid) = fetch.uid else {
+                continue;
+            };
+            let mut seen = false;
+            let mut starred = false;
+            let mut deleted = false;
+            for flag in fetch.flags() {
+                match flag {
+                    async_imap::types::Flag::Seen => seen = true,
+                    async_imap::types::Flag::Flagged => starred = true,
+                    async_imap::types::Flag::Deleted => deleted = true,
+                    _ => {}
+                }
+            }
+            if deleted {
+                continue;
+            }
+
+            let received_at = fetch
+                .internal_date()
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+
+            let (subject, from_name, from_email, to_addrs, cc_addrs, thread_id) =
+                if let Some(env) = fetch.envelope() {
+                    let subj = env
+                        .subject
+                        .as_deref()
+                        .map(|b| decode_rfc2047_header(&String::from_utf8_lossy(b)))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "(No subject)".to_string());
+                    let (fnm, fem) = env
+                        .from
+                        .as_ref()
+                        .and_then(|v| v.first())
+                        .map(decode_imap_addr)
+                        .unwrap_or_default();
+                    let display_from = if fnm.is_empty() {
+                        fem.split('@').next().unwrap_or(&fem).to_string()
+                    } else {
+                        fnm
+                    };
+                    let to = format_addr_list(env.to.as_ref());
+                    let cc = format_addr_list(env.cc.as_ref());
+                    let norm_subj = normalize_thread_subject(&subj);
+                    let tid = if !norm_subj.is_empty() && norm_subj != "(no subject)" {
+                        format!("subj:{norm_subj}")
+                    } else {
+                        encode_imap_remote_id(&target_mailbox, uid)
+                    };
+                    (subj, display_from, fem, to, cc, tid)
+                } else {
+                    (
+                        "(No subject)".to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        encode_imap_remote_id(&target_mailbox, uid),
+                    )
+                };
+
+            out.push(RemoteMessageSummary {
+                remote_id: encode_imap_remote_id(&target_mailbox, uid),
+                remote_folder_id: target_mailbox.clone(),
+                thread_id,
+                subject,
+                from_name,
+                from_email,
+                to_addrs,
+                cc_addrs,
+                received_at,
+                unread: !seen,
+                starred,
+                has_attachments: false,
+                snippet: String::new(),
+            });
+        }
+
+        Ok(out)
     }
 }
 
@@ -533,62 +856,42 @@ pub fn normalize_thread_subject(subject: &str) -> String {
 #[async_trait]
 impl MailProvider for ImapProvider {
     async fn list_folders(&self) -> Result<Vec<RemoteFolder>> {
-        let mut session = self.connect().await?;
-        let has_gmail_ext = session
-            .capabilities()
-            .await
-            .map(|caps| caps.has_str("X-GM-EXT-1"))
-            .unwrap_or(false);
-        let names_stream = session.list(Some(""), Some("*")).await?;
-        let names: Vec<_> = names_stream.try_collect().await?;
-        let _ = session.logout().await;
+        let (mut session, reused) = self.acquire_session().await?;
+        match self.list_folders_on_session(&mut session).await {
+            Ok(out) => {
+                self.release_session(session).await;
+                Ok(out)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect().await?;
+                let out = self.list_folders_on_session(&mut fresh).await?;
+                self.release_session(fresh).await;
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
+    }
 
-        let mut out = Vec::new();
-        let mut detected_all_mail = HashSet::new();
-        let mut has_outbox = false;
-        for name in names {
-            let raw_name = name.name().to_string();
-            if raw_name.is_empty() {
-                continue;
+    async fn folder_sync_token(&self, remote_folder_id: &str) -> Result<Option<String>> {
+        let (mut session, reused) = self.acquire_session().await?;
+        match self
+            .folder_sync_token_on_session(&mut session, remote_folder_id)
+            .await
+        {
+            Ok(token) => {
+                self.release_session(session).await;
+                Ok(token)
             }
-            let attrs = name.attributes();
-            let is_noselect = attrs
-                .iter()
-                .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect));
-            if is_noselect || is_virtual_duplicate_imap_folder(&raw_name, attrs) {
-                continue;
+            Err(_) if reused => {
+                let mut fresh = self.connect().await?;
+                let token = self
+                    .folder_sync_token_on_session(&mut fresh, remote_folder_id)
+                    .await?;
+                self.release_session(fresh).await;
+                Ok(token)
             }
-            if is_all_mail_attr_or_name(&raw_name, attrs) {
-                detected_all_mail.insert(raw_name.clone());
-            }
-            let (role, sort_order) = classify_imap_folder(&raw_name, attrs);
-            if role == "outbox" {
-                has_outbox = true;
-            }
-            let display_name = raw_name
-                .rsplit(['/', '.'])
-                .next()
-                .unwrap_or(&raw_name)
-                .to_string();
-            out.push(RemoteFolder {
-                remote_id: raw_name,
-                name: display_name,
-                role: role.to_string(),
-                sort_order,
-            });
+            Err(err) => Err(err),
         }
-        if has_gmail_ext && !detected_all_mail.is_empty() && !has_outbox {
-            out.push(RemoteFolder {
-                remote_id: GMAIL_IMAP_SCHEDULED_FOLDER_ID.to_string(),
-                name: "Outbox".to_string(),
-                role: "outbox".to_string(),
-                sort_order: 4,
-            });
-        }
-        if let Ok(mut guard) = self.all_mail_folders.write() {
-            *guard = detected_all_mail;
-        }
-        Ok(out)
     }
 
     async fn create_folder(&self, name: &str) -> Result<RemoteFolder> {
@@ -639,182 +942,25 @@ impl MailProvider for ImapProvider {
         if limit == 0 {
             return Ok(Vec::new());
         }
-
-        let mut session = self.connect().await?;
-        let is_gmail_scheduled = remote_folder_id == GMAIL_IMAP_SCHEDULED_FOLDER_ID;
-        let target_mailbox = if is_gmail_scheduled {
-            self.resolve_all_mail_folder(&mut session).await?
-        } else {
-            remote_folder_id.to_string()
-        };
-
-        let mailbox = session
-            .select(&target_mailbox)
+        let (mut session, reused) = self.acquire_session().await?;
+        match self
+            .list_messages_on_session(&mut session, remote_folder_id, start, limit)
             .await
-            .with_context(|| format!("IMAP SELECT '{target_mailbox}' failed"))?;
-
-        let total = mailbox.exists as usize;
-        if total == 0 {
-            let _ = session.logout().await;
-            return Ok(Vec::new());
+        {
+            Ok(out) => {
+                self.release_session(session).await;
+                Ok(out)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect().await?;
+                let out = self
+                    .list_messages_on_session(&mut fresh, remote_folder_id, start, limit)
+                    .await?;
+                self.release_session(fresh).await;
+                Ok(out)
+            }
+            Err(err) => Err(err),
         }
-
-        // `start` is 1-indexed from newest message
-        let offset = start.saturating_sub(1);
-
-        // Gmail's `[Gmail]/All Mail` (`\All`) mirrors every message in INBOX, Sent, Drafts,
-        // Scheduled, etc. When the server supports `X-GM-EXT-1`, filter Archive to truly
-        // archived messages (`-in:scheduled`, etc.) and query Scheduled (`in:scheduled`) for
-        // the virtual Outbox folder.
-        let has_gmail_ext = (is_gmail_scheduled || self.is_all_mail_folder(&target_mailbox))
-            && session
-                .capabilities()
-                .await
-                .map(|caps| caps.has_str("X-GM-EXT-1"))
-                .unwrap_or(false);
-
-        if is_gmail_scheduled && !has_gmail_ext {
-            let _ = session.logout().await;
-            return Ok(Vec::new());
-        }
-
-        let gmail_search_query = if is_gmail_scheduled {
-            Some(GMAIL_IMAP_SCHEDULED_SEARCH)
-        } else if has_gmail_ext {
-            Some(GMAIL_IMAP_ARCHIVE_SEARCH)
-        } else {
-            None
-        };
-
-        let fetches = if let Some(search_query) = gmail_search_query {
-            let mut uids: Vec<u32> = session
-                .uid_search(search_query)
-                .await
-                .with_context(|| {
-                    format!("IMAP Gmail UID SEARCH ({search_query}) failed for '{target_mailbox}'")
-                })?
-                .into_iter()
-                .collect();
-            uids.sort_unstable_by(|a, b| b.cmp(a));
-            let page_uids: Vec<u32> = uids.into_iter().skip(offset).take(limit).collect();
-            if page_uids.is_empty() {
-                let _ = session.logout().await;
-                return Ok(Vec::new());
-            }
-            let uid_seq = page_uids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let fetches_stream = session
-                .uid_fetch(&uid_seq, "(UID FLAGS INTERNALDATE ENVELOPE)")
-                .await?;
-            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
-            let _ = session.logout().await;
-            fetches.sort_by(|a, b| b.uid.cmp(&a.uid));
-            fetches
-        } else {
-            if offset >= total {
-                let _ = session.logout().await;
-                return Ok(Vec::new());
-            }
-            let seq_end = total - offset;
-            let seq_start = seq_end.saturating_sub(limit).saturating_add(1).max(1);
-            let range = format!("{seq_start}:{seq_end}");
-
-            let fetches_stream = session
-                .fetch(&range, "(UID FLAGS INTERNALDATE ENVELOPE)")
-                .await?;
-            let mut fetches: Vec<_> = fetches_stream.try_collect().await?;
-            let _ = session.logout().await;
-
-            // Newest first
-            fetches.reverse();
-            fetches
-        };
-
-        let mut out = Vec::with_capacity(fetches.len());
-        for fetch in fetches {
-            let Some(uid) = fetch.uid else {
-                continue;
-            };
-            let mut seen = false;
-            let mut starred = false;
-            let mut deleted = false;
-            for flag in fetch.flags() {
-                match flag {
-                    async_imap::types::Flag::Seen => seen = true,
-                    async_imap::types::Flag::Flagged => starred = true,
-                    async_imap::types::Flag::Deleted => deleted = true,
-                    _ => {}
-                }
-            }
-            if deleted {
-                continue;
-            }
-
-            let received_at = fetch
-                .internal_date()
-                .map(|dt| dt.timestamp())
-                .unwrap_or(0);
-
-            let (subject, from_name, from_email, to_addrs, cc_addrs, thread_id) =
-                if let Some(env) = fetch.envelope() {
-                    let subj = env
-                        .subject
-                        .as_deref()
-                        .map(|b| decode_rfc2047_header(&String::from_utf8_lossy(b)))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "(No subject)".to_string());
-                    let (fnm, fem) = env
-                        .from
-                        .as_ref()
-                        .and_then(|v| v.first())
-                        .map(decode_imap_addr)
-                        .unwrap_or_default();
-                    let display_from = if fnm.is_empty() {
-                        fem.split('@').next().unwrap_or(&fem).to_string()
-                    } else {
-                        fnm
-                    };
-                    let to = format_addr_list(env.to.as_ref());
-                    let cc = format_addr_list(env.cc.as_ref());
-                    let norm_subj = normalize_thread_subject(&subj);
-                    let tid = if !norm_subj.is_empty() && norm_subj != "(no subject)" {
-                        format!("subj:{norm_subj}")
-                    } else {
-                        encode_imap_remote_id(&target_mailbox, uid)
-                    };
-                    (subj, display_from, fem, to, cc, tid)
-                } else {
-                    (
-                        "(No subject)".to_string(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        encode_imap_remote_id(&target_mailbox, uid),
-                    )
-                };
-
-            out.push(RemoteMessageSummary {
-                remote_id: encode_imap_remote_id(&target_mailbox, uid),
-                remote_folder_id: target_mailbox.clone(),
-                thread_id,
-                subject,
-                from_name,
-                from_email,
-                to_addrs,
-                cc_addrs,
-                received_at,
-                unread: !seen,
-                starred,
-                has_attachments: false,
-                snippet: String::new(),
-            });
-        }
-
-        Ok(out)
     }
 
     async fn fetch_message_body(

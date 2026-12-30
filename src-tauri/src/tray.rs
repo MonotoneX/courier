@@ -208,7 +208,7 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> Result<()> {
                 let app_clone = app.clone();
                 let st = state_for_menu.clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::sync::sync_all_accounts(app_clone, st).await;
+                    crate::sync::sync_all_accounts_forced(app_clone, st).await;
                 });
             }
             "mute" => {

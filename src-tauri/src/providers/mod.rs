@@ -93,6 +93,12 @@ pub trait MailProvider: Send + Sync {
         limit: usize,
     ) -> Result<Vec<RemoteMessageSummary>>;
 
+    /// Optional lightweight folder fingerprint (e.g. IMAP `UIDVALIDITY`/`UIDNEXT`/`EXISTS`/`HIGHESTMODSEQ`).
+    /// When `Ok(Some(token))` matches the persisted token for a folder, sync can skip `list_messages`.
+    async fn folder_sync_token(&self, _remote_folder_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     async fn fetch_message_body(
         &self,
         local_message_id: &str,

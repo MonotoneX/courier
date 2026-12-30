@@ -40,7 +40,9 @@ use crate::secrets::{
     provider_client_id_key, provider_client_secret_key, set_secret,
 };
 use crate::settings::{AppPaths, save_settings};
-use crate::sync::{build_provider, sync_account, sync_all_accounts};
+use crate::sync::{
+    build_provider, sync_account, sync_all_accounts_forced,
+};
 use crate::tray::{update_tray_mute_label, update_tray_unread};
 
 async fn run_blocking<T, F>(f: F) -> AppResult<T>
@@ -79,6 +81,13 @@ impl Drop for RemoteMutationGuard {
     }
 }
 
+#[derive(Default)]
+struct AccountSyncCadence {
+    last_folder_list_at: Option<Instant>,
+    last_cold_folders_at: Option<Instant>,
+    last_contacts_at: Option<Instant>,
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub paths: AppPaths,
@@ -87,6 +96,8 @@ pub struct AppState {
     pub pending_actions: PendingActionManager,
     providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
     syncing_accounts: Mutex<HashSet<String>>,
+    active_idle_accounts: Mutex<HashSet<String>>,
+    sync_cadence: Mutex<HashMap<String, AccountSyncCadence>>,
     remote_mutations: Mutex<HashMap<(String, String), MutationEntry>>,
     pending_open_thread: Mutex<Option<ThreadRef>>,
     pending_compose: AtomicBool,
@@ -111,6 +122,8 @@ impl AppState {
             pending_actions: PendingActionManager::new(),
             providers: Mutex::new(HashMap::new()),
             syncing_accounts: Mutex::new(HashSet::new()),
+            active_idle_accounts: Mutex::new(HashSet::new()),
+            sync_cadence: Mutex::new(HashMap::new()),
             remote_mutations: Mutex::new(HashMap::new()),
             pending_open_thread: Mutex::new(None),
             pending_compose: AtomicBool::new(false),
@@ -118,6 +131,64 @@ impl AppState {
             exiting: AtomicBool::new(false),
             window_focused: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_imap_idle_active(&self, account_id: &str, active: bool) {
+        let mut set = self.active_idle_accounts.lock().unwrap();
+        if active {
+            set.insert(account_id.to_string());
+        } else {
+            set.remove(account_id);
+        }
+    }
+
+    pub fn is_imap_idle_active(&self, account_id: &str) -> bool {
+        self.active_idle_accounts.lock().unwrap().contains(account_id)
+    }
+
+    pub fn should_sync_folder_list(&self, account_id: &str, min_interval: Duration) -> bool {
+        let map = self.sync_cadence.lock().unwrap();
+        match map.get(account_id).and_then(|c| c.last_folder_list_at) {
+            Some(ts) => ts.elapsed() >= min_interval,
+            None => true,
+        }
+    }
+
+    pub fn mark_folder_list_synced(&self, account_id: &str) {
+        let mut map = self.sync_cadence.lock().unwrap();
+        map.entry(account_id.to_string())
+            .or_default()
+            .last_folder_list_at = Some(Instant::now());
+    }
+
+    pub fn should_sync_cold_folders(&self, account_id: &str, min_interval: Duration) -> bool {
+        let map = self.sync_cadence.lock().unwrap();
+        match map.get(account_id).and_then(|c| c.last_cold_folders_at) {
+            Some(ts) => ts.elapsed() >= min_interval,
+            None => true,
+        }
+    }
+
+    pub fn mark_cold_folders_synced(&self, account_id: &str) {
+        let mut map = self.sync_cadence.lock().unwrap();
+        map.entry(account_id.to_string())
+            .or_default()
+            .last_cold_folders_at = Some(Instant::now());
+    }
+
+    pub fn should_sync_contacts(&self, account_id: &str, min_interval: Duration) -> bool {
+        let map = self.sync_cadence.lock().unwrap();
+        match map.get(account_id).and_then(|c| c.last_contacts_at) {
+            Some(ts) => ts.elapsed() >= min_interval,
+            None => true,
+        }
+    }
+
+    pub fn mark_contacts_synced(&self, account_id: &str) {
+        let mut map = self.sync_cadence.lock().unwrap();
+        map.entry(account_id.to_string())
+            .or_default()
+            .last_contacts_at = Some(Instant::now());
     }
 
     /// Marks the given `(account_id, remote_message_id)` pairs as having an in-flight
@@ -929,7 +1000,7 @@ pub async fn trigger_sync(
             let _ = app.emit("mail:synced", ());
         }
     } else {
-        sync_all_accounts(app, st).await;
+        sync_all_accounts_forced(app, st).await;
     }
     Ok(())
 }

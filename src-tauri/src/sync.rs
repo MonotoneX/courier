@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::commands::AppState;
@@ -18,7 +19,7 @@ use crate::notifications::{
 use crate::providers::{MailProvider, RemoteMessageSummary};
 use crate::providers::ews::EwsProvider;
 use crate::providers::google::GoogleProvider;
-use crate::providers::imap::ImapProvider;
+use crate::providers::imap::{ImapIdleSession, ImapProvider};
 use crate::providers::microsoft::MicrosoftProvider;
 use crate::providers::zoho::ZohoProvider;
 use crate::secrets::{
@@ -159,9 +160,69 @@ impl Drop for AccountSyncGuard {
     }
 }
 
+/// Maximum number of accounts synced concurrently during full or quick sync passes.
+const SYNC_CONCURRENCY: usize = 5;
+/// Cold folders (Sent, Archive, Trash, Spam, custom) are refreshed at most every 5 minutes
+/// during background syncs (manual Sync Now and initial sync always refresh all folders).
+const COLD_FOLDERS_INTERVAL: Duration = Duration::from_secs(300);
+/// Remote folder list and remote contacts are refreshed at most every 15 minutes during
+/// background syncs (manual Sync Now and initial sync always refresh them).
+const FOLDER_LIST_INTERVAL: Duration = Duration::from_secs(900);
+const CONTACTS_SYNC_INTERVAL: Duration = Duration::from_secs(900);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncAccountOptions {
+    /// Bypass tiered cadence & change-detection tokens (used for manual "Sync Now").
+    pub force_full: bool,
+    /// Only sync the Inbox folder (used for IMAP IDLE pushes and when closed to tray).
+    pub inbox_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AccountSyncReport {
+    pub new_messages: usize,
+    pub changed_messages: usize,
+    pub pruned_messages: usize,
+    pub folders_changed: bool,
+}
+
+impl AccountSyncReport {
+    pub fn any_change(&self) -> bool {
+        self.new_messages > 0
+            || self.changed_messages > 0
+            || self.pruned_messages > 0
+            || self.folders_changed
+    }
+}
+
+fn is_hot_folder_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("inbox")
+        || role.eq_ignore_ascii_case("drafts")
+        || role.eq_ignore_ascii_case("outbox")
+}
+
 pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Account) -> Result<usize> {
+    let report = sync_account_with_options(
+        app,
+        state,
+        account,
+        SyncAccountOptions {
+            force_full: true,
+            inbox_only: false,
+        },
+    )
+    .await?;
+    Ok(report.new_messages)
+}
+
+pub async fn sync_account_with_options(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    account: &Account,
+    opts: SyncAccountOptions,
+) -> Result<AccountSyncReport> {
     if !state.try_begin_account_sync(&account.id) {
-        return Ok(0);
+        return Ok(AccountSyncReport::default());
     }
     let _guard = AccountSyncGuard {
         state: state.clone(),
@@ -169,42 +230,63 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     };
     let provider = state.provider_for(account)?;
     let is_initial_sync = account.last_synced_at.is_none();
+    let mut report = AccountSyncReport::default();
 
-    let remote_folders = provider.list_folders().await?;
-    let mut folder_map: Vec<(String, String, String)> = Vec::new();
-    let mut valid_folder_remote_ids: HashSet<String> = HashSet::new();
-    for rf in remote_folders {
-        valid_folder_remote_ids.insert(rf.remote_id.clone());
-        let local_id = state.db.upsert_folder(&UpsertFolder {
-            account_id: account.id.clone(),
-            remote_id: rf.remote_id.clone(),
-            name: rf.name,
-            role: rf.role.clone(),
-            sort_order: rf.sort_order,
-        })?;
-        folder_map.push((local_id, rf.remote_id, rf.role));
-    }
-    if !valid_folder_remote_ids.is_empty() {
-        match state
-            .db
-            .prune_missing_folders(&account.id, &valid_folder_remote_ids)
-        {
-            Ok(pruned) if pruned > 0 => {
-                info!(
-                    "Pruned {} deleted remote folders for {}",
-                    pruned, account.email
-                );
-                let _ = app.emit("mail:synced", ());
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(
-                    "Failed to prune deleted remote folders for {}: {err}",
-                    account.email
-                );
+    let existing_folders = state.db.list_folders(Some(&account.id))?;
+    let need_folder_list = is_initial_sync
+        || existing_folders.is_empty()
+        || opts.force_full
+        || (!opts.inbox_only && state.should_sync_folder_list(&account.id, FOLDER_LIST_INTERVAL));
+
+    let folder_map: Vec<(String, String, String)> = if need_folder_list {
+        let remote_folders = provider.list_folders().await?;
+        let mut map: Vec<(String, String, String)> = Vec::new();
+        let mut valid_folder_remote_ids: HashSet<String> = HashSet::new();
+        for rf in remote_folders {
+            valid_folder_remote_ids.insert(rf.remote_id.clone());
+            let local_id = state.db.upsert_folder(&UpsertFolder {
+                account_id: account.id.clone(),
+                remote_id: rf.remote_id.clone(),
+                name: rf.name,
+                role: rf.role.clone(),
+                sort_order: rf.sort_order,
+            })?;
+            map.push((local_id, rf.remote_id, rf.role));
+        }
+        if !valid_folder_remote_ids.is_empty() {
+            match state
+                .db
+                .prune_missing_folders(&account.id, &valid_folder_remote_ids)
+            {
+                Ok(pruned) if pruned > 0 => {
+                    info!(
+                        "Pruned {} deleted remote folders for {}",
+                        pruned, account.email
+                    );
+                    report.folders_changed = true;
+                    let _ = app.emit("mail:synced", ());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        "Failed to prune deleted remote folders for {}: {err}",
+                        account.email
+                    );
+                }
             }
         }
-    }
+        state.mark_folder_list_synced(&account.id);
+        map
+    } else {
+        existing_folders
+            .into_iter()
+            .map(|f| (f.id, f.remote_id, f.role))
+            .collect()
+    };
+
+    let sync_cold_folders = is_initial_sync
+        || opts.force_full
+        || (!opts.inbox_only && state.should_sync_cold_folders(&account.id, COLD_FOLDERS_INTERVAL));
 
     let cutoff_ts = if account.sync_window_days > 0 {
         Utc::now().timestamp() - account.sync_window_days * 86_400
@@ -215,10 +297,40 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
     let notifications_allowed =
         account.notifications_enabled && !state.settings.lock().unwrap().notifications_muted;
 
-    let mut total_new_for_account: usize = 0;
     let mut pending_notifications: Vec<MailNotificationPayload> = Vec::new();
+    let mut synced_any_cold_folder = false;
 
     for (local_folder_id, remote_folder_id, role) in folder_map {
+        if opts.inbox_only && !role.eq_ignore_ascii_case("inbox") {
+            continue;
+        }
+        let is_hot = is_hot_folder_role(&role);
+        if !is_hot && !sync_cold_folders {
+            continue;
+        }
+        if !is_hot {
+            synced_any_cold_folder = true;
+        }
+
+        // Fast-path change detection (e.g. IMAP EXAMINE UIDVALIDITY/UIDNEXT/EXISTS/HIGHESTMODSEQ).
+        // When the server confirms zero additions, expunges, or flag changes, skip fetching envelopes.
+        let mut next_sync_token: Option<String> = None;
+        if !is_initial_sync && !opts.force_full {
+            if let Ok(Some(token)) = provider.folder_sync_token(&remote_folder_id).await {
+                if let Ok(Some(prev_token)) = state
+                    .db
+                    .get_folder_sync_token(&account.id, &remote_folder_id)
+                {
+                    if prev_token == token {
+                        continue;
+                    }
+                }
+                next_sync_token = Some(token);
+            }
+        } else if let Ok(Some(token)) = provider.folder_sync_token(&remote_folder_id).await {
+            next_sync_token = Some(token);
+        }
+
         // On initial sync, backfill up to 300 inbox / 100 other messages within sync window.
         // On incremental background polls, only inspect the newest 50 messages per folder
         // and stop paginating as soon as a page has no new messages.
@@ -231,6 +343,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         let mut start: usize = 1;
         let mut fetched: usize = 0;
         let mut new_in_folder: usize = 0;
+        let mut changed_in_folder: usize = 0;
         let is_full_reconcile_folder =
             role.eq_ignore_ascii_case("drafts") || role.eq_ignore_ascii_case("outbox");
         let mut seen_remote_ids: HashSet<String> = HashSet::new();
@@ -297,7 +410,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                 {
                     continue;
                 }
-                let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
+                let outcome = state.db.upsert_message_checked(&UpsertMessage {
                     account_id: account.id.clone(),
                     folder_id: local_folder_id.clone(),
                     remote_id: msg.remote_id.clone(),
@@ -317,43 +430,48 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                     body_text: None,
                 })?;
 
-                if is_new {
+                if outcome.changed {
+                    changed_in_folder += 1;
+                    report.changed_messages += 1;
+                }
+
+                if outcome.is_new {
                     new_in_batch += 1;
                     new_in_folder += 1;
-                    total_new_for_account += 1;
+                    report.new_messages += 1;
                     if role == "inbox" && !is_initial_sync {
                         apply_mail_rules(state, account, &provider, &msg).await;
                     }
-                }
 
-                // Auto-populate contact book from sender addresses
-                if !msg.from_email.is_empty() && msg.from_email.contains('@') {
-                    let _ = state.db.upsert_contact(
-                        &ContactInput {
-                            id: None,
-                            account_id: Some(account.id.clone()),
-                            name: msg.from_name.clone(),
-                            email: msg.from_email.clone(),
-                            phone: String::new(),
-                            company: String::new(),
-                            notes: String::new(),
-                        },
-                        "auto",
-                        None,
-                    );
+                    // Auto-populate contact book only for newly discovered messages
+                    if !msg.from_email.is_empty() && msg.from_email.contains('@') {
+                        let _ = state.db.upsert_contact(
+                            &ContactInput {
+                                id: None,
+                                account_id: Some(account.id.clone()),
+                                name: msg.from_name.clone(),
+                                email: msg.from_email.clone(),
+                                phone: String::new(),
+                                company: String::new(),
+                                notes: String::new(),
+                            },
+                            "auto",
+                            None,
+                        );
+                    }
                 }
 
                 // Queue actionable notification for newly arrived unread inbox mail (not on first sync
                 // and not when the main Courier window is already open and focused).
-                if is_new
+                if outcome.is_new
                     && !is_initial_sync
                     && msg.unread
                     && role == "inbox"
                     && notifications_allowed
                     && !is_main_window_focused(app, state)
-                    && !state.db.is_message_notified(&local_msg_id).unwrap_or(false)
+                    && !state.db.is_message_notified(&outcome.id).unwrap_or(false)
                 {
-                    let _ = state.db.mark_message_notified(&local_msg_id);
+                    let _ = state.db.mark_message_notified(&outcome.id);
                     pending_notifications.push(MailNotificationPayload {
                         account_id: account.id.clone(),
                         thread_id: msg.thread_id.clone(),
@@ -406,6 +524,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             ) {
                 Ok(pruned) => {
                     pruned_in_folder = pruned;
+                    report.pruned_messages += pruned;
                     if pruned > 0 {
                         info!(
                             "Pruned {} stale remote message(s) in {} ({}) for {}",
@@ -422,7 +541,27 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             }
         }
 
-        if new_in_folder > 0 || pruned_in_folder > 0 {
+        // Persist the folder's change-detection token once the folder fetch succeeded
+        // (and no protected in-flight mutations overlapped this folder pass).
+        if fetch_ok {
+            if let Some(token) = next_sync_token {
+                let has_protected = !state
+                    .protected_remote_ids(&account.id, folder_fetch_started_at)
+                    .is_empty()
+                    || !state
+                        .db
+                        .pending_move_or_delete_remote_ids(&account.id)
+                        .unwrap_or_default()
+                        .is_empty();
+                if !has_protected {
+                    let _ = state
+                        .db
+                        .set_folder_sync_token(&account.id, &remote_folder_id, &token);
+                }
+            }
+        }
+
+        if new_in_folder > 0 || changed_in_folder > 0 || pruned_in_folder > 0 {
             if new_in_folder > 0 {
                 info!(
                     "Synced {} new messages for {} (folder {})",
@@ -433,6 +572,10 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             update_tray_unread(app, unread_total);
             let _ = app.emit("mail:synced", ());
         }
+    }
+
+    if synced_any_cold_folder {
+        state.mark_cold_folders_synced(&account.id);
     }
 
     if pending_notifications.len() > 3 {
@@ -448,15 +591,21 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         }
     }
 
-    // Best-effort remote contacts sync
-    if let Ok(remote_contacts) = provider.list_contacts().await {
-        for rc in remote_contacts {
-            let mut input = rc.input;
-            input.account_id = Some(account.id.clone());
-            let _ = state
-                .db
-                .upsert_contact(&input, account.provider.as_str(), Some(&rc.remote_id));
+    // Best-effort remote contacts sync (tiered: initial sync, manual sync, or every 15 min)
+    let need_contacts = is_initial_sync
+        || opts.force_full
+        || (!opts.inbox_only && state.should_sync_contacts(&account.id, CONTACTS_SYNC_INTERVAL));
+    if need_contacts {
+        if let Ok(remote_contacts) = provider.list_contacts().await {
+            for rc in remote_contacts {
+                let mut input = rc.input;
+                input.account_id = Some(account.id.clone());
+                let _ = state
+                    .db
+                    .upsert_contact(&input, account.provider.as_str(), Some(&rc.remote_id));
+            }
         }
+        state.mark_contacts_synced(&account.id);
     }
 
     state
@@ -464,13 +613,19 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         .set_account_last_synced(&account.id, Utc::now().timestamp())?;
 
     // Background-prefetch the 25 most recent uncached Inbox/Sent message bodies
-    // so clicking recent threads opens instantaneously from SQLite (when enabled).
+    // so clicking recent threads opens instantaneously from SQLite (when enabled
+    // and either new mail arrived, initial/manual sync ran, or the main window is open).
     let prefetch_enabled = state
         .settings
         .lock()
         .map(|s| s.prefetch_emails)
         .unwrap_or(true);
-    if prefetch_enabled {
+    let should_prefetch = prefetch_enabled
+        && (is_initial_sync
+            || opts.force_full
+            || report.new_messages > 0
+            || app.get_webview_window("main").is_some());
+    if should_prefetch {
         if let Ok(uncached) = state.db.list_uncached_inbox_messages(&account.id, 25) {
             if !uncached.is_empty() {
                 let db_clone = state.db.clone();
@@ -524,7 +679,7 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         }
     }
 
-    Ok(total_new_for_account)
+    Ok(report)
 }
 
 /// Retries queued offline sends (`outbox_queue`) and failed remote mutations (`pending_remote_ops`).
@@ -614,6 +769,14 @@ pub async fn flush_offline_queues(app: &AppHandle, state: &Arc<AppState>) {
 }
 
 pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
+    sync_all_accounts_inner(app, state, false).await;
+}
+
+pub async fn sync_all_accounts_forced(app: AppHandle, state: Arc<AppState>) {
+    sync_all_accounts_inner(app, state, true).await;
+}
+
+async fn sync_all_accounts_inner(app: AppHandle, state: Arc<AppState>, force_full: bool) {
     {
         let mut status = state.sync_status.lock().unwrap();
         if status.syncing {
@@ -624,6 +787,7 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
         let _ = app.emit("sync:status", status.clone());
     }
 
+    let prev_unread_total = state.db.total_unread_inbox().unwrap_or(0);
     flush_offline_queues(&app, &state).await;
 
     let accounts = match state.db.list_accounts() {
@@ -634,14 +798,43 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
         }
     };
 
+    // When closed to tray (main WebView destroyed) during a background tick, only sync
+    // Inbox so notifications and unread badges stay fresh without scanning cold folders.
+    let tray_background_only = !force_full && app.get_webview_window("main").is_none();
+
+    let sem = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
+    for account in accounts {
+        let permit_sem = sem.clone();
+        let app_clone = app.clone();
+        let st_clone = state.clone();
+        let opts = SyncAccountOptions {
+            force_full,
+            inbox_only: tray_background_only && account.last_synced_at.is_some(),
+        };
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
+            let email = account.email.clone();
+            let res = sync_account_with_options(&app_clone, &st_clone, &account, opts).await;
+            (email, res)
+        });
+    }
+
     let mut last_error: Option<String> = None;
-    let mut total_new = 0usize;
-    for account in &accounts {
-        match sync_account(&app, &state, account).await {
-            Ok(added) => total_new += added,
+    let mut any_changed = false;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((_, Ok(report))) => {
+                if report.any_change() {
+                    any_changed = true;
+                }
+            }
+            Ok((email, Err(err))) => {
+                error!("Sync failed for {email}: {err}");
+                last_error = Some(format!("{email}: {err}"));
+            }
             Err(err) => {
-                error!("Sync failed for {}: {err}", account.email);
-                last_error = Some(format!("{}: {err}", account.email));
+                error!("Account sync task panicked: {err}");
             }
         }
     }
@@ -657,15 +850,14 @@ pub async fn sync_all_accounts(app: AppHandle, state: Arc<AppState>) {
     };
     *state.sync_status.lock().unwrap() = final_status.clone();
     let _ = app.emit("sync:status", final_status);
-    // Always notify open views after a sync pass so new messages, flag changes,
-    // folder moves, and unread counts refresh immediately.
-    let _ = total_new;
-    let _ = app.emit("mail:synced", ());
+    if any_changed || unread_total != prev_unread_total || force_full {
+        let _ = app.emit("mail:synced", ());
+    }
 }
 
 /// Lightweight Inbox-only check across all synced accounts (1 small request per account).
-/// Runs frequently between full multi-folder syncs so newly arrived mail appears within
-/// ~15 seconds without needing IMAP or full folder scans.
+/// Runs concurrently across accounts and skips IMAP accounts that already have an active
+/// `IDLE` push watcher connected.
 pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
     // Skip if a full sync is already running
     if state.sync_status.lock().unwrap().syncing {
@@ -679,124 +871,182 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
 
     let notifications_muted = state.settings.lock().unwrap().notifications_muted;
     let prev_unread_total = state.db.total_unread_inbox().unwrap_or(0);
-    let mut total_new = 0usize;
+    let sem = Arc::new(Semaphore::new(SYNC_CONCURRENCY));
+    let mut join_set = tokio::task::JoinSet::new();
 
-    for account in &accounts {
+    for account in accounts {
         // Wait for initial full sync to populate folders first
         if account.last_synced_at.is_none() {
             continue;
         }
-        if !state.try_begin_account_sync(&account.id) {
+        // Skip IMAP accounts whose IDLE push watcher is actively connected
+        if account.provider == ProviderKind::Imap && state.is_imap_idle_active(&account.id) {
             continue;
         }
-        let _account_guard = AccountSyncGuard {
-            state: state.clone(),
-            account_id: account.id.clone(),
-        };
-        let Ok(Some(inbox)) = state.db.find_folder_by_role(&account.id, "inbox") else {
-            continue;
-        };
-        let Ok(provider) = state.provider_for(account) else {
-            continue;
-        };
 
-        let fetch_started_at = Instant::now();
-        let messages = match provider.list_messages(&inbox.remote_id, 1, 20).await {
-            Ok(m) => m,
-            Err(err) => {
-                warn!("Quick inbox check failed for {}: {err}", account.email);
-                continue;
+        let permit_sem = sem.clone();
+        let app_clone = app.clone();
+        let st_clone = state.clone();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await;
+            if !st_clone.try_begin_account_sync(&account.id) {
+                return (0usize, false);
             }
-        };
-
-        let pending_ops = state
-            .db
-            .pending_move_or_delete_remote_ids(&account.id)
-            .unwrap_or_default();
-
-        let notifications_allowed = account.notifications_enabled && !notifications_muted;
-        let mut new_for_account = 0usize;
-        let mut pending_notifs: Vec<MailNotificationPayload> = Vec::new();
-
-        for msg in messages {
-            if state.is_remote_mutation_protected(&account.id, &msg.remote_id, fetch_started_at)
-                || pending_ops.contains(&msg.remote_id)
-            {
-                continue;
-            }
-            let Ok((local_msg_id, is_new)) = state.db.upsert_message(&UpsertMessage {
+            let _account_guard = AccountSyncGuard {
+                state: st_clone.clone(),
                 account_id: account.id.clone(),
-                folder_id: inbox.id.clone(),
-                remote_id: msg.remote_id.clone(),
-                remote_folder_id: msg.remote_folder_id.clone(),
-                thread_id: msg.thread_id.clone(),
-                subject: msg.subject.clone(),
-                from_name: msg.from_name.clone(),
-                from_email: msg.from_email.clone(),
-                to_addrs: msg.to_addrs.clone(),
-                cc_addrs: msg.cc_addrs.clone(),
-                received_at: msg.received_at,
-                unread: msg.unread,
-                starred: msg.starred,
-                has_attachments: msg.has_attachments,
-                snippet: msg.snippet.clone(),
-                body_html: None,
-                body_text: None,
-            }) else {
-                continue;
+            };
+            let Ok(Some(inbox)) = st_clone.db.find_folder_by_role(&account.id, "inbox") else {
+                return (0usize, false);
+            };
+            let Ok(provider) = st_clone.provider_for(&account) else {
+                return (0usize, false);
             };
 
-            if is_new {
-                new_for_account += 1;
-                total_new += 1;
-
-                if msg.unread
-                    && notifications_allowed
-                    && !is_main_window_focused(&app, &state)
-                    && !state.db.is_message_notified(&local_msg_id).unwrap_or(false)
+            // Fast-path change detection (e.g. IMAP CONDSTORE) when IDLE is down
+            let mut next_sync_token: Option<String> = None;
+            if let Ok(Some(token)) = provider.folder_sync_token(&inbox.remote_id).await {
+                if let Ok(Some(prev_token)) = st_clone
+                    .db
+                    .get_folder_sync_token(&account.id, &inbox.remote_id)
                 {
-                    let _ = state.db.mark_message_notified(&local_msg_id);
-                    pending_notifs.push(MailNotificationPayload {
-                        account_id: account.id.clone(),
-                        thread_id: msg.thread_id.clone(),
-                        sender: if msg.from_name.is_empty() {
-                            msg.from_email.clone()
-                        } else {
-                            msg.from_name.clone()
-                        },
-                        subject: msg.subject.clone(),
-                        snippet: msg.snippet.clone(),
-                    });
+                    if prev_token == token {
+                        return (0usize, false);
+                    }
+                }
+                next_sync_token = Some(token);
+            }
+
+            let fetch_started_at = Instant::now();
+            let messages = match provider.list_messages(&inbox.remote_id, 1, 20).await {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!("Quick inbox check failed for {}: {err}", account.email);
+                    return (0usize, false);
+                }
+            };
+
+            let pending_ops = st_clone
+                .db
+                .pending_move_or_delete_remote_ids(&account.id)
+                .unwrap_or_default();
+
+            let notifications_allowed = account.notifications_enabled && !notifications_muted;
+            let mut new_for_account = 0usize;
+            let mut changed_for_account = false;
+            let mut pending_notifs: Vec<MailNotificationPayload> = Vec::new();
+
+            for msg in messages {
+                if st_clone.is_remote_mutation_protected(
+                    &account.id,
+                    &msg.remote_id,
+                    fetch_started_at,
+                ) || pending_ops.contains(&msg.remote_id)
+                {
+                    continue;
+                }
+                let Ok(outcome) = st_clone.db.upsert_message_checked(&UpsertMessage {
+                    account_id: account.id.clone(),
+                    folder_id: inbox.id.clone(),
+                    remote_id: msg.remote_id.clone(),
+                    remote_folder_id: msg.remote_folder_id.clone(),
+                    thread_id: msg.thread_id.clone(),
+                    subject: msg.subject.clone(),
+                    from_name: msg.from_name.clone(),
+                    from_email: msg.from_email.clone(),
+                    to_addrs: msg.to_addrs.clone(),
+                    cc_addrs: msg.cc_addrs.clone(),
+                    received_at: msg.received_at,
+                    unread: msg.unread,
+                    starred: msg.starred,
+                    has_attachments: msg.has_attachments,
+                    snippet: msg.snippet.clone(),
+                    body_html: None,
+                    body_text: None,
+                }) else {
+                    continue;
+                };
+
+                if outcome.changed {
+                    changed_for_account = true;
+                }
+
+                if outcome.is_new {
+                    new_for_account += 1;
+
+                    if msg.unread
+                        && notifications_allowed
+                        && !is_main_window_focused(&app_clone, &st_clone)
+                        && !st_clone.db.is_message_notified(&outcome.id).unwrap_or(false)
+                    {
+                        let _ = st_clone.db.mark_message_notified(&outcome.id);
+                        pending_notifs.push(MailNotificationPayload {
+                            account_id: account.id.clone(),
+                            thread_id: msg.thread_id.clone(),
+                            sender: if msg.from_name.is_empty() {
+                                msg.from_email.clone()
+                            } else {
+                                msg.from_name.clone()
+                            },
+                            subject: msg.subject.clone(),
+                            snippet: msg.snippet.clone(),
+                        });
+                    }
                 }
             }
-        }
 
-        if pending_notifs.len() > 3 {
-            let label = if account.display_name.is_empty() {
-                account.email.clone()
-            } else {
-                account.display_name.clone()
-            };
-            send_batch_mail_notification(app.clone(), pending_notifs.len(), label);
-        } else {
-            for payload in pending_notifs {
-                send_mail_notification(app.clone(), state.clone(), payload);
+            if let Some(token) = next_sync_token {
+                let has_protected = !st_clone
+                    .protected_remote_ids(&account.id, fetch_started_at)
+                    .is_empty()
+                    || !pending_ops.is_empty();
+                if !has_protected {
+                    let _ = st_clone
+                        .db
+                        .set_folder_sync_token(&account.id, &inbox.remote_id, &token);
+                }
             }
-        }
 
-        if new_for_account > 0 {
-            info!(
-                "Quick inbox check found {} new message(s) for {}",
-                new_for_account, account.email
-            );
-            let _ = state
-                .db
-                .set_account_last_synced(&account.id, Utc::now().timestamp());
+            if pending_notifs.len() > 3 {
+                let label = if account.display_name.is_empty() {
+                    account.email.clone()
+                } else {
+                    account.display_name.clone()
+                };
+                send_batch_mail_notification(app_clone.clone(), pending_notifs.len(), label);
+            } else {
+                for payload in pending_notifs {
+                    send_mail_notification(app_clone.clone(), st_clone.clone(), payload);
+                }
+            }
+
+            if new_for_account > 0 {
+                info!(
+                    "Quick inbox check found {} new message(s) for {}",
+                    new_for_account, account.email
+                );
+                let _ = st_clone
+                    .db
+                    .set_account_last_synced(&account.id, Utc::now().timestamp());
+            }
+
+            (new_for_account, changed_for_account)
+        });
+    }
+
+    let mut total_new = 0usize;
+    let mut any_changed = false;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((added, changed)) = res {
+            total_new += added;
+            if changed {
+                any_changed = true;
+            }
         }
     }
 
     let unread_total = state.db.total_unread_inbox().unwrap_or(0);
-    if total_new > 0 || unread_total != prev_unread_total {
+    if total_new > 0 || any_changed || unread_total != prev_unread_total {
         update_tray_unread(&app, unread_total);
         {
             let mut status = state.sync_status.lock().unwrap();
@@ -808,8 +1058,9 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
     }
 }
 
-/// Spawns lightweight per-account IMAP IDLE watchers that trigger an immediate
-/// account sync whenever the IMAP server pushes an INBOX update.
+/// Spawns lightweight per-account IMAP IDLE watchers that keep a persistent IDLE
+/// connection open and trigger an immediate INBOX-only sync whenever the server
+/// pushes an update.
 fn spawn_imap_idle_watchers(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let mut active_watchers: HashSet<String> = HashSet::new();
@@ -826,53 +1077,93 @@ fn spawn_imap_idle_watchers(app: AppHandle, state: Arc<AppState>) {
                     let st_clone = state.clone();
                     let acc_id = acc.id.clone();
                     tauri::async_runtime::spawn(async move {
+                        let mut idle_session = ImapIdleSession::new();
+                        let mut last_cfg_json: Option<String> = None;
+                        let mut cached_imap: Option<ImapProvider> = None;
+
                         loop {
                             let Ok(Some(current_acc)) = st_clone.db.get_account(&acc_id) else {
+                                st_clone.set_imap_idle_active(&acc_id, false);
                                 break;
                             };
                             if current_acc.provider != ProviderKind::Imap {
+                                st_clone.set_imap_idle_active(&acc_id, false);
                                 break;
                             }
                             let Some(cfg_json) = current_acc.provider_config.as_deref() else {
+                                st_clone.set_imap_idle_active(&acc_id, false);
                                 tokio::time::sleep(Duration::from_secs(60)).await;
                                 continue;
                             };
-                            let Ok(cfg) = serde_json::from_str::<ImapProviderConfig>(cfg_json)
-                            else {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                                continue;
-                            };
-                            let Ok(Some(password)) =
-                                get_secret(&account_password_key(&current_acc.id))
-                            else {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                                continue;
-                            };
-                            let imap = ImapProvider::new(cfg, password);
-                            match imap.wait_for_inbox_update(Duration::from_secs(240)).await {
+
+                            if last_cfg_json.as_deref() != Some(cfg_json) || cached_imap.is_none() {
+                                let Ok(cfg) = serde_json::from_str::<ImapProviderConfig>(cfg_json)
+                                else {
+                                    st_clone.set_imap_idle_active(&acc_id, false);
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                    continue;
+                                };
+                                let Ok(Some(password)) =
+                                    get_secret(&account_password_key(&current_acc.id))
+                                else {
+                                    st_clone.set_imap_idle_active(&acc_id, false);
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                    continue;
+                                };
+                                idle_session.clear();
+                                last_cfg_json = Some(cfg_json.to_string());
+                                cached_imap = Some(ImapProvider::new(cfg, password));
+                            }
+
+                            let imap = cached_imap.as_ref().unwrap();
+                            st_clone.set_imap_idle_active(&acc_id, true);
+                            match imap
+                                .wait_for_inbox_update_persistent(
+                                    &mut idle_session,
+                                    Duration::from_secs(240),
+                                )
+                                .await
+                            {
                                 Ok(true) => {
                                     info!(
-                                        "IMAP IDLE push received for {}, syncing now",
+                                        "IMAP IDLE push received for {}, syncing INBOX",
                                         current_acc.email
                                     );
-                                    if let Err(err) =
-                                        sync_account(&app_clone, &st_clone, &current_acc).await
+                                    match sync_account_with_options(
+                                        &app_clone,
+                                        &st_clone,
+                                        &current_acc,
+                                        SyncAccountOptions {
+                                            force_full: false,
+                                            inbox_only: true,
+                                        },
+                                    )
+                                    .await
                                     {
-                                        warn!(
-                                            "IMAP IDLE triggered sync failed for {}: {err}",
-                                            current_acc.email
-                                        );
-                                    } else {
-                                        let unread =
-                                            st_clone.db.total_unread_inbox().unwrap_or(0);
-                                        update_tray_unread(&app_clone, unread);
-                                        let _ = app_clone.emit("mail:synced", ());
+                                        Ok(report) => {
+                                            if report.any_change() {
+                                                let unread = st_clone
+                                                    .db
+                                                    .total_unread_inbox()
+                                                    .unwrap_or(0);
+                                                update_tray_unread(&app_clone, unread);
+                                                let _ = app_clone.emit("mail:synced", ());
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "IMAP IDLE triggered INBOX sync failed for {}: {err}",
+                                                current_acc.email
+                                            );
+                                        }
                                     }
                                 }
                                 Ok(false) => {
-                                    // Normal IDLE keepalive cycle; re-enter IDLE
+                                    // Normal IDLE keepalive cycle; re-enter IDLE on the same connection
                                 }
                                 Err(err) => {
+                                    st_clone.set_imap_idle_active(&acc_id, false);
+                                    idle_session.clear();
                                     warn!(
                                         "IMAP IDLE watcher paused for {}: {err}",
                                         current_acc.email
