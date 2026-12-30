@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -237,8 +237,10 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         let mut min_seen_ts: Option<i64> = None;
         let mut reached_folder_end = false;
         let mut fetch_ok = true;
+        let folder_fetch_started_at = Instant::now();
 
         while fetched < max_messages {
+            let page_fetch_started_at = Instant::now();
             let messages = match provider
                 .list_messages(&remote_folder_id, start, page_size)
                 .await
@@ -259,9 +261,21 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
                 break;
             }
 
+            let pending_ops = state
+                .db
+                .pending_move_or_delete_remote_ids(&account.id)
+                .unwrap_or_default();
+
             let batch_len = messages.len();
             for msg in &messages {
-                seen_remote_ids.insert(msg.remote_id.clone());
+                if !state.is_remote_mutation_protected(
+                    &account.id,
+                    &msg.remote_id,
+                    page_fetch_started_at,
+                ) && !pending_ops.contains(&msg.remote_id)
+                {
+                    seen_remote_ids.insert(msg.remote_id.clone());
+                }
                 if msg.received_at > 0 {
                     min_seen_ts = Some(match min_seen_ts {
                         Some(cur) => cur.min(msg.received_at),
@@ -275,6 +289,14 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
             let mut new_in_batch: usize = 0;
 
             for msg in selected {
+                if state.is_remote_mutation_protected(
+                    &account.id,
+                    &msg.remote_id,
+                    page_fetch_started_at,
+                ) || pending_ops.contains(&msg.remote_id)
+                {
+                    continue;
+                }
                 let (local_msg_id, is_new) = state.db.upsert_message(&UpsertMessage {
                     account_id: account.id.clone(),
                     folder_id: local_folder_id.clone(),
@@ -363,6 +385,14 @@ pub async fn sync_account(app: &AppHandle, state: &Arc<AppState>, account: &Acco
         // (`received_at > min_seen_ts`) so older backfilled history stays intact.
         let mut pruned_in_folder = 0usize;
         if fetch_ok && (reached_folder_end || min_seen_ts.is_some()) {
+            // Protect messages that were locally moved into this folder while their
+            // remote move is still in flight or queued for retry.
+            seen_remote_ids.extend(
+                state.protected_remote_ids(&account.id, folder_fetch_started_at),
+            );
+            if let Ok(pending_ops) = state.db.pending_move_or_delete_remote_ids(&account.id) {
+                seen_remote_ids.extend(pending_ops);
+            }
             let min_received_at = if reached_folder_end {
                 None
             } else {
@@ -510,6 +540,14 @@ pub async fn flush_offline_queues(app: &AppHandle, state: &Arc<AppState>) {
             let Ok(provider) = state.provider_for(&account) else {
                 let _ = state.db.bump_pending_remote_op(&op.id);
                 continue;
+            };
+            let _mutation_guard = if matches!(op.op_kind.as_str(), "move" | "delete") {
+                Some(state.begin_remote_mutations(vec![(
+                    op.account_id.clone(),
+                    op.remote_message_id.clone(),
+                )]))
+            } else {
+                None
             };
             let res = match op.op_kind.as_str() {
                 "set_unread" => provider.set_unread(&op.remote_message_id, op.bool_arg).await,
@@ -662,6 +700,7 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
             continue;
         };
 
+        let fetch_started_at = Instant::now();
         let messages = match provider.list_messages(&inbox.remote_id, 1, 20).await {
             Ok(m) => m,
             Err(err) => {
@@ -670,11 +709,21 @@ pub async fn quick_sync_inboxes(app: AppHandle, state: Arc<AppState>) {
             }
         };
 
+        let pending_ops = state
+            .db
+            .pending_move_or_delete_remote_ids(&account.id)
+            .unwrap_or_default();
+
         let notifications_allowed = account.notifications_enabled && !notifications_muted;
         let mut new_for_account = 0usize;
         let mut pending_notifs: Vec<MailNotificationPayload> = Vec::new();
 
         for msg in messages {
+            if state.is_remote_mutation_protected(&account.id, &msg.remote_id, fetch_started_at)
+                || pending_ops.contains(&msg.remote_id)
+            {
+                continue;
+            }
             let Ok((local_msg_id, is_new)) = state.db.upsert_message(&UpsertMessage {
                 account_id: account.id.clone(),
                 folder_id: inbox.id.clone(),

@@ -740,12 +740,17 @@ impl MailProvider for ImapProvider {
             };
             let mut seen = false;
             let mut starred = false;
+            let mut deleted = false;
             for flag in fetch.flags() {
                 match flag {
                     async_imap::types::Flag::Seen => seen = true,
                     async_imap::types::Flag::Flagged => starred = true,
+                    async_imap::types::Flag::Deleted => deleted = true,
                     _ => {}
                 }
+            }
+            if deleted {
+                continue;
             }
 
             let received_at = fetch
@@ -1001,6 +1006,8 @@ impl MailProvider for ImapProvider {
             let _: Vec<_> = stream.try_collect().await?;
             if let Ok(expunge_stream) = session.uid_expunge(uid.to_string()).await {
                 let _: Vec<_> = expunge_stream.try_collect().await?;
+            } else if let Ok(expunge_stream) = session.expunge().await {
+                let _: Vec<_> = expunge_stream.try_collect().await?;
             }
         }
         let _ = session.logout().await;
@@ -1023,6 +1030,8 @@ impl MailProvider for ImapProvider {
             .await?;
         let _: Vec<_> = stream.try_collect().await?;
         if let Ok(expunge_stream) = session.uid_expunge(uid.to_string()).await {
+            let _: Vec<_> = expunge_stream.try_collect().await?;
+        } else if let Ok(expunge_stream) = session.expunge().await {
             let _: Vec<_> = expunge_stream.try_collect().await?;
         }
         let _ = session.logout().await;

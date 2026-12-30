@@ -435,38 +435,27 @@ export function Sidebar() {
               Accounts
             </span>
             {accounts.length > 0 && (
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setAccountWizardOpen(true)}
-                  title="Add email account"
-                  aria-label="Add email account"
-                  className="flex items-center rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleAllAccounts}
-                  title={
-                    anyAccountExpanded
-                      ? "Collapse all accounts"
-                      : "Expand all accounts"
-                  }
-                  aria-label={
-                    anyAccountExpanded
-                      ? "Collapse all accounts"
-                      : "Expand all accounts"
-                  }
-                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
-                >
-                  {anyAccountExpanded ? (
-                    <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleToggleAllAccounts}
+                title={
+                  anyAccountExpanded
+                    ? "Collapse all accounts"
+                    : "Expand all accounts"
+                }
+                aria-label={
+                  anyAccountExpanded
+                    ? "Collapse all accounts"
+                    : "Expand all accounts"
+                }
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                {anyAccountExpanded ? (
+                  <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
             )}
           </div>
 

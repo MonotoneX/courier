@@ -1919,6 +1919,24 @@ impl Database {
         Ok(())
     }
 
+    pub fn pending_move_or_delete_remote_ids(&self, account_id: &str) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT remote_message_id
+            FROM pending_remote_ops
+            WHERE account_id = ?1
+              AND op_kind IN ('move', 'delete')
+              AND attempts < 10
+            "#,
+        )?;
+        let ids = stmt
+            .query_map(params![account_id], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(ids)
+    }
+
     // ---------- Snooze, Scheduled Send & Mail Rules ----------
 
     pub fn upsert_snoozed_thread(

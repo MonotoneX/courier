@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -60,6 +61,24 @@ pub struct PendingUiEvents {
     pub open_compose: bool,
 }
 
+struct MutationEntry {
+    in_flight: usize,
+    last_mutated_at: Instant,
+}
+
+/// Keeps a set of `(account_id, remote_message_id)` pairs marked as having an
+/// in-flight remote move/delete until the remote provider call finishes.
+pub struct RemoteMutationGuard {
+    state: Arc<AppState>,
+    keys: Vec<(String, String)>,
+}
+
+impl Drop for RemoteMutationGuard {
+    fn drop(&mut self) {
+        self.state.end_remote_mutations(&self.keys);
+    }
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub paths: AppPaths,
@@ -68,6 +87,7 @@ pub struct AppState {
     pub pending_actions: PendingActionManager,
     providers: Mutex<HashMap<String, Arc<dyn crate::providers::MailProvider>>>,
     syncing_accounts: Mutex<HashSet<String>>,
+    remote_mutations: Mutex<HashMap<(String, String), MutationEntry>>,
     pending_open_thread: Mutex<Option<ThreadRef>>,
     pending_compose: AtomicBool,
     exit_allowed: AtomicBool,
@@ -91,12 +111,82 @@ impl AppState {
             pending_actions: PendingActionManager::new(),
             providers: Mutex::new(HashMap::new()),
             syncing_accounts: Mutex::new(HashSet::new()),
+            remote_mutations: Mutex::new(HashMap::new()),
             pending_open_thread: Mutex::new(None),
             pending_compose: AtomicBool::new(false),
             exit_allowed: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             window_focused: AtomicBool::new(false),
         }
+    }
+
+    /// Marks the given `(account_id, remote_message_id)` pairs as having an in-flight
+    /// remote move/delete so concurrent or stale sync responses cannot overwrite the
+    /// local folder change before the server finishes applying it.
+    pub fn begin_remote_mutations(
+        self: &Arc<Self>,
+        keys: Vec<(String, String)>,
+    ) -> RemoteMutationGuard {
+        let now = Instant::now();
+        let mut map = self.remote_mutations.lock().unwrap();
+        map.retain(|_, entry| {
+            entry.in_flight > 0 || now.duration_since(entry.last_mutated_at) < Duration::from_secs(300)
+        });
+        for key in &keys {
+            let entry = map.entry(key.clone()).or_insert(MutationEntry {
+                in_flight: 0,
+                last_mutated_at: now,
+            });
+            entry.in_flight += 1;
+            entry.last_mutated_at = now;
+        }
+        RemoteMutationGuard {
+            state: self.clone(),
+            keys,
+        }
+    }
+
+    fn end_remote_mutations(&self, keys: &[(String, String)]) {
+        let now = Instant::now();
+        let mut map = self.remote_mutations.lock().unwrap();
+        for key in keys {
+            if let Some(entry) = map.get_mut(key) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.last_mutated_at = now;
+            }
+        }
+    }
+
+    /// Returns `true` if a sync batch that started at `fetch_started_at` should skip
+    /// upserting `(account_id, remote_id)` because a local move/delete is currently
+    /// in flight or completed after that fetch began.
+    pub fn is_remote_mutation_protected(
+        &self,
+        account_id: &str,
+        remote_id: &str,
+        fetch_started_at: Instant,
+    ) -> bool {
+        let map = self.remote_mutations.lock().unwrap();
+        map.get(&(account_id.to_string(), remote_id.to_string()))
+            .map(|entry| entry.in_flight > 0 || entry.last_mutated_at >= fetch_started_at)
+            .unwrap_or(false)
+    }
+
+    /// Returns all remote message IDs for `account_id` that are currently protected
+    /// from being overwritten or pruned by a sync pass that started at `fetch_started_at`.
+    pub fn protected_remote_ids(
+        &self,
+        account_id: &str,
+        fetch_started_at: Instant,
+    ) -> HashSet<String> {
+        let map = self.remote_mutations.lock().unwrap();
+        map.iter()
+            .filter(|((acc, _), entry)| {
+                acc == account_id
+                    && (entry.in_flight > 0 || entry.last_mutated_at >= fetch_started_at)
+            })
+            .map(|((_, remote_id), _)| remote_id.clone())
+            .collect()
     }
 
     pub fn try_begin_account_sync(&self, account_id: &str) -> bool {
@@ -1231,6 +1321,13 @@ pub async fn archive_thread(
         .find_folder_by_role(&account_id, "archive")?
         .ok_or_else(|| AppError::Message("No Archive folder found for this account".into()))?;
 
+    let guarded_keys: Vec<(String, String)> = msgs
+        .iter()
+        .filter(|m| !m.remote_id.starts_with("local-draft:"))
+        .map(|m| (account_id.clone(), m.remote_id.clone()))
+        .collect();
+    let _mutation_guard = state.inner().begin_remote_mutations(guarded_keys);
+
     state
         .db
         .move_thread_to_folder(&account_id, &thread_id, &archive.id, &archive.remote_id)?;
@@ -1240,8 +1337,18 @@ pub async fn archive_thread(
     if let Some(account) = state.db.get_account(&account_id)? {
         if let Ok(provider) = state.provider_for(&account) {
             for m in msgs {
-                if let Err(err) = provider.move_message(&m.remote_id, &archive.remote_id).await {
-                    warn!("Remote archive failed for {}: {err}", m.remote_id);
+                if !m.remote_id.starts_with("local-draft:") {
+                    if let Err(err) = provider.move_message(&m.remote_id, &archive.remote_id).await
+                    {
+                        warn!("Remote archive failed for {}: {err}", m.remote_id);
+                        let _ = state.db.enqueue_remote_op(
+                            &account_id,
+                            "move",
+                            &m.remote_id,
+                            &archive.remote_id,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -1273,6 +1380,13 @@ pub async fn move_thread(
         ));
     }
     let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let guarded_keys: Vec<(String, String)> = msgs
+        .iter()
+        .filter(|m| !m.remote_id.starts_with("local-draft:"))
+        .map(|m| (account_id.clone(), m.remote_id.clone()))
+        .collect();
+    let mutation_guard = state.inner().begin_remote_mutations(guarded_keys);
+
     state
         .db
         .move_thread_to_folder(&account_id, &thread_id, &dest.id, &dest.remote_id)?;
@@ -1283,6 +1397,7 @@ pub async fn move_thread(
     let st_bg = state.inner().clone();
     let dest_remote_id = dest.remote_id.clone();
     tauri::async_runtime::spawn(async move {
+        let _mutation_guard = mutation_guard;
         if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
             if let Ok(provider) = st_bg.provider_for(&account) {
                 for m in msgs {
@@ -1333,6 +1448,13 @@ pub async fn delete_thread_permanently(
         return Ok(());
     }
     let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
+    let guarded_keys: Vec<(String, String)> = msgs
+        .iter()
+        .filter(|m| !m.remote_id.starts_with("local-draft:"))
+        .map(|m| (account_id.clone(), m.remote_id.clone()))
+        .collect();
+    let mutation_guard = state.inner().begin_remote_mutations(guarded_keys);
+
     state.db.delete_thread_local(&account_id, &thread_id)?;
     let unread_total = state.db.total_unread_inbox().unwrap_or(0);
     update_tray_unread(&app, unread_total);
@@ -1340,6 +1462,7 @@ pub async fn delete_thread_permanently(
 
     let st_bg = state.inner().clone();
     tauri::async_runtime::spawn(async move {
+        let _mutation_guard = mutation_guard;
         if let Ok(Some(account)) = st_bg.db.get_account(&account_id) {
             if let Ok(provider) = st_bg.provider_for(&account) {
                 for m in msgs {
@@ -1349,6 +1472,13 @@ pub async fn delete_thread_permanently(
                             .await
                         {
                             warn!("Remote permanent delete failed for {}: {err}", m.remote_id);
+                            let _ = st_bg.db.enqueue_remote_op(
+                                &account_id,
+                                "delete",
+                                &m.remote_id,
+                                &m.remote_folder_id,
+                                false,
+                            );
                         }
                     }
                 }
@@ -1399,12 +1529,19 @@ pub async fn empty_folder(
     }
 
     let count = all_remote.len();
+    let guarded_keys: Vec<(String, String)> = all_remote
+        .iter()
+        .map(|(acc_id, _, rm_id)| (acc_id.clone(), rm_id.clone()))
+        .collect();
+    let mutation_guard = state.inner().begin_remote_mutations(guarded_keys);
+
     let unread_total = state.db.total_unread_inbox().unwrap_or(0);
     update_tray_unread(&app, unread_total);
     let _ = app.emit("mail:synced", ());
 
     let st_bg = state.inner().clone();
     tauri::async_runtime::spawn(async move {
+        let _mutation_guard = mutation_guard;
         let mut by_account: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (acc_id, rf_id, rm_id) in all_remote {
             by_account.entry(acc_id).or_default().push((rf_id, rm_id));
@@ -1415,6 +1552,13 @@ pub async fn empty_folder(
                     for (rf_id, rm_id) in items {
                         if let Err(err) = provider.delete_message(&rf_id, &rm_id).await {
                             warn!("Remote empty_folder delete failed for {rm_id}: {err}");
+                            let _ = st_bg.db.enqueue_remote_op(
+                                &acc_id,
+                                "delete",
+                                &rm_id,
+                                &rf_id,
+                                false,
+                            );
                         }
                     }
                 }
@@ -1439,6 +1583,12 @@ pub async fn trash_thread(
     }
     let msgs = state.db.get_thread_messages(&account_id, &thread_id)?;
     let trash = state.db.find_folder_by_role(&account_id, "trash")?;
+    let guarded_keys: Vec<(String, String)> = msgs
+        .iter()
+        .filter(|m| !m.remote_id.starts_with("local-draft:"))
+        .map(|m| (account_id.clone(), m.remote_id.clone()))
+        .collect();
+    let _mutation_guard = state.inner().begin_remote_mutations(guarded_keys);
 
     if let Some(trash_folder) = trash {
         state.db.move_thread_to_folder(
@@ -1450,11 +1600,20 @@ pub async fn trash_thread(
         if let Some(account) = state.db.get_account(&account_id)? {
             if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
-                    if let Err(err) = provider
+                    if let Some(draft_id) = m.remote_id.strip_prefix("local-draft:") {
+                        let _ = state.db.delete_local_draft(draft_id);
+                    } else if let Err(err) = provider
                         .move_message(&m.remote_id, &trash_folder.remote_id)
                         .await
                     {
                         warn!("Remote trash failed for {}: {err}", m.remote_id);
+                        let _ = state.db.enqueue_remote_op(
+                            &account_id,
+                            "move",
+                            &m.remote_id,
+                            &trash_folder.remote_id,
+                            false,
+                        );
                     }
                 }
             }
@@ -1464,11 +1623,20 @@ pub async fn trash_thread(
         if let Some(account) = state.db.get_account(&account_id)? {
             if let Ok(provider) = state.provider_for(&account) {
                 for m in msgs {
-                    if let Err(err) = provider
+                    if let Some(draft_id) = m.remote_id.strip_prefix("local-draft:") {
+                        let _ = state.db.delete_local_draft(draft_id);
+                    } else if let Err(err) = provider
                         .delete_message(&m.remote_folder_id, &m.remote_id)
                         .await
                     {
                         warn!("Remote delete failed for {}: {err}", m.remote_id);
+                        let _ = state.db.enqueue_remote_op(
+                            &account_id,
+                            "delete",
+                            &m.remote_id,
+                            &m.remote_folder_id,
+                            false,
+                        );
                     }
                 }
             }
@@ -1696,6 +1864,19 @@ pub(crate) async fn bulk_thread_action_inner(
         return Ok(0);
     }
 
+    let guarded_keys: Vec<(String, String)> = remote_ops_by_account
+        .iter()
+        .flat_map(|(acc_id, ops)| {
+            ops.iter().filter_map(move |op| match op {
+                RemoteOp::Move { remote_id, .. } | RemoteOp::Delete { remote_id, .. } => {
+                    Some((acc_id.clone(), remote_id.clone()))
+                }
+                RemoteOp::SetUnread(_, _) | RemoteOp::SetStarred(_, _) => None,
+            })
+        })
+        .collect();
+    let mutation_guard = state.begin_remote_mutations(guarded_keys);
+
     let unread_total = state.db.total_unread_inbox().unwrap_or(0);
     update_tray_unread(app, unread_total);
     let _ = app.emit("mail:synced", ());
@@ -1704,6 +1885,7 @@ pub(crate) async fn bulk_thread_action_inner(
     // (or await them when flushing on explicit exit)
     let st_bg = state.clone();
     let handle = tauri::async_runtime::spawn(async move {
+        let _mutation_guard = mutation_guard;
         for (account_id, ops) in remote_ops_by_account {
             if ops.is_empty() {
                 continue;
@@ -2499,5 +2681,78 @@ mod tests {
         assert_eq!(clean.undo_send_seconds, 30);
         assert_eq!(clean.sync_interval_secs, 15);
         assert_eq!(clean.quick_sync_interval_secs, 5);
+    }
+
+    #[test]
+    fn remote_mutation_guard_protects_in_flight_and_stale_fetches() {
+        let dir = env::temp_dir().join(format!("courier-mut-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("test.db")).unwrap());
+        db.upsert_account(&Account {
+            id: "acc-1".into(),
+            provider: ProviderKind::Imap,
+            email: "user@example.com".into(),
+            display_name: "User".into(),
+            color: "#0070f3".into(),
+            remote_account_id: "user@example.com".into(),
+            dc: None,
+            provider_config: None,
+            sync_window_days: 30,
+            notifications_enabled: true,
+            signature: String::new(),
+            group_name: String::new(),
+            sort_order: 0,
+            last_synced_at: None,
+            created_at: 1000,
+        })
+        .unwrap();
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+        };
+        let state = Arc::new(AppState::new(db.clone(), paths, AppSettings::default()));
+
+        let fetch_before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+
+        let guard = state.begin_remote_mutations(vec![("acc-1".into(), "INBOX\x1f42".into())]);
+        let fetch_during = Instant::now();
+
+        // While in-flight, both earlier and concurrent fetches are protected
+        assert!(state.is_remote_mutation_protected("acc-1", "INBOX\x1f42", fetch_before));
+        assert!(state.is_remote_mutation_protected("acc-1", "INBOX\x1f42", fetch_during));
+        assert!(!state.is_remote_mutation_protected("acc-1", "INBOX\x1f99", fetch_before));
+        assert!(state
+            .protected_remote_ids("acc-1", fetch_before)
+            .contains("INBOX\x1f42"));
+
+        // Dropping the guard finishes the remote op, updating last_mutated_at
+        std::thread::sleep(Duration::from_millis(2));
+        drop(guard);
+
+        // Fetches started before completion remain protected so stale responses cannot resurrect
+        assert!(state.is_remote_mutation_protected("acc-1", "INBOX\x1f42", fetch_before));
+        assert!(state.is_remote_mutation_protected("acc-1", "INBOX\x1f42", fetch_during));
+
+        // A brand-new fetch started after completion is allowed to sync normally
+        std::thread::sleep(Duration::from_millis(2));
+        let fetch_after = Instant::now();
+        assert!(!state.is_remote_mutation_protected("acc-1", "INBOX\x1f42", fetch_after));
+        assert!(state.protected_remote_ids("acc-1", fetch_after).is_empty());
+
+        // Pending remote move/delete ops are also returned for sync protection
+        db.enqueue_remote_op("acc-1", "move", "INBOX\x1f100", "[Gmail]/Trash", false)
+            .unwrap();
+        db.enqueue_remote_op("acc-1", "delete", "INBOX\x1f101", "INBOX", false)
+            .unwrap();
+        db.enqueue_remote_op("acc-1", "set_unread", "INBOX\x1f102", "", false)
+            .unwrap();
+        let pending = db.pending_move_or_delete_remote_ids("acc-1").unwrap();
+        assert!(pending.contains("INBOX\x1f100"));
+        assert!(pending.contains("INBOX\x1f101"));
+        assert!(!pending.contains("INBOX\x1f102"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
