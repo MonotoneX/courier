@@ -4,12 +4,15 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, crane }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        lib = pkgs.lib;
+        craneLib = crane.mkLib pkgs;
 
         runtimeLibs = with pkgs; [
           webkitgtk_4_1
@@ -25,13 +28,58 @@
           sqlite
         ];
 
+        # Scoped sources so unrelated commits don't invalidate pnpmDeps, frontend, or cargoArtifacts.
+        pnpmDepsSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./package.json
+            ./pnpm-lock.yaml
+            ./pnpm-workspace.yaml
+          ];
+        };
+
+        frontendSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./package.json
+            ./pnpm-lock.yaml
+            ./pnpm-workspace.yaml
+            ./index.html
+            ./tsconfig.json
+            ./vite.config.ts
+            ./src
+          ];
+        };
+
+        cargoDepsSrc = lib.fileset.toSource {
+          root = ./src-tauri;
+          fileset = lib.fileset.unions [
+            ./src-tauri/Cargo.toml
+            ./src-tauri/Cargo.lock
+          ];
+        };
+
+        rustSrc = lib.fileset.toSource {
+          root = ./src-tauri;
+          fileset = lib.fileset.unions [
+            ./src-tauri/Cargo.toml
+            ./src-tauri/Cargo.lock
+            ./src-tauri/build.rs
+            ./src-tauri/tauri.conf.json
+            ./src-tauri/capabilities
+            ./src-tauri/icons
+            ./src-tauri/src
+          ];
+        };
+
         frontend = pkgs.stdenv.mkDerivation (finalAttrs: {
           pname = "courier-frontend";
           version = "0.1.0";
-          src = ./.;
+          src = frontendSrc;
 
           pnpmDeps = pkgs.fetchPnpmDeps {
-            inherit (finalAttrs) pname version src;
+            inherit (finalAttrs) pname version;
+            src = pnpmDepsSrc;
             pnpm = pkgs.pnpm;
             fetcherVersion = 5;
             hash = "sha256-ll1EPC1HgQ/lfojueqDLghb1cIS0EQeIjHjmZF56vWU=";
@@ -55,36 +103,45 @@
             runHook postInstall
           '';
         });
-      in
-      {
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+
+        commonRustArgs = {
           pname = "courier";
           version = "0.1.0";
-          src = ./.;
+          strictDeps = true;
 
-          cargoRoot = "src-tauri";
-          buildAndTestSubdir = "src-tauri";
-          buildFeatures = [ "custom-protocol" ];
-
-          cargoLock = {
-            lockFile = ./src-tauri/Cargo.lock;
-          };
+          cargoExtraArgs = "--features custom-protocol";
 
           nativeBuildInputs = with pkgs; [
             pkg-config
-            wrapGAppsHook3
           ];
 
           buildInputs = runtimeLibs;
+        };
+
+        # Compiled once and cached until src-tauri/Cargo.toml or Cargo.lock changes.
+        cargoArtifacts = craneLib.buildDepsOnly (commonRustArgs // {
+          src = cargoDepsSrc;
+        });
+      in
+      {
+        packages.default = craneLib.buildPackage (commonRustArgs // {
+          inherit cargoArtifacts;
+          src = rustSrc;
+
+          nativeBuildInputs = commonRustArgs.nativeBuildInputs ++ [
+            pkgs.wrapGAppsHook3
+          ];
+
+          cargoTestExtraArgs = "--lib";
 
           preBuild = ''
-            rm -rf dist
-            cp -r ${frontend} dist
+            rm -rf ../dist
+            cp -r ${frontend} ../dist
           '';
 
           postInstall = ''
             mkdir -p $out/share/applications $out/share/icons/hicolor/128x128/apps
-            cp src-tauri/icons/128x128.png $out/share/icons/hicolor/128x128/apps/courier.png
+            cp icons/128x128.png $out/share/icons/hicolor/128x128/apps/courier.png
             cat > $out/share/applications/courier.desktop <<EOF
             [Desktop Entry]
             Name=Courier
@@ -105,13 +162,13 @@
             )
           '';
 
-          meta = with pkgs.lib; {
+          meta = with lib; {
             description = "Lightweight, fast Linux email client with native Zoho, Google, Microsoft, and IMAP support";
             license = licenses.mit;
             platforms = platforms.linux;
             mainProgram = "courier";
           };
-        };
+        });
 
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
