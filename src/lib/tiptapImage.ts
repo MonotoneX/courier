@@ -1,4 +1,5 @@
-import { Node, ReactNodeViewRenderer, mergeAttributes } from "@tiptap/react";
+import { Node, mergeAttributes } from "@tiptap/core";
+import { ReactNodeViewRenderer } from "@tiptap/react";
 import DOMPurify from "dompurify";
 import { ResizableImageNode } from "@/components/ResizableImageNode";
 import { escapeHtml } from "@/lib/format";
@@ -10,7 +11,7 @@ export interface ImageAttrs {
   width?: string | null;
 }
 
-declare module "@tiptap/react" {
+declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     courierImage: {
       setImage: (attrs: ImageAttrs) => ReturnType;

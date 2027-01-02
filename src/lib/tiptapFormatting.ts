@@ -1,62 +1,4 @@
-import { Extension } from "@tiptap/react";
-
-declare module "@tiptap/react" {
-  interface Commands<ReturnType> {
-    fontSize: {
-      setFontSize: (fontSize: string) => ReturnType;
-      unsetFontSize: () => ReturnType;
-    };
-  }
-}
-
-export const FontSizeExtension = Extension.create({
-  name: "fontSize",
-
-  addOptions() {
-    return {
-      types: ["textStyle"],
-    };
-  },
-
-  addGlobalAttributes() {
-    return [
-      {
-        types: this.options.types,
-        attributes: {
-          fontSize: {
-            default: null,
-            parseHTML: (element: HTMLElement) =>
-              element.style.fontSize?.replace(/['"]+/g, "") || null,
-            renderHTML: (attributes: Record<string, unknown>) => {
-              const size =
-                typeof attributes.fontSize === "string"
-                  ? attributes.fontSize.trim()
-                  : "";
-              if (!size) return {};
-              return { style: `font-size: ${size}` };
-            },
-          },
-        },
-      },
-    ];
-  },
-
-  addCommands() {
-    return {
-      setFontSize:
-        (fontSize: string) =>
-        ({ chain }) =>
-          chain().setMark("textStyle", { fontSize }).run(),
-      unsetFontSize:
-        () =>
-        ({ chain }) =>
-          chain()
-            .setMark("textStyle", { fontSize: null })
-            .removeEmptyTextStyle()
-            .run(),
-    };
-  },
-});
+import { Extension } from "@tiptap/core";
 
 export interface FontFamilyOption {
   label: string;
@@ -111,8 +53,51 @@ export const HIGHLIGHT_COLOR_SWATCHES: { label: string; value: string }[] = [
 ];
 
 /**
- * Normalizes TipTap HTML for outbound emails so paragraph spacing and tables
- * render consistently across Gmail, Zoho Mail, Outlook, and Apple Mail.
+ * Adds ergonomic keyboard shortcuts to Courier's TipTap editors:
+ * - Tab / Shift+Tab indents and outdents nested lists (bullet, ordered, task)
+ * - Tab inserts two spaces inside code blocks instead of moving focus away
+ * - Mod+Shift+K opens the inline link popover
+ */
+export function createCourierKeymapExtension(onOpenLink?: () => void) {
+  return Extension.create({
+    name: "courierKeymap",
+    addKeyboardShortcuts() {
+      return {
+        Tab: () => {
+          if (this.editor.isActive("taskItem")) {
+            return this.editor.commands.sinkListItem("taskItem");
+          }
+          if (this.editor.isActive("listItem")) {
+            return this.editor.commands.sinkListItem("listItem");
+          }
+          if (this.editor.isActive("codeBlock")) {
+            return this.editor.commands.insertContent("  ");
+          }
+          return false;
+        },
+        "Shift-Tab": () => {
+          if (this.editor.isActive("taskItem")) {
+            return this.editor.commands.liftListItem("taskItem");
+          }
+          if (this.editor.isActive("listItem")) {
+            return this.editor.commands.liftListItem("listItem");
+          }
+          return false;
+        },
+        "Mod-Shift-k": () => {
+          if (!onOpenLink) return false;
+          onOpenLink();
+          return true;
+        },
+      };
+    },
+  });
+}
+
+/**
+ * Normalizes TipTap HTML for outbound emails so paragraph spacing, tables,
+ * blockquotes, code blocks, and task lists render consistently across
+ * Gmail, Zoho Mail, Outlook, and Apple Mail.
  */
 export function formatEmailBodyHtml(html: string): string {
   return html
@@ -127,6 +112,18 @@ export function formatEmailBodyHtml(html: string): string {
       /\bmargin\s*:/.test(style)
         ? `<p style="${style}">`
         : `<p style="margin:0;${style}">`,
+    )
+    .replace(
+      /<blockquote>/g,
+      '<blockquote style="border-left:3px solid #d4d4d8;padding-left:12px;margin:8px 0;color:#52525b;">',
+    )
+    .replace(
+      /<pre>/g,
+      '<pre style="background-color:#f4f4f5;border:1px solid #e4e4e7;border-radius:6px;padding:10px 12px;font-family:monospace;font-size:13px;overflow-x:auto;margin:8px 0;">',
+    )
+    .replace(
+      /<ul data-type="taskList">/g,
+      '<ul data-type="taskList" style="list-style:none;padding-left:0;margin:6px 0;">',
     )
     .replace(
       /<table>/g,

@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -11,18 +12,18 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import Link from "@tiptap/extension-link";
-import Placeholder from "@tiptap/extension-placeholder";
-import Underline from "@tiptap/extension-underline";
-import TextStyle from "@tiptap/extension-text-style";
-import Color from "@tiptap/extension-color";
+import { Placeholder } from "@tiptap/extensions";
+import {
+  Color,
+  FontFamily,
+  FontSize,
+  TextStyle,
+} from "@tiptap/extension-text-style";
 import Highlight from "@tiptap/extension-highlight";
-import FontFamily from "@tiptap/extension-font-family";
 import TextAlign from "@tiptap/extension-text-align";
-import Table from "@tiptap/extension-table";
-import TableRow from "@tiptap/extension-table-row";
-import TableHeader from "@tiptap/extension-table-header";
-import TableCell from "@tiptap/extension-table-cell";
+import { TableKit } from "@tiptap/extension-table";
+import { TaskItem, TaskList } from "@tiptap/extension-list";
+import Typography from "@tiptap/extension-typography";
 import {
   AlignCenter,
   AlignJustify,
@@ -40,6 +41,7 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTodo,
   Loader2,
   Paperclip,
   Quote,
@@ -47,6 +49,7 @@ import {
   RemoveFormatting,
   Save,
   Send,
+  SquareCode,
   Strikethrough,
   Table2,
   Trash2,
@@ -55,6 +58,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { api } from "@/lib/ipc";
 import {
   DEFAULT_SETTINGS,
   useAccounts,
@@ -70,9 +74,9 @@ import {
 import { formatBytes } from "@/lib/format";
 import { detectMissingAttachmentMention } from "@/lib/attachmentDetector";
 import {
+  createCourierKeymapExtension,
   FONT_FAMILY_OPTIONS,
   FONT_SIZE_OPTIONS,
-  FontSizeExtension,
   formatEmailBodyHtml,
   HIGHLIGHT_COLOR_SWATCHES,
   TEXT_COLOR_SWATCHES,
@@ -84,6 +88,8 @@ import {
   normalizeSignatureHtml,
 } from "@/lib/tiptapImage";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { EditorBubbleMenu } from "@/components/EditorBubbleMenu";
+import { EditorLinkPopover } from "@/components/EditorLinkPopover";
 import {
   formatRecipientList,
   mergeRecipientsUnique,
@@ -144,7 +150,9 @@ function getComposerToolbarSnapshot(editor: Editor | null): ToolbarSnapshot {
     (editor.can().undo() ? 256 : 0) |
     (editor.can().redo() ? 512 : 0) |
     (editor.isActive("underline") ? 1024 : 0) |
-    (editor.isActive("table") ? 2048 : 0);
+    (editor.isActive("table") ? 2048 : 0) |
+    (editor.isActive("taskList") ? 4096 : 0) |
+    (editor.isActive("codeBlock") ? 8192 : 0);
 
   const textStyle = editor.getAttributes("textStyle") as {
     fontFamily?: string;
@@ -578,7 +586,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      {/* Lists, Quote, Inline Code */}
+      {/* Lists, Task List, Quote, Code */}
       <button
         type="button"
         tabIndex={-1}
@@ -588,7 +596,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 8) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Bullet List"
+        title="Bullet List (Ctrl+Shift+8)"
       >
         <List className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -601,9 +609,22 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 16) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Ordered List"
+        title="Ordered List (Ctrl+Shift+7)"
       >
         <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => editor?.chain().focus().toggleTaskList().run()}
+        aria-label="Task List"
+        aria-pressed={(mask & 4096) !== 0}
+        className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+          (mask & 4096) !== 0 ? "bg-surface-2 text-fg" : ""
+        }`}
+        title="Checklist (Ctrl+Shift+9)"
+      >
+        <ListTodo className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -614,7 +635,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 32) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Quote"
+        title="Quote (Ctrl+Shift+B)"
       >
         <Quote className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -627,9 +648,22 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 4) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Inline Code"
+        title="Inline Code (Ctrl+E)"
       >
         <Code className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => editor?.chain().focus().toggleCodeBlock().run()}
+        aria-label="Code Block"
+        aria-pressed={(mask & 8192) !== 0}
+        className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+          (mask & 8192) !== 0 ? "bg-surface-2 text-fg" : ""
+        }`}
+        title="Code Block (```)"
+      >
+        <SquareCode className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
 
       <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
@@ -644,7 +678,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 64) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Insert Link"
+        title="Insert Link (Ctrl+Shift+K)"
       >
         <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -855,6 +889,7 @@ export function ComposerTab({
     "subject-and-body" | "subject" | "body" | "missing-attachment" | null
   >(null);
   const [missingAttachmentPhrase, setMissingAttachmentPhrase] = useState<string | null>(null);
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -977,34 +1012,54 @@ export function ComposerTab({
     }, 1500);
   }, [runAutoSave]);
 
+  const openLinkPopover = useCallback(() => {
+    setLinkPopoverOpen(true);
+  }, []);
+
+  const keymapExtension = useMemo(
+    () => createCourierKeymapExtension(openLinkPopover),
+    [openLinkPopover],
+  );
+
   const editor = useEditor({
     shouldRerenderOnTransaction: false,
     extensions: [
-      StarterKit,
-      Underline,
+      StarterKit.configure({
+        link: {
+          openOnClick: false,
+          autolink: true,
+          linkOnPaste: true,
+        },
+        dropcursor: {
+          color: "var(--accent)",
+          width: 2,
+        },
+      }),
       TextStyle,
       Color,
       FontFamily,
-      FontSizeExtension,
+      FontSize,
       Highlight.configure({
         multicolor: true,
       }),
       TextAlign.configure({
         types: ["heading", "paragraph"],
       }),
-      Table.configure({
-        resizable: false,
+      TableKit.configure({
+        table: {
+          resizable: false,
+        },
       }),
-      TableRow,
-      TableHeader,
-      TableCell,
-      Link.configure({
-        openOnClick: false,
+      TaskList,
+      TaskItem.configure({
+        nested: true,
       }),
+      Typography,
       ImageExtension,
       Placeholder.configure({
-        placeholder: "Write your message... (Markdown shortcuts supported)",
+        placeholder: "Write your message... (Markdown & smart quotes supported)",
       }),
+      keymapExtension,
     ],
     content: "",
     editorProps: {
@@ -1035,12 +1090,15 @@ export function ComposerTab({
 
     if (initial.mode === "draft" && initial.initialBodyHtml !== undefined) {
       if (initial.initialBodyHtml) {
-        editor.commands.setContent(initial.initialBodyHtml, false);
+        editor.commands.setContent(initial.initialBodyHtml, {
+          emitUpdate: false,
+        });
       }
       initialEditorHtmlRef.current = editor.getHTML();
       initialSigTextRef.current = "";
       initialQuotedTextRef.current = "";
       setBodyDirty(false);
+      window.requestAnimationFrame(() => editor.commands.focus("end"));
       return;
     }
 
@@ -1049,7 +1107,7 @@ export function ComposerTab({
     const sigHtml = normalizedSig ? `<p></p>${normalizedSig}` : "";
     const initialContent = `${sigHtml}${initial.quotedHtml || ""}`;
     if (initialContent) {
-      editor.commands.setContent(initialContent, false);
+      editor.commands.setContent(initialContent, { emitUpdate: false });
     }
     initialEditorHtmlRef.current = editor.getHTML();
     if (normalizedSig) {
@@ -1075,6 +1133,9 @@ export function ComposerTab({
       initialQuotedTextRef.current = "";
     }
     setBodyDirty(false);
+    if (initial.mode === "reply" || initial.mode === "replyAll") {
+      window.requestAnimationFrame(() => editor.commands.focus("start"));
+    }
   }, [editor, accounts, initial]);
 
   const handleAccountChange = (nextAccountId: string) => {
@@ -1107,7 +1168,9 @@ export function ComposerTab({
 
     if (updatedHtml !== currentHtml) {
       const wasDirty = bodyDirty;
-      editor.commands.setContent(updatedHtml || "<p></p>", false);
+      editor.commands.setContent(updatedHtml || "<p></p>", {
+        emitUpdate: false,
+      });
       const renderedAfter = editor.getHTML();
 
       if (nextSigNormalized) {
@@ -1615,35 +1678,9 @@ export function ComposerTab({
     }, 0);
   };
 
-  const setLink = () => {
-    if (!editor) return;
-    const prev = editor.getAttributes("link").href as string | undefined;
-    const raw = window.prompt("Enter URL", prev || "https://");
-    if (raw === null) return;
-    const trimmed = raw.trim();
-    if (trimmed === "") {
-      editor.chain().focus().extendMarkRange("link").unsetLink().run();
-      return;
-    }
-    const candidate = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)
-      ? trimmed
-      : `https://${trimmed}`;
-    try {
-      const parsed = new URL(candidate);
-      if (!["http:", "https:", "mailto:"].includes(parsed.protocol)) {
-        showToast("Only http, https, and mailto links are allowed", "error");
-        return;
-      }
-      editor
-        .chain()
-        .focus()
-        .extendMarkRange("link")
-        .setLink({ href: parsed.href })
-        .run();
-    } catch {
-      showToast("Please enter a valid URL", "error");
-    }
-  };
+  const setLink = useCallback(() => {
+    setLinkPopoverOpen((prev) => !prev);
+  }, []);
 
   const titleLabel =
     initial.mode === "reply"
@@ -1849,9 +1886,31 @@ export function ComposerTab({
             onInsertInlineImage={handleInsertInlineImage}
           />
 
+          {/* Inline Link Popover */}
+          <EditorLinkPopover
+            editor={editor}
+            open={linkPopoverOpen}
+            onClose={() => setLinkPopoverOpen(false)}
+            onError={(msg) => showToast(msg, "error")}
+            onOpenExternal={(href) => void api.openExternalUrl(href)}
+          />
+
           {/* Rich text body */}
-          <div className="flex-1 overflow-y-auto px-3 py-3 sm:px-4">
-            <EditorContent editor={editor} />
+          <div
+            className="flex flex-1 cursor-text flex-col overflow-y-auto px-4 py-3.5 sm:px-5"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) {
+                e.preventDefault();
+                editor?.commands.focus("end");
+              }
+            }}
+          >
+            <EditorBubbleMenu
+              editor={editor}
+              disabled={linkPopoverOpen}
+              onOpenLink={openLinkPopover}
+            />
+            <EditorContent editor={editor} className="flex flex-1 flex-col" />
           </div>
 
           {/* Attachments list */}

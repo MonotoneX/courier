@@ -1,17 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import Link from "@tiptap/extension-link";
-import Placeholder from "@tiptap/extension-placeholder";
+import { Placeholder } from "@tiptap/extensions";
+import Typography from "@tiptap/extension-typography";
 import {
   Bold,
+  Check,
   ImagePlus,
   Italic,
   Link2,
   List,
   ListOrdered,
   RemoveFormatting,
+  X,
 } from "lucide-react";
+import { EditorLinkPopover } from "@/components/EditorLinkPopover";
+import { api } from "@/lib/ipc";
+import { createCourierKeymapExtension } from "@/lib/tiptapFormatting";
 import {
   handleTipTapImagePaste,
   ImageExtension,
@@ -42,21 +47,43 @@ export function SignatureEditor({
 }) {
   const showToast = useUiStore((s) => s.showToast);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageUrlInputRef = useRef<HTMLInputElement>(null);
   const lastEmittedRef = useRef<string>(value);
   const updateTimerRef = useRef<number | null>(null);
-  const [, setToolbarMask] = useState(0);
+  const [toolbarMask, setToolbarMask] = useState(0);
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [imageUrlOpen, setImageUrlOpen] = useState(false);
+  const [imageUrlValue, setImageUrlValue] = useState("");
+
+  const keymapExtension = useMemo(
+    () =>
+      createCourierKeymapExtension(() => {
+        setImageUrlOpen(false);
+        setLinkPopoverOpen(true);
+      }),
+    [],
+  );
 
   const editor = useEditor({
     shouldRerenderOnTransaction: false,
     extensions: [
-      StarterKit,
-      Link.configure({
-        openOnClick: false,
+      StarterKit.configure({
+        link: {
+          openOnClick: false,
+          autolink: true,
+          linkOnPaste: true,
+        },
+        dropcursor: {
+          color: "var(--accent)",
+          width: 2,
+        },
       }),
+      Typography,
       ImageExtension,
       Placeholder.configure({
         placeholder: "Best regards, Your Name (supports bold, links, and images)",
       }),
+      keymapExtension,
     ],
     content: normalizeSignatureHtml(value),
     editorProps: {
@@ -125,39 +152,17 @@ export function SignatureEditor({
     lastEmittedRef.current = value;
     const normalized = normalizeSignatureHtml(value);
     if (editor.getHTML() !== normalized) {
-      editor.commands.setContent(normalized || "", false);
+      editor.commands.setContent(normalized || "", { emitUpdate: false });
     }
   }, [editor, value]);
 
-  const handleSetLink = () => {
-    if (!editor) return;
-    const prev = editor.getAttributes("link").href as string | undefined;
-    const raw = window.prompt("Enter link URL", prev || "https://");
-    if (raw === null) return;
-    const trimmed = raw.trim();
-    if (trimmed === "") {
-      editor.chain().focus().extendMarkRange("link").unsetLink().run();
-      return;
-    }
-    const candidate = /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)
-      ? trimmed
-      : `https://${trimmed}`;
-    try {
-      const parsed = new URL(candidate);
-      if (!["http:", "https:", "mailto:"].includes(parsed.protocol)) {
-        showToast("Only http, https, and mailto links are allowed", "error");
-        return;
-      }
-      editor
-        .chain()
-        .focus()
-        .extendMarkRange("link")
-        .setLink({ href: parsed.href })
-        .run();
-    } catch {
-      showToast("Please enter a valid URL", "error");
-    }
-  };
+  useEffect(() => {
+    if (!imageUrlOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      imageUrlInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [imageUrlOpen]);
 
   const handleInsertImageFile = (file: File | undefined) => {
     if (!file || !editor) return;
@@ -192,16 +197,30 @@ export function SignatureEditor({
     }
   };
 
-  const handleInsertImageUrl = () => {
+  const handleApplyImageUrl = (e: React.FormEvent) => {
+    e.preventDefault();
     if (!editor) return;
-    const url = window.prompt("Enter image URL (https://...) or leave blank to cancel", "https://");
-    if (!url || !url.trim()) return;
-    const trimmed = url.trim();
-    if (!/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
-      showToast("Image URL must start with https://, http://, or data:image/", "error");
+    const trimmed = imageUrlValue.trim();
+    if (!trimmed) {
+      setImageUrlOpen(false);
+      editor.commands.focus();
       return;
     }
-    editor.chain().focus().setImage({ src: trimmed, alt: "Signature image" }).run();
+    if (!/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
+      showToast(
+        "Image URL must start with https://, http://, or data:image/",
+        "error",
+      );
+      imageUrlInputRef.current?.focus();
+      return;
+    }
+    editor
+      .chain()
+      .focus()
+      .setImage({ src: trimmed, alt: "Signature image" })
+      .run();
+    setImageUrlValue("");
+    setImageUrlOpen(false);
   };
 
   return (
@@ -215,10 +234,10 @@ export function SignatureEditor({
           type="button"
           onClick={() => editor?.chain().focus().toggleBold().run()}
           aria-label="Bold"
-          aria-pressed={editor?.isActive("bold") ?? false}
-          title="Bold"
+          aria-pressed={(toolbarMask & 1) !== 0}
+          title="Bold (Ctrl+B)"
           className={`rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-            editor?.isActive("bold") ? "bg-surface-2 text-fg" : ""
+            (toolbarMask & 1) !== 0 ? "bg-surface-2 text-fg" : ""
           }`}
         >
           <Bold className="h-3.5 w-3.5" aria-hidden="true" />
@@ -227,10 +246,10 @@ export function SignatureEditor({
           type="button"
           onClick={() => editor?.chain().focus().toggleItalic().run()}
           aria-label="Italic"
-          aria-pressed={editor?.isActive("italic") ?? false}
-          title="Italic"
+          aria-pressed={(toolbarMask & 2) !== 0}
+          title="Italic (Ctrl+I)"
           className={`rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-            editor?.isActive("italic") ? "bg-surface-2 text-fg" : ""
+            (toolbarMask & 2) !== 0 ? "bg-surface-2 text-fg" : ""
           }`}
         >
           <Italic className="h-3.5 w-3.5" aria-hidden="true" />
@@ -239,10 +258,10 @@ export function SignatureEditor({
           type="button"
           onClick={() => editor?.chain().focus().toggleBulletList().run()}
           aria-label="Bullet list"
-          aria-pressed={editor?.isActive("bulletList") ?? false}
+          aria-pressed={(toolbarMask & 4) !== 0}
           title="Bullet List"
           className={`rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-            editor?.isActive("bulletList") ? "bg-surface-2 text-fg" : ""
+            (toolbarMask & 4) !== 0 ? "bg-surface-2 text-fg" : ""
           }`}
         >
           <List className="h-3.5 w-3.5" aria-hidden="true" />
@@ -251,22 +270,27 @@ export function SignatureEditor({
           type="button"
           onClick={() => editor?.chain().focus().toggleOrderedList().run()}
           aria-label="Ordered list"
-          aria-pressed={editor?.isActive("orderedList") ?? false}
+          aria-pressed={(toolbarMask & 8) !== 0}
           title="Ordered List"
           className={`rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-            editor?.isActive("orderedList") ? "bg-surface-2 text-fg" : ""
+            (toolbarMask & 8) !== 0 ? "bg-surface-2 text-fg" : ""
           }`}
         >
           <ListOrdered className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
         <button
           type="button"
-          onClick={handleSetLink}
+          onClick={() => {
+            setImageUrlOpen(false);
+            setLinkPopoverOpen((prev) => !prev);
+          }}
           aria-label="Insert link"
-          aria-pressed={editor?.isActive("link") ?? false}
-          title="Insert Link"
+          aria-pressed={(toolbarMask & 16) !== 0 || linkPopoverOpen}
+          title="Insert Link (Ctrl+Shift+K)"
           className={`rounded p-1 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-            editor?.isActive("link") ? "bg-surface-2 text-fg" : ""
+            (toolbarMask & 16) !== 0 || linkPopoverOpen
+              ? "bg-surface-2 text-fg"
+              : ""
           }`}
         >
           <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -293,10 +317,16 @@ export function SignatureEditor({
         </button>
         <button
           type="button"
-          onClick={handleInsertImageUrl}
+          onClick={() => {
+            setLinkPopoverOpen(false);
+            setImageUrlOpen((prev) => !prev);
+          }}
           aria-label="Insert image from URL"
+          aria-pressed={imageUrlOpen}
           title="Insert Image from URL"
-          className="rounded px-1.5 py-1 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          className={`rounded px-1.5 py-1 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+            imageUrlOpen ? "bg-surface-2 text-fg" : ""
+          }`}
         >
           URL
         </button>
@@ -316,7 +346,65 @@ export function SignatureEditor({
         </button>
       </div>
 
-      <div className="signature-editor max-h-56 overflow-y-auto px-2.5 py-2">
+      <EditorLinkPopover
+        editor={editor}
+        open={linkPopoverOpen}
+        onClose={() => setLinkPopoverOpen(false)}
+        onError={(msg) => showToast(msg, "error")}
+        onOpenExternal={(href) => void api.openExternalUrl(href)}
+      />
+
+      {imageUrlOpen && (
+        <form
+          onSubmit={handleApplyImageUrl}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setImageUrlOpen(false);
+              editor?.commands.focus();
+            }
+          }}
+          className="flex items-center gap-1.5 border-b border-border bg-surface px-2.5 py-1.5 text-xs"
+        >
+          <input
+            ref={imageUrlInputRef}
+            type="text"
+            value={imageUrlValue}
+            onChange={(e) => setImageUrlValue(e.target.value)}
+            placeholder="https://example.com/logo.png"
+            aria-label="Image URL"
+            className="min-w-0 flex-1 rounded border border-border-strong bg-bg px-2 py-1 text-xs text-fg placeholder:text-fg-muted/70 focus:border-accent focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1 rounded bg-fg px-2 py-1 text-xs font-medium text-bg hover:opacity-90"
+          >
+            <Check className="h-3 w-3" aria-hidden="true" />
+            Insert
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setImageUrlOpen(false);
+              editor?.commands.focus();
+            }}
+            aria-label="Cancel image URL"
+            className="rounded p-1 text-fg-muted hover:bg-surface-2 hover:text-fg"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </form>
+      )}
+
+      <div
+        className="signature-editor max-h-56 cursor-text overflow-y-auto px-2.5 py-2"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            editor?.commands.focus("end");
+          }
+        }}
+      >
         <EditorContent editor={editor} />
       </div>
     </div>
