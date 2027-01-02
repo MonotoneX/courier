@@ -99,6 +99,8 @@ struct GraphMessageSummary {
     id: String,
     #[serde(rename = "conversationId")]
     conversation_id: Option<String>,
+    #[serde(rename = "parentFolderId", default)]
+    parent_folder_id: Option<String>,
     subject: Option<String>,
     #[serde(rename = "bodyPreview")]
     body_preview: Option<String>,
@@ -606,6 +608,122 @@ impl MailProvider for MicrosoftProvider {
                 RemoteMessageSummary {
                     remote_id: m.id,
                     remote_folder_id: remote_folder_id.to_string(),
+                    thread_id,
+                    subject,
+                    from_name,
+                    from_email,
+                    to_addrs: format_recipients(&m.to_recipients),
+                    cc_addrs: format_recipients(&m.cc_recipients),
+                    received_at,
+                    unread: !m.is_read,
+                    starred,
+                    has_attachments: m.has_attachments,
+                    snippet: m.body_preview.unwrap_or_default().trim().to_string(),
+                }
+            })
+            .collect())
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let mut parts: Vec<String> = Vec::new();
+        for token in query.split_whitespace() {
+            let lower = token.to_ascii_lowercase();
+            if lower == "has:attachment" {
+                parts.push("hasAttachments:true".into());
+            } else if lower.starts_with("in:")
+                || lower.starts_with("is:")
+                || lower.starts_with("after:")
+                || lower.starts_with("before:")
+                || lower.starts_with("date:")
+            {
+                continue;
+            } else {
+                parts.push(token.replace('"', ""));
+            }
+        }
+        let search_expr = parts.join(" ");
+        if search_expr.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let token = self.access_token().await?;
+        let url = format!(
+            "{GRAPH_BASE}/me/messages?$search={}&$top={}&$select=id,conversationId,parentFolderId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments",
+            urlencoding::encode(&format!("\"{search_expr}\"")),
+            limit.clamp(1, 100),
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&token)
+            .header("ConsistencyLevel", "eventual")
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Microsoft search_messages failed ({status}): {txt}");
+        }
+        let body: GraphListResponse<GraphMessageSummary> = resp.json().await?;
+        Ok(body
+            .value
+            .into_iter()
+            .map(|m| {
+                let from_email = m
+                    .from
+                    .as_ref()
+                    .and_then(|r| r.email_address.as_ref())
+                    .and_then(|e| e.address.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let from_name_raw = m
+                    .from
+                    .as_ref()
+                    .and_then(|r| r.email_address.as_ref())
+                    .and_then(|e| e.name.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let from_name = if !from_name_raw.is_empty() {
+                    from_name_raw
+                } else {
+                    from_email
+                        .split('@')
+                        .next()
+                        .unwrap_or(&from_email)
+                        .to_string()
+                };
+                let subject_raw = m.subject.unwrap_or_default();
+                let subject = if subject_raw.trim().is_empty() {
+                    "(No subject)".to_string()
+                } else {
+                    subject_raw.trim().to_string()
+                };
+                let received_at = m
+                    .received_date_time
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or(0);
+                let starred = m
+                    .flag
+                    .as_ref()
+                    .and_then(|f| f.flag_status.as_deref())
+                    .map(|s| s.eq_ignore_ascii_case("flagged"))
+                    .unwrap_or(false);
+                let thread_id = m
+                    .conversation_id
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| m.id.clone());
+
+                RemoteMessageSummary {
+                    remote_id: m.id,
+                    remote_folder_id: m.parent_folder_id.unwrap_or_default(),
                     thread_id,
                     subject,
                     from_name,

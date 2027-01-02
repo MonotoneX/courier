@@ -778,6 +778,108 @@ impl MailProvider for ZohoProvider {
             .collect())
     }
 
+    async fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let search_key = build_zoho_search_key(query);
+        if search_key.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}/api/accounts/{}/messages/search?searchKey={}&start=1&limit={}",
+            mail_base_url(&self.dc),
+            self.remote_account_id,
+            urlencoding::encode(&search_key),
+            limit.clamp(1, 100)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", Self::auth_header(&token))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Zoho search_messages failed ({status}): {txt}");
+        }
+        let raw_text = resp.text().await.unwrap_or_default();
+        if raw_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let val: serde_json::Value = serde_json::from_str(&raw_text)
+            .context("failed to parse Zoho search_messages JSON")?;
+        let Some(data_arr) = val.get("data").and_then(|d| d.as_array()) else {
+            return Ok(Vec::new());
+        };
+
+        let mut out = Vec::with_capacity(data_arr.len());
+        for entry in data_arr {
+            let Ok(m) = serde_json::from_value::<ZohoMessageSummary>(entry.clone()) else {
+                continue;
+            };
+            if m.message_id.is_empty() {
+                continue;
+            }
+            let seen = matches!(m.status.as_deref(), Some("1") | Some("read"));
+            let starred = match m.flag_id.as_deref() {
+                Some(f) if !f.is_empty() && f != "0" && f != "flag_not_set" => true,
+                _ => matches!(m.status2.as_deref(), Some("1")),
+            };
+            let ms: i64 = m
+                .received_time
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .or_else(|| m.sent_date_in_gmt.parse::<i64>().ok().filter(|&v| v > 0))
+                .unwrap_or(0);
+            let received_at = if ms > 10_000_000_000 { ms / 1000 } else { ms };
+            let has_attachments = matches!(
+                m.has_attachment.as_deref(),
+                Some("1") | Some("true") | Some("yes")
+            );
+            let thread_id = m
+                .thread_id
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| m.message_id.clone());
+            let from_email = clean_zoho_addr(&m.from_address);
+            let from_name_raw = decode_html_entities(&m.sender).trim().to_string();
+            let from_name = if !from_name_raw.is_empty() {
+                from_name_raw
+            } else {
+                from_email
+                    .split('@')
+                    .next()
+                    .unwrap_or(&from_email)
+                    .to_string()
+            };
+            let subject_clean = decode_html_entities(&m.subject).trim().to_string();
+            out.push(RemoteMessageSummary {
+                remote_id: m.message_id,
+                remote_folder_id: m.folder_id.unwrap_or_default(),
+                thread_id,
+                subject: if subject_clean.is_empty() {
+                    "(No subject)".to_string()
+                } else {
+                    subject_clean
+                },
+                from_name,
+                from_email,
+                to_addrs: clean_zoho_addr(&m.to_address),
+                cc_addrs: clean_zoho_addr(&m.cc_address),
+                received_at,
+                unread: !seen,
+                starred,
+                has_attachments,
+                snippet: decode_html_entities(&m.summary).trim().to_string(),
+            });
+        }
+        Ok(out)
+    }
+
     async fn fetch_message_body(
         &self,
         local_message_id: &str,
@@ -1263,4 +1365,53 @@ impl MailProvider for ZohoProvider {
         }
         Ok(out)
     }
+}
+
+fn build_zoho_search_key(query: &str) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut free_terms: Vec<String> = Vec::new();
+
+    for token in query.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("from:") {
+            if !v.is_empty() {
+                clauses.push(format!("sender:{}", &token[5..]));
+            }
+        } else if let Some(v) = lower.strip_prefix("to:") {
+            if !v.is_empty() {
+                clauses.push(format!("to:{}", &token[3..]));
+            }
+        } else if let Some(v) = lower.strip_prefix("subject:") {
+            if !v.is_empty() {
+                clauses.push(format!("subject:{}", &token[8..]));
+            }
+        } else if lower == "has:attachment" {
+            clauses.push("has:attachment".into());
+        } else if lower == "is:unread" {
+            clauses.push("status:unread".into());
+        } else if lower == "is:read" {
+            clauses.push("status:read".into());
+        } else if let Some(v) = lower.strip_prefix("after:") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+                clauses.push(format!("fromDate:{}", date.format("%d-%b-%Y")));
+            }
+        } else if let Some(v) = lower.strip_prefix("before:") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+                clauses.push(format!("toDate:{}", date.format("%d-%b-%Y")));
+            }
+        } else if let Some(v) = lower.strip_prefix("filename:") {
+            if !v.is_empty() {
+                free_terms.push(token[9..].to_string());
+            }
+        } else if lower.starts_with("in:") || lower == "is:starred" {
+            continue;
+        } else {
+            free_terms.push(token.to_string());
+        }
+    }
+
+    if !free_terms.is_empty() {
+        clauses.push(format!("entire:{}", free_terms.join(" ")));
+    }
+    clauses.join("::")
 }

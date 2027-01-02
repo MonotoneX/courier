@@ -93,6 +93,16 @@ pub trait MailProvider: Send + Sync {
         limit: usize,
     ) -> Result<Vec<RemoteMessageSummary>>;
 
+    /// Optional server-side search across the account's full mailbox history
+    /// (beyond the local `sync_window_days`).
+    async fn search_messages(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        Ok(Vec::new())
+    }
+
     /// Optional lightweight folder fingerprint (e.g. IMAP `UIDVALIDITY`/`UIDNEXT`/`EXISTS`/`HIGHESTMODSEQ`).
     /// When `Ok(Some(token))` matches the persisted token for a folder, sync can skip `list_messages`.
     async fn folder_sync_token(&self, _remote_folder_id: &str) -> Result<Option<String>> {

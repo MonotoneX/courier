@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
@@ -20,6 +20,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { useAccounts, useContacts } from "@/lib/queries";
 import { useUiStore, type OpenTab } from "@/store/uiStore";
 
 const SEARCH_OPERATORS: Array<{
@@ -90,6 +91,47 @@ function isEditableElement(el: Element | null): boolean {
   );
 }
 
+interface ActiveAddressFilter {
+  op: "from:" | "to:";
+  query: string;
+  tokenStart: number;
+  tokenEnd: number;
+}
+
+function getActiveAddressFilter(
+  text: string,
+  cursorPos: number | null,
+): ActiveAddressFilter | null {
+  const pos = cursorPos === null ? text.length : Math.min(Math.max(cursorPos, 0), text.length);
+  let start = pos;
+  while (start > 0 && !/\s/.test(text[start - 1])) {
+    start -= 1;
+  }
+  let end = pos;
+  while (end < text.length && !/\s/.test(text[end])) {
+    end += 1;
+  }
+  const token = text.slice(start, end);
+  const lower = token.toLowerCase();
+  if (lower.startsWith("from:")) {
+    return {
+      op: "from:",
+      query: token.slice(5),
+      tokenStart: start,
+      tokenEnd: end,
+    };
+  }
+  if (lower.startsWith("to:")) {
+    return {
+      op: "to:",
+      query: token.slice(3),
+      tokenStart: start,
+      tokenEnd: end,
+    };
+  }
+  return null;
+}
+
 function MailboxTabIcon({ tab }: { tab: Extract<OpenTab, { kind: "mailbox" }> }) {
   if (tab.starredOnly) {
     return <Star className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />;
@@ -127,7 +169,77 @@ export function TabBar() {
   const toggleFuzzySearch = useUiStore((s) => s.toggleFuzzySearch);
 
   const [searchFocused, setSearchFocused] = useState(false);
+  const [searchCursor, setSearchCursor] = useState<number | null>(null);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const { data: contacts = [] } = useContacts("");
+  const { data: accounts = [] } = useAccounts();
+
+  const activeAddressFilter = useMemo(
+    () => (searchFocused ? getActiveAddressFilter(searchText, searchCursor) : null),
+    [searchFocused, searchText, searchCursor],
+  );
+
+  const addressSuggestions = useMemo(() => {
+    if (!activeAddressFilter) return [];
+    const seen = new Set<string>();
+    const pool: Array<{ email: string; name: string; company: string }> = [];
+
+    for (const c of contacts) {
+      const email = c.email.trim();
+      const key = email.toLowerCase();
+      if (!email || seen.has(key)) continue;
+      seen.add(key);
+      pool.push({
+        email,
+        name: c.name.trim(),
+        company: c.company.trim(),
+      });
+    }
+    for (const acc of accounts) {
+      const email = acc.email.trim();
+      const key = email.toLowerCase();
+      if (!email || seen.has(key)) continue;
+      seen.add(key);
+      pool.push({
+        email,
+        name: acc.displayName.trim(),
+        company: "",
+      });
+    }
+
+    const q = activeAddressFilter.query.trim().toLowerCase();
+    const filtered = q
+      ? pool.filter(
+          (item) =>
+            item.email.toLowerCase().includes(q) ||
+            item.name.toLowerCase().includes(q) ||
+            item.company.toLowerCase().includes(q),
+        )
+      : pool;
+
+    if (q) {
+      filtered.sort((a, b) => {
+        const score = (item: { email: string; name: string }) => {
+          const emailL = item.email.toLowerCase();
+          const nameL = item.name.toLowerCase();
+          if (emailL.startsWith(q)) return 0;
+          if (nameL.startsWith(q)) return 1;
+          if (emailL.includes(q)) return 2;
+          return 3;
+        };
+        const diff = score(a) - score(b);
+        return diff !== 0 ? diff : a.email.localeCompare(b.email);
+      });
+    }
+
+    return filtered.slice(0, 12);
+  }, [activeAddressFilter, contacts, accounts]);
+
+  useEffect(() => {
+    setActiveSuggestionIdx(0);
+  }, [activeAddressFilter?.op, activeAddressFilter?.query]);
 
   // Focus global search bar on "/" when no input or modal is active
   useEffect(() => {
@@ -151,11 +263,12 @@ export function TabBar() {
     }
   };
 
-  const handleSearchChange = (value: string) => {
+  const handleSearchChange = (value: string, cursor: number | null = null) => {
     if (value.trim().length > 0) {
       ensureMailTabForSearch();
     }
     setSearchText(value);
+    setSearchCursor(cursor ?? value.length);
   };
 
   const insertOperator = (op: string) => {
@@ -163,7 +276,34 @@ export function TabBar() {
     const trimmed = searchText.trimEnd();
     const next = trimmed ? `${trimmed} ${op}` : op;
     setSearchText(next);
-    searchInputRef.current?.focus();
+    setSearchCursor(next.length);
+    requestAnimationFrame(() => {
+      const el = searchInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      }
+    });
+  };
+
+  const applyAddressSuggestion = (email: string) => {
+    if (!activeAddressFilter) return;
+    ensureMailTabForSearch();
+    const before = searchText.slice(0, activeAddressFilter.tokenStart);
+    const after = searchText.slice(activeAddressFilter.tokenEnd);
+    const inserted = `${activeAddressFilter.op}${email}`;
+    const spacer = after.startsWith(" ") ? "" : " ";
+    const next = `${before}${inserted}${spacer}${after}`;
+    const nextCursor = before.length + inserted.length + 1;
+    setSearchText(next);
+    setSearchCursor(nextCursor);
+    requestAnimationFrame(() => {
+      const el = searchInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
   };
 
   const handleCloseWindow = async () => {
@@ -221,12 +361,63 @@ export function TabBar() {
             type="search"
             aria-label="Search mail"
             value={searchText}
-            onChange={(e) => handleSearchChange(e.target.value)}
-            onFocus={() => setSearchFocused(true)}
+            onChange={(e) =>
+              handleSearchChange(e.target.value, e.target.selectionStart)
+            }
+            onFocus={(e) => {
+              setSearchFocused(true);
+              setSearchCursor(e.target.selectionStart ?? e.target.value.length);
+            }}
+            onClick={(e) =>
+              setSearchCursor(
+                e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+              )
+            }
+            onKeyUp={(e) => {
+              if (
+                e.key === "ArrowDown" ||
+                e.key === "ArrowUp" ||
+                e.key === "Enter" ||
+                e.key === "Tab"
+              ) {
+                return;
+              }
+              setSearchCursor(
+                e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+              );
+            }}
             onKeyDown={(e) => {
+              if (activeAddressFilter && addressSuggestions.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setActiveSuggestionIdx((idx) =>
+                    (idx + 1) % addressSuggestions.length,
+                  );
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setActiveSuggestionIdx((idx) =>
+                    (idx - 1 + addressSuggestions.length) %
+                    addressSuggestions.length,
+                  );
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  const chosen =
+                    addressSuggestions[activeSuggestionIdx] ??
+                    addressSuggestions[0];
+                  if (chosen) {
+                    e.preventDefault();
+                    applyAddressSuggestion(chosen.email);
+                    return;
+                  }
+                }
+              }
               if (e.key === "Escape") {
                 if (searchText) {
                   setSearchText("");
+                  setSearchCursor(0);
                 } else {
                   setSearchFocused(false);
                   searchInputRef.current?.blur();
@@ -264,9 +455,67 @@ export function TabBar() {
           </button>
         </div>
 
-        {/* Floating search operator suggestions when focused */}
+        {/* Floating search operator & saved-contact suggestions when focused */}
         {searchFocused && (
             <div className="absolute left-0 top-full z-50 mt-1.5 w-[min(25rem,90vw)] rounded-lg border border-border-strong bg-surface p-2.5">
+              {activeAddressFilter && (
+                <div className="mb-2.5 border-b border-border pb-2">
+                  <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-fg-muted">
+                    <span>
+                      {activeAddressFilter.op === "from:"
+                        ? "Saved senders (from:)"
+                        : "Saved recipients (to:)"}
+                    </span>
+                    {addressSuggestions.length > 0 && (
+                      <span className="font-mono text-[11px] opacity-75">
+                        ↑↓ Enter
+                      </span>
+                    )}
+                  </div>
+                  {addressSuggestions.length > 0 ? (
+                    <div
+                      role="listbox"
+                      aria-label="Saved email suggestions"
+                      className="max-h-52 space-y-0.5 overflow-y-auto"
+                    >
+                      {addressSuggestions.map((item, idx) => {
+                        const isSelected = idx === activeSuggestionIdx;
+                        return (
+                          <button
+                            key={item.email.toLowerCase()}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onMouseEnter={() => setActiveSuggestionIdx(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyAddressSuggestion(item.email);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                              isSelected
+                                ? "bg-surface-2 text-fg"
+                                : "text-fg-muted hover:bg-surface-2/70 hover:text-fg"
+                            }`}
+                          >
+                            <span className="min-w-0 truncate font-medium text-fg">
+                              {item.name || item.email}
+                            </span>
+                            <span className="shrink-0 truncate font-mono text-[11px] text-fg-muted">
+                              {item.email}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="px-1 py-1 text-xs text-fg-muted">
+                      {activeAddressFilter.query.trim()
+                        ? `No saved emails matching "${activeAddressFilter.query.trim()}" — partial search still applies.`
+                        : "No saved contacts yet."}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="mb-1.5 text-xs font-medium text-fg-muted">
                 Search operators
               </div>

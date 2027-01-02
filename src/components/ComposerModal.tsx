@@ -13,11 +13,28 @@ import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Link from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
+import Underline from "@tiptap/extension-underline";
+import TextStyle from "@tiptap/extension-text-style";
+import Color from "@tiptap/extension-color";
+import Highlight from "@tiptap/extension-highlight";
+import FontFamily from "@tiptap/extension-font-family";
+import TextAlign from "@tiptap/extension-text-align";
+import Table from "@tiptap/extension-table";
+import TableRow from "@tiptap/extension-table-row";
+import TableHeader from "@tiptap/extension-table-header";
+import TableCell from "@tiptap/extension-table-cell";
 import {
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  AlignRight,
+  Baseline,
   Bold,
   Check,
+  ChevronDown,
   Clock,
   Code,
+  Highlighter,
   ImagePlus,
   Italic,
   Link2,
@@ -26,9 +43,15 @@ import {
   Loader2,
   Paperclip,
   Quote,
+  Redo2,
+  RemoveFormatting,
   Save,
   Send,
+  Strikethrough,
+  Table2,
   Trash2,
+  Underline as UnderlineIcon,
+  Undo2,
   Upload,
   X,
 } from "lucide-react";
@@ -46,6 +69,14 @@ import {
 } from "@/lib/queries";
 import { formatBytes } from "@/lib/format";
 import { detectMissingAttachmentMention } from "@/lib/attachmentDetector";
+import {
+  FONT_FAMILY_OPTIONS,
+  FONT_SIZE_OPTIONS,
+  FontSizeExtension,
+  formatEmailBodyHtml,
+  HIGHLIGHT_COLOR_SWATCHES,
+  TEXT_COLOR_SWATCHES,
+} from "@/lib/tiptapFormatting";
 import {
   handleTipTapImagePaste,
   ImageExtension,
@@ -81,17 +112,66 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-function getComposerToolbarMask(editor: Editor | null): number {
-  if (!editor) return 0;
-  return (
+interface ToolbarSnapshot {
+  mask: number;
+  fontFamily: string;
+  fontSize: string;
+  color: string;
+  highlight: string;
+  align: "left" | "center" | "right" | "justify";
+}
+
+const EMPTY_TOOLBAR_SNAPSHOT: ToolbarSnapshot = {
+  mask: 0,
+  fontFamily: "",
+  fontSize: "",
+  color: "",
+  highlight: "",
+  align: "left",
+};
+
+function getComposerToolbarSnapshot(editor: Editor | null): ToolbarSnapshot {
+  if (!editor) return EMPTY_TOOLBAR_SNAPSHOT;
+  const mask =
     (editor.isActive("bold") ? 1 : 0) |
     (editor.isActive("italic") ? 2 : 0) |
     (editor.isActive("code") ? 4 : 0) |
     (editor.isActive("bulletList") ? 8 : 0) |
     (editor.isActive("orderedList") ? 16 : 0) |
     (editor.isActive("blockquote") ? 32 : 0) |
-    (editor.isActive("link") ? 64 : 0)
-  );
+    (editor.isActive("link") ? 64 : 0) |
+    (editor.isActive("strike") ? 128 : 0) |
+    (editor.can().undo() ? 256 : 0) |
+    (editor.can().redo() ? 512 : 0) |
+    (editor.isActive("underline") ? 1024 : 0) |
+    (editor.isActive("table") ? 2048 : 0);
+
+  const textStyle = editor.getAttributes("textStyle") as {
+    fontFamily?: string;
+    fontSize?: string;
+    color?: string;
+  };
+  const highlightAttrs = editor.getAttributes("highlight") as {
+    color?: string;
+  };
+  const align: ToolbarSnapshot["align"] = editor.isActive({
+    textAlign: "center",
+  })
+    ? "center"
+    : editor.isActive({ textAlign: "right" })
+      ? "right"
+      : editor.isActive({ textAlign: "justify" })
+        ? "justify"
+        : "left";
+
+  return {
+    mask,
+    fontFamily: textStyle.fontFamily ?? "",
+    fontSize: textStyle.fontSize ?? "",
+    color: textStyle.color ?? "",
+    highlight: highlightAttrs.color ?? "",
+    align,
+  };
 }
 
 const ComposerToolbar = memo(function ComposerToolbar({
@@ -104,22 +184,48 @@ const ComposerToolbar = memo(function ComposerToolbar({
   onInsertInlineImage: (file: File | undefined) => void;
 }) {
   const inlineImageInputRef = useRef<HTMLInputElement>(null);
-  const [mask, setMask] = useState(0);
+  const [snap, setSnap] = useState<ToolbarSnapshot>(EMPTY_TOOLBAR_SNAPSHOT);
 
   useEffect(() => {
     if (!editor) return;
-    const syncMask = () => {
-      const next = getComposerToolbarMask(editor);
-      setMask((prev) => (prev === next ? prev : next));
+    const sync = () => {
+      const next = getComposerToolbarSnapshot(editor);
+      setSnap((prev) =>
+        prev.mask === next.mask &&
+        prev.fontFamily === next.fontFamily &&
+        prev.fontSize === next.fontSize &&
+        prev.color === next.color &&
+        prev.highlight === next.highlight &&
+        prev.align === next.align
+          ? prev
+          : next,
+      );
     };
-    syncMask();
-    editor.on("selectionUpdate", syncMask);
-    editor.on("update", syncMask);
+    sync();
+    editor.on("selectionUpdate", sync);
+    editor.on("update", sync);
     return () => {
-      editor.off("selectionUpdate", syncMask);
-      editor.off("update", syncMask);
+      editor.off("selectionUpdate", sync);
+      editor.off("update", sync);
     };
   }, [editor]);
+
+  const { mask } = snap;
+  const inTable = (mask & 2048) !== 0;
+  const currentFontLabel =
+    FONT_FAMILY_OPTIONS.find((f) => f.value === snap.fontFamily)?.label ??
+    "Default";
+  const currentSizeLabel =
+    FONT_SIZE_OPTIONS.find((s) => s.value === snap.fontSize)?.label ?? "Normal";
+
+  const AlignIcon =
+    snap.align === "center"
+      ? AlignCenter
+      : snap.align === "right"
+        ? AlignRight
+        : snap.align === "justify"
+          ? AlignJustify
+          : AlignLeft;
 
   return (
     <div
@@ -127,6 +233,124 @@ const ComposerToolbar = memo(function ComposerToolbar({
       aria-label="Text formatting"
       className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-border bg-surface/60 px-3 py-1.5"
     >
+      {/* Undo / Redo */}
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => editor?.chain().focus().undo().run()}
+        disabled={(mask & 256) === 0}
+        aria-label="Undo"
+        className="rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-35"
+        title="Undo (Ctrl+Z)"
+      >
+        <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => editor?.chain().focus().redo().run()}
+        disabled={(mask & 512) === 0}
+        aria-label="Redo"
+        className="rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg disabled:opacity-35"
+        title="Redo (Ctrl+Shift+Z)"
+      >
+        <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+
+      <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+
+      {/* Font Family */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Font family"
+            title="Font family"
+            className="flex items-center gap-1 rounded px-2 py-1 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          >
+            <span className="max-w-[5.25rem] truncate">{currentFontLabel}</span>
+            <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 min-w-[9.5rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+          >
+            {FONT_FAMILY_OPTIONS.map((opt) => (
+              <DropdownMenu.Item
+                key={opt.label}
+                onSelect={() => {
+                  if (!editor) return;
+                  if (opt.value) {
+                    editor.chain().focus().setFontFamily(opt.value).run();
+                  } else {
+                    editor.chain().focus().unsetFontFamily().run();
+                  }
+                }}
+                style={opt.value ? { fontFamily: opt.value } : undefined}
+                className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+              >
+                <span>{opt.label}</span>
+                {snap.fontFamily === opt.value && (
+                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                )}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      {/* Font Size */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Font size"
+            title="Font size"
+            className="flex items-center gap-1 rounded px-2 py-1 text-xs text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          >
+            <span>{currentSizeLabel}</span>
+            <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 min-w-[7.5rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+          >
+            {FONT_SIZE_OPTIONS.map((opt) => (
+              <DropdownMenu.Item
+                key={opt.label}
+                onSelect={() => {
+                  if (!editor) return;
+                  if (opt.value) {
+                    editor.chain().focus().setFontSize(opt.value).run();
+                  } else {
+                    editor.chain().focus().unsetFontSize().run();
+                  }
+                }}
+                className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+              >
+                <span style={opt.value ? { fontSize: opt.value } : undefined}>
+                  {opt.label}
+                </span>
+                {snap.fontSize === opt.value && (
+                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                )}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+
+      {/* Inline Marks: Bold, Italic, Underline, Strikethrough */}
       <button
         type="button"
         tabIndex={-1}
@@ -136,7 +360,7 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 1) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Bold"
+        title="Bold (Ctrl+B)"
       >
         <Bold className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -149,24 +373,212 @@ const ComposerToolbar = memo(function ComposerToolbar({
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
           (mask & 2) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Italic"
+        title="Italic (Ctrl+I)"
       >
         <Italic className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
       <button
         type="button"
         tabIndex={-1}
-        onClick={() => editor?.chain().focus().toggleCode().run()}
-        aria-label="Inline Code"
-        aria-pressed={(mask & 4) !== 0}
+        onClick={() => editor?.chain().focus().toggleUnderline().run()}
+        aria-label="Underline"
+        aria-pressed={(mask & 1024) !== 0}
         className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
-          (mask & 4) !== 0 ? "bg-surface-2 text-fg" : ""
+          (mask & 1024) !== 0 ? "bg-surface-2 text-fg" : ""
         }`}
-        title="Inline Code"
+        title="Underline (Ctrl+U)"
       >
-        <Code className="h-3.5 w-3.5" aria-hidden="true" />
+        <UnderlineIcon className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() => editor?.chain().focus().toggleStrike().run()}
+        aria-label="Strikethrough"
+        aria-pressed={(mask & 128) !== 0}
+        className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+          (mask & 128) !== 0 ? "bg-surface-2 text-fg" : ""
+        }`}
+        title="Strikethrough"
+      >
+        <Strikethrough className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+
+      {/* Text Color */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Text color"
+            title="Text color"
+            className="flex items-center gap-0.5 rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          >
+            <Baseline
+              className="h-3.5 w-3.5"
+              style={snap.color ? { color: snap.color } : undefined}
+              aria-hidden="true"
+            />
+            <ChevronDown className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 rounded-lg border border-border-strong bg-surface p-2 text-xs text-fg"
+          >
+            <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
+              Text color
+            </div>
+            <div className="grid grid-cols-6 gap-1.5">
+              {TEXT_COLOR_SWATCHES.map((swatch) => (
+                <DropdownMenu.Item
+                  key={swatch.label}
+                  onSelect={() => {
+                    if (!editor) return;
+                    if (swatch.value) {
+                      editor.chain().focus().setColor(swatch.value).run();
+                    } else {
+                      editor.chain().focus().unsetColor().run();
+                    }
+                  }}
+                  title={swatch.label}
+                  aria-label={swatch.label}
+                  className={`flex h-5 w-5 cursor-pointer items-center justify-center rounded border outline-none ${
+                    snap.color === swatch.value
+                      ? "border-accent ring-1 ring-accent"
+                      : "border-border-strong hover:scale-110"
+                  }`}
+                  style={{
+                    backgroundColor: swatch.value || "transparent",
+                  }}
+                >
+                  {!swatch.value && (
+                    <span className="text-[10px] font-medium text-fg-muted">
+                      A
+                    </span>
+                  )}
+                </DropdownMenu.Item>
+              ))}
+            </div>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      {/* Highlight Color */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Highlight color"
+            title="Highlight color"
+            className={`flex items-center gap-0.5 rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+              snap.highlight ? "bg-surface-2 text-fg" : ""
+            }`}
+          >
+            <Highlighter className="h-3.5 w-3.5" aria-hidden="true" />
+            <ChevronDown className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 rounded-lg border border-border-strong bg-surface p-2 text-xs text-fg"
+          >
+            <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
+              Highlight
+            </div>
+            <div className="flex items-center gap-1.5">
+              {HIGHLIGHT_COLOR_SWATCHES.map((swatch) => (
+                <DropdownMenu.Item
+                  key={swatch.label}
+                  onSelect={() => {
+                    if (!editor) return;
+                    if (swatch.value) {
+                      editor
+                        .chain()
+                        .focus()
+                        .setHighlight({ color: swatch.value })
+                        .run();
+                    } else {
+                      editor.chain().focus().unsetHighlight().run();
+                    }
+                  }}
+                  title={swatch.label}
+                  aria-label={swatch.label}
+                  className={`flex h-5 w-5 cursor-pointer items-center justify-center rounded border outline-none ${
+                    snap.highlight === swatch.value
+                      ? "border-accent ring-1 ring-accent"
+                      : "border-border-strong hover:scale-110"
+                  }`}
+                  style={{
+                    backgroundColor: swatch.value || "transparent",
+                  }}
+                >
+                  {!swatch.value && (
+                    <X className="h-3 w-3 text-fg-muted" aria-hidden="true" />
+                  )}
+                </DropdownMenu.Item>
+              ))}
+            </div>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
       <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+
+      {/* Text Alignment */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Text alignment"
+            title="Text alignment"
+            className="flex items-center gap-0.5 rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+          >
+            <AlignIcon className="h-3.5 w-3.5" aria-hidden="true" />
+            <ChevronDown className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 min-w-[8rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+          >
+            {(
+              [
+                { value: "left", label: "Align left", Icon: AlignLeft },
+                { value: "center", label: "Align center", Icon: AlignCenter },
+                { value: "right", label: "Align right", Icon: AlignRight },
+                { value: "justify", label: "Justify", Icon: AlignJustify },
+              ] as const
+            ).map(({ value, label, Icon }) => (
+              <DropdownMenu.Item
+                key={value}
+                onSelect={() =>
+                  editor?.chain().focus().setTextAlign(value).run()
+                }
+                className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+                  <span>{label}</span>
+                </span>
+                {snap.align === value && (
+                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                )}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      {/* Lists, Quote, Inline Code */}
       <button
         type="button"
         tabIndex={-1}
@@ -209,6 +621,23 @@ const ComposerToolbar = memo(function ComposerToolbar({
       <button
         type="button"
         tabIndex={-1}
+        onClick={() => editor?.chain().focus().toggleCode().run()}
+        aria-label="Inline Code"
+        aria-pressed={(mask & 4) !== 0}
+        className={`rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+          (mask & 4) !== 0 ? "bg-surface-2 text-fg" : ""
+        }`}
+        title="Inline Code"
+      >
+        <Code className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+
+      <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+
+      {/* Link, Inline Image, Table */}
+      <button
+        type="button"
+        tabIndex={-1}
         onClick={onSetLink}
         aria-label="Insert Link"
         aria-pressed={(mask & 64) !== 0}
@@ -240,6 +669,127 @@ const ComposerToolbar = memo(function ComposerToolbar({
         title="Insert Inline Image"
       >
         <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+
+      {/* Table Menu */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Table"
+            title="Table"
+            className={`flex items-center gap-0.5 rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg ${
+              inTable ? "bg-surface-2 text-fg" : ""
+            }`}
+          >
+            <Table2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <ChevronDown className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className="z-50 min-w-[10.5rem] rounded-lg border border-border-strong bg-surface p-1 text-xs text-fg"
+          >
+            <DropdownMenu.Item
+              onSelect={() =>
+                editor
+                  ?.chain()
+                  .focus()
+                  .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+                  .run()
+              }
+              className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+            >
+              Insert 3×3 table
+            </DropdownMenu.Item>
+            {inTable && (
+              <>
+                <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().addRowBefore().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Add row above
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().addRowAfter().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Add row below
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().deleteRow().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Delete row
+                </DropdownMenu.Item>
+                <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().addColumnBefore().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Add column left
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().addColumnAfter().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Add column right
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().deleteColumn().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Delete column
+                </DropdownMenu.Item>
+                <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                <DropdownMenu.Item
+                  onSelect={() =>
+                    editor?.chain().focus().deleteTable().run()
+                  }
+                  className="flex cursor-pointer items-center rounded-md px-2.5 py-1.5 text-danger outline-none hover:bg-surface-2 focus:bg-surface-2"
+                >
+                  Delete table
+                </DropdownMenu.Item>
+              </>
+            )}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      {/* Clear Formatting */}
+      <button
+        type="button"
+        tabIndex={-1}
+        onClick={() =>
+          editor
+            ?.chain()
+            .focus()
+            .unsetAllMarks()
+            .clearNodes()
+            .unsetTextAlign()
+            .run()
+        }
+        aria-label="Clear Formatting"
+        className="rounded p-1.5 text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+        title="Clear Formatting"
+      >
+        <RemoveFormatting className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
   );
@@ -431,6 +981,23 @@ export function ComposerTab({
     shouldRerenderOnTransaction: false,
     extensions: [
       StarterKit,
+      Underline,
+      TextStyle,
+      Color,
+      FontFamily,
+      FontSizeExtension,
+      Highlight.configure({
+        multicolor: true,
+      }),
+      TextAlign.configure({
+        types: ["heading", "paragraph"],
+      }),
+      Table.configure({
+        resizable: false,
+      }),
+      TableRow,
+      TableHeader,
+      TableCell,
       Link.configure({
         openOnClick: false,
       }),
@@ -869,7 +1436,7 @@ export function ComposerTab({
       cc: resolvedCc ? resolvedCc : null,
       bcc: resolvedBcc ? resolvedBcc : null,
       subject: subject.trim() || "(No subject)",
-      bodyHtml: editor?.getHTML() ?? "",
+      bodyHtml: formatEmailBodyHtml(editor?.getHTML() ?? ""),
       bodyText: editor?.getText() ?? "",
       inReplyTo: initial.inReplyTo,
       isDraft,

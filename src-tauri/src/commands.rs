@@ -1235,6 +1235,115 @@ pub async fn search_threads(
 }
 
 #[tauri::command]
+pub async fn search_remote_messages(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: SearchQuery,
+) -> AppResult<usize> {
+    let trimmed = req.query.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+
+    let accounts: Vec<Account> = if let Some(ref acc_id) = req.account_id {
+        state.db.get_account(acc_id)?.into_iter().collect()
+    } else {
+        state.db.list_accounts()?
+    };
+
+    if accounts.is_empty() {
+        return Ok(0);
+    }
+
+    let limit = req.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let sem = Arc::new(tokio::sync::Semaphore::new(5));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for account in accounts {
+        let sem = sem.clone();
+        let state_ref = state.inner().clone();
+        let query = trimmed.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let provider = state_ref.provider_for(&account).ok()?;
+            let folders = state_ref
+                .db
+                .list_folders(Some(&account.id))
+                .unwrap_or_default();
+            let fallback_folder_id = folders
+                .iter()
+                .find(|f| f.role == "archive")
+                .or_else(|| folders.iter().find(|f| f.role == "inbox"))
+                .or_else(|| folders.first())
+                .map(|f| f.id.clone())?;
+
+            let summaries = match provider.search_messages(&query, limit).await {
+                Ok(list) => list,
+                Err(err) => {
+                    warn!(
+                        "search_remote_messages failed for {} (query={query}): {err}",
+                        account.email
+                    );
+                    return Some(0usize);
+                }
+            };
+
+            let mut added = 0usize;
+            for msg in summaries {
+                let local_folder_id = folders
+                    .iter()
+                    .find(|f| {
+                        !msg.remote_folder_id.is_empty()
+                            && (f.remote_id == msg.remote_folder_id
+                                || f.role.eq_ignore_ascii_case(&msg.remote_folder_id))
+                    })
+                    .map(|f| f.id.clone())
+                    .unwrap_or_else(|| fallback_folder_id.clone());
+
+                if let Ok((_, is_new)) = state_ref.db.upsert_message(&crate::db::UpsertMessage {
+                    account_id: account.id.clone(),
+                    folder_id: local_folder_id,
+                    remote_id: msg.remote_id,
+                    remote_folder_id: msg.remote_folder_id,
+                    thread_id: msg.thread_id,
+                    subject: msg.subject,
+                    from_name: msg.from_name,
+                    from_email: msg.from_email,
+                    to_addrs: msg.to_addrs,
+                    cc_addrs: msg.cc_addrs,
+                    received_at: msg.received_at,
+                    unread: msg.unread,
+                    starred: msg.starred,
+                    has_attachments: msg.has_attachments,
+                    snippet: msg.snippet,
+                    body_html: None,
+                    body_text: None,
+                }) {
+                    if is_new {
+                        added += 1;
+                    }
+                }
+            }
+            Some(added)
+        });
+    }
+
+    let mut total_added = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(count)) = res {
+            total_added += count;
+        }
+    }
+
+    if total_added > 0 {
+        let unread = state.db.total_unread_inbox().unwrap_or(0);
+        update_tray_unread(&app, unread);
+        let _ = app.emit("mail:synced", ());
+    }
+    Ok(total_added)
+}
+
+#[tauri::command]
 pub async fn get_thread_messages(
     state: State<'_, Arc<AppState>>,
     account_id: String,
@@ -2683,6 +2792,54 @@ pub fn add_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> App
 #[tauri::command]
 pub fn remove_trusted_sender(state: State<'_, Arc<AppState>>, email: String) -> AppResult<()> {
     Ok(state.db.remove_trusted_sender(&email)?)
+}
+
+// ---------- External URL Opening (Wayland xdg-activation aware) ----------
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> AppResult<()> {
+    use tauri::Manager;
+
+    let trimmed = url.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err(AppError::Message(
+            "Only http, https, and mailto URLs can be opened".into(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let win_clone = win.clone();
+            let url_clone = trimmed.clone();
+            if win
+                .run_on_main_thread(move || {
+                    let gtk_win = win_clone.gtk_window().ok();
+                    // GDK_CURRENT_TIME = 0
+                    if let Err(err) = gtk::show_uri_on_window(gtk_win.as_ref(), &url_clone, 0) {
+                        warn!(
+                            "gtk::show_uri_on_window failed for {url_clone}: {err}; falling back to open::that_detached"
+                        );
+                        let _ = open::that_detached(&url_clone);
+                    }
+                })
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = &app;
+
+    open::that_detached(&trimmed)
+        .map_err(|err| AppError::Message(format!("Failed to open URL: {err}")))?;
+    Ok(())
 }
 
 #[cfg(test)]

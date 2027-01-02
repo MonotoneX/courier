@@ -52,6 +52,8 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        #[cfg(target_os = "linux")]
+        focus_linux_window(&win, false);
         if let Some(state) = app.try_state::<Arc<AppState>>() {
             state.set_window_focused(true);
         }
@@ -67,7 +69,10 @@ pub fn show_or_create_main_window(app: &AppHandle) -> Result<()> {
         .build()?;
 
     #[cfg(target_os = "linux")]
-    configure_linux_webview(&win);
+    {
+        configure_linux_webview(&win);
+        focus_linux_window(&win, true);
+    }
 
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         state.set_window_focused(win.is_focused().unwrap_or(true));
@@ -290,4 +295,71 @@ fn configure_linux_webview(win: &tauri::WebviewWindow<Wry>) {
     }) {
         warn!("Failed to configure Linux WebKitGTK settings: {err}");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn focus_linux_window(win: &tauri::WebviewWindow<Wry>, newly_created: bool) {
+    use gtk::prelude::GtkWindowExt;
+
+    let win_clone = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(gtk_win) = win_clone.gtk_window() {
+            // GDK_CURRENT_TIME = 0
+            gtk_win.present_with_time(0);
+        }
+    });
+
+    // Under Niri (Wayland), gtk_window_present cannot switch workspaces or steal focus
+    // from another app without an activation token; use Niri's IPC socket to focus our window.
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        let our_pid = std::process::id() as u64;
+        std::thread::spawn(move || {
+            let max_attempts = if newly_created { 10 } else { 2 };
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if focus_niri_window(our_pid) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn focus_niri_window(our_pid: u64) -> bool {
+    let Ok(output) = std::process::Command::new("niri")
+        .args(["msg", "--json", "windows"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(windows) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout) else {
+        return false;
+    };
+
+    let target_id = windows
+        .iter()
+        .find(|w| w.get("pid").and_then(|v| v.as_u64()) == Some(our_pid))
+        .or_else(|| {
+            windows.iter().find(|w| {
+                w.get("app_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id.eq_ignore_ascii_case("courier"))
+            })
+        })
+        .and_then(|w| w.get("id").and_then(|v| v.as_u64()));
+
+    let Some(window_id) = target_id else {
+        return false;
+    };
+
+    std::process::Command::new("niri")
+        .args(["msg", "action", "focus-window", "--id", &window_id.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
 }

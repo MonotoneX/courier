@@ -795,6 +795,7 @@ dependencies = [
  "directories",
  "futures-util",
  "glib",
+ "gtk",
  "html2text",
  "keyring",
  "lettre",

@@ -814,9 +814,25 @@ export const useUiStore = create<UiState>((set, get) => ({
           };
         }
       }
+      const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
+      let contextAccountId: string | null = null;
+      if (activeTab?.kind === "mailbox") {
+        contextAccountId =
+          activeTab.selectedAccountId ??
+          activeTab.selectedThread?.accountId ??
+          null;
+      } else if (activeTab?.kind === "thread") {
+        contextAccountId = activeTab.accountId;
+      } else if (activeTab?.kind === "compose") {
+        contextAccountId = activeTab.initial.accountId ?? null;
+      } else {
+        contextAccountId =
+          state.selectedAccountId ?? state.selectedThread?.accountId ?? null;
+      }
+
       const initial: Omit<ComposerState, "open"> = {
         mode: partial?.mode ?? "new",
-        accountId: partial?.accountId ?? null,
+        accountId: partial?.accountId ?? contextAccountId,
         to: partial?.to ?? "",
         cc: partial?.cc ?? "",
         bcc: partial?.bcc ?? "",

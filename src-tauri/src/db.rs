@@ -1435,14 +1435,31 @@ impl Database {
         if let Some(from_q) = &parsed.from {
             sql_params.push(format!("%{}%", escape_like(from_q)).into());
             where_clauses.push(format!(
-                "(LOWER(m.from_email) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.from_name) LIKE ?{idx} ESCAPE '\\')",
+                "(LOWER(m.from_email) LIKE ?{idx} ESCAPE '\\' \
+                 OR LOWER(m.from_name) LIKE ?{idx} ESCAPE '\\' \
+                 OR EXISTS ( \
+                     SELECT 1 FROM contacts c \
+                     WHERE c.email != '' \
+                       AND (LOWER(c.name) LIKE ?{idx} ESCAPE '\\' OR LOWER(c.email) LIKE ?{idx} ESCAPE '\\') \
+                       AND LOWER(m.from_email) = LOWER(c.email) \
+                 ))",
                 idx = sql_params.len()
             ));
         }
         if let Some(to_q) = &parsed.to {
             sql_params.push(format!("%{}%", escape_like(to_q)).into());
             where_clauses.push(format!(
-                "(LOWER(m.to_addrs) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.cc_addrs) LIKE ?{idx} ESCAPE '\\')",
+                "(LOWER(m.to_addrs) LIKE ?{idx} ESCAPE '\\' \
+                 OR LOWER(m.cc_addrs) LIKE ?{idx} ESCAPE '\\' \
+                 OR EXISTS ( \
+                     SELECT 1 FROM contacts c \
+                     WHERE c.email != '' \
+                       AND (LOWER(c.name) LIKE ?{idx} ESCAPE '\\' OR LOWER(c.email) LIKE ?{idx} ESCAPE '\\') \
+                       AND ( \
+                           INSTR(LOWER(m.to_addrs), LOWER(c.email)) > 0 \
+                           OR INSTR(LOWER(m.cc_addrs), LOWER(c.email)) > 0 \
+                       ) \
+                 ))",
                 idx = sql_params.len()
             ));
         }
@@ -1478,7 +1495,7 @@ impl Database {
                     "JOIN messages_fts ON messages_fts.rowid = m.rowid",
                     "snippet(messages_fts, 4, '<mark>', '</mark>', '…', 18)",
                     "bm25(messages_fts)",
-                    "agg.best_rank ASC, agg.last_message_at DESC",
+                    "agg.last_message_at DESC, agg.best_rank ASC",
                 )
             } else {
                 ("", "NULL", "0.0", "agg.last_message_at DESC")
@@ -2748,6 +2765,134 @@ mod tests {
             .unwrap();
         assert_eq!(typo_fuzzy.len(), 1);
         assert_eq!(typo_fuzzy[0].thread_id, "t-1");
+
+        // Insert an older message with higher keyword density and a newer message with 1 match
+        // to verify FTS search results are ordered chronologically (newest first).
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: folder_id.clone(),
+            remote_id: "r-old-dense".into(),
+            remote_folder_id: "f-inbox".into(),
+            thread_id: "t-old-dense".into(),
+            subject: "receipt receipt receipt receipt".into(),
+            snippet: "receipt receipt receipt".into(),
+            from_name: "Old Sender".into(),
+            from_email: "old@example.com".into(),
+            to_addrs: "me@example.com".into(),
+            cc_addrs: "".into(),
+            received_at: 1_699_990_000,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            body_html: None,
+            body_text: Some("receipt receipt receipt receipt receipt".into()),
+        })
+        .unwrap();
+
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: folder_id.clone(),
+            remote_id: "r-newest".into(),
+            remote_folder_id: "f-inbox".into(),
+            thread_id: "t-newest".into(),
+            subject: "Latest update".into(),
+            snippet: "Here is your receipt".into(),
+            from_name: "New Sender".into(),
+            from_email: "new@example.com".into(),
+            to_addrs: "me@example.com".into(),
+            cc_addrs: "".into(),
+            received_at: 1_700_005_000,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            body_html: None,
+            body_text: Some("Here is your receipt.".into()),
+        })
+        .unwrap();
+
+        let chrono_results = db
+            .search_threads(&SearchQuery {
+                query: "receipt".into(),
+                account_id: None,
+                folder_id: None,
+                folder_role: None,
+                fuzzy: false,
+                limit: Some(20),
+            })
+            .unwrap();
+        let ordered_ids: Vec<&str> = chrono_results.iter().map(|t| t.thread_id.as_str()).collect();
+        assert_eq!(ordered_ids, vec!["t-newest", "t-1", "t-old-dense"]);
+
+        // Partial matching on to: and from: (both direct email substring and via saved contact name)
+        db.upsert_contact(
+            &ContactInput {
+                id: None,
+                account_id: Some(acc.id.clone()),
+                name: "Johnathan Alias".into(),
+                email: "jdoe@company.com".into(),
+                phone: String::new(),
+                company: String::new(),
+                notes: String::new(),
+            },
+            "local",
+            None,
+        )
+        .unwrap();
+
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: folder_id.clone(),
+            remote_id: "r-to-direct".into(),
+            remote_folder_id: "f-inbox".into(),
+            thread_id: "t-to-direct".into(),
+            subject: "Direct partial email".into(),
+            snippet: "Hello John".into(),
+            from_name: "Me".into(),
+            from_email: "me@zoho.com".into(),
+            to_addrs: "john.doe@gmail.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_700_010_000,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            body_html: None,
+            body_text: Some("Hello John".into()),
+        })
+        .unwrap();
+
+        db.upsert_message(&UpsertMessage {
+            account_id: acc.id.clone(),
+            folder_id: folder_id.clone(),
+            remote_id: "r-to-contact".into(),
+            remote_folder_id: "f-inbox".into(),
+            thread_id: "t-to-contact".into(),
+            subject: "Via saved contact name".into(),
+            snippet: "Project notes".into(),
+            from_name: "Me".into(),
+            from_email: "me@zoho.com".into(),
+            to_addrs: "jdoe@company.com".into(),
+            cc_addrs: String::new(),
+            received_at: 1_700_009_000,
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            body_html: None,
+            body_text: Some("Project notes".into()),
+        })
+        .unwrap();
+
+        let to_john = db
+            .search_threads(&SearchQuery {
+                query: "to:john".into(),
+                account_id: None,
+                folder_id: None,
+                folder_role: None,
+                fuzzy: false,
+                limit: Some(20),
+            })
+            .unwrap();
+        let to_john_ids: Vec<&str> = to_john.iter().map(|t| t.thread_id.as_str()).collect();
+        assert_eq!(to_john_ids, vec!["t-to-direct", "t-to-contact"]);
     }
 
     #[test]

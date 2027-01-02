@@ -652,6 +652,203 @@ impl ImapProvider {
 
         Ok(out)
     }
+
+    async fn search_messages_on_session(
+        &self,
+        session: &mut ImapSession,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let max_results = limit.clamp(1, 100);
+        let has_gmail_ext = session
+            .capabilities()
+            .await
+            .map(|caps| caps.has_str("X-GM-EXT-1"))
+            .unwrap_or(false);
+
+        let (mailboxes, imap_query) = if has_gmail_ext {
+            let all_mail = self.resolve_all_mail_folder(session).await?;
+            let escaped = query.trim().replace('\\', "\\\\").replace('"', "\\\"");
+            (vec![all_mail], format!("X-GM-RAW \"{escaped}\""))
+        } else {
+            let criteria = build_imap_search_criteria(query);
+            if criteria.is_empty() {
+                return Ok(Vec::new());
+            }
+            let folders = self.list_folders_on_session(session).await.unwrap_or_default();
+            let mut targets: Vec<String> = Vec::new();
+            for preferred_role in ["inbox", "sent", "archive"] {
+                if let Some(f) = folders.iter().find(|f| f.role == preferred_role) {
+                    if !targets.contains(&f.remote_id) {
+                        targets.push(f.remote_id.clone());
+                    }
+                }
+            }
+            if targets.is_empty() {
+                targets.push("INBOX".into());
+            }
+            (targets, criteria)
+        };
+
+        let mut all_results: Vec<RemoteMessageSummary> = Vec::new();
+
+        for mailbox_name in mailboxes {
+            if session.examine(&mailbox_name).await.is_err() {
+                continue;
+            }
+            let Ok(uid_set) = session.uid_search(&imap_query).await else {
+                continue;
+            };
+            let mut uids: Vec<u32> = uid_set.into_iter().collect();
+            if uids.is_empty() {
+                continue;
+            }
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.truncate(max_results);
+            let uid_seq = uids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let Ok(fetches_stream) = session
+                .uid_fetch(&uid_seq, "(UID FLAGS INTERNALDATE ENVELOPE)")
+                .await
+            else {
+                continue;
+            };
+            let Ok(fetches): Result<Vec<_>, _> = fetches_stream.try_collect().await else {
+                continue;
+            };
+
+            for fetch in fetches {
+                let Some(uid) = fetch.uid else {
+                    continue;
+                };
+                let mut seen = false;
+                let mut starred = false;
+                let mut deleted = false;
+                for flag in fetch.flags() {
+                    match flag {
+                        async_imap::types::Flag::Seen => seen = true,
+                        async_imap::types::Flag::Flagged => starred = true,
+                        async_imap::types::Flag::Deleted => deleted = true,
+                        _ => {}
+                    }
+                }
+                if deleted {
+                    continue;
+                }
+                let received_at = fetch
+                    .internal_date()
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or(0);
+                let (subject, from_name, from_email, to_addrs, cc_addrs, thread_id) =
+                    if let Some(env) = fetch.envelope() {
+                        let subj = env
+                            .subject
+                            .as_deref()
+                            .map(|b| decode_rfc2047_header(&String::from_utf8_lossy(b)))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "(No subject)".to_string());
+                        let (fnm, fem) = env
+                            .from
+                            .as_ref()
+                            .and_then(|v| v.first())
+                            .map(decode_imap_addr)
+                            .unwrap_or_default();
+                        let display_from = if fnm.is_empty() {
+                            fem.split('@').next().unwrap_or(&fem).to_string()
+                        } else {
+                            fnm
+                        };
+                        let to = format_addr_list(env.to.as_ref());
+                        let cc = format_addr_list(env.cc.as_ref());
+                        let norm_subj = normalize_thread_subject(&subj);
+                        let tid = if !norm_subj.is_empty() && norm_subj != "(no subject)" {
+                            format!("subj:{norm_subj}")
+                        } else {
+                            encode_imap_remote_id(&mailbox_name, uid)
+                        };
+                        (subj, display_from, fem, to, cc, tid)
+                    } else {
+                        (
+                            "(No subject)".to_string(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            encode_imap_remote_id(&mailbox_name, uid),
+                        )
+                    };
+
+                all_results.push(RemoteMessageSummary {
+                    remote_id: encode_imap_remote_id(&mailbox_name, uid),
+                    remote_folder_id: mailbox_name.clone(),
+                    thread_id,
+                    subject,
+                    from_name,
+                    from_email,
+                    to_addrs,
+                    cc_addrs,
+                    received_at,
+                    unread: !seen,
+                    starred,
+                    has_attachments: false,
+                    snippet: String::new(),
+                });
+            }
+        }
+
+        all_results.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        all_results.truncate(max_results);
+        Ok(all_results)
+    }
+}
+
+fn build_imap_search_criteria(query: &str) -> String {
+    let quote_imap = |s: &str| {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for token in query.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("from:") {
+            if !v.is_empty() {
+                parts.push(format!("FROM {}", quote_imap(&token[5..])));
+            }
+        } else if let Some(v) = lower.strip_prefix("to:") {
+            if !v.is_empty() {
+                parts.push(format!("TO {}", quote_imap(&token[3..])));
+            }
+        } else if let Some(v) = lower.strip_prefix("subject:") {
+            if !v.is_empty() {
+                parts.push(format!("SUBJECT {}", quote_imap(&token[8..])));
+            }
+        } else if lower == "is:unread" {
+            parts.push("UNSEEN".into());
+        } else if lower == "is:read" {
+            parts.push("SEEN".into());
+        } else if lower == "is:starred" {
+            parts.push("FLAGGED".into());
+        } else if let Some(v) = lower.strip_prefix("after:") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+                parts.push(format!("SINCE {}", date.format("%d-%b-%Y")));
+            }
+        } else if let Some(v) = lower.strip_prefix("before:") {
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+                parts.push(format!("BEFORE {}", date.format("%d-%b-%Y")));
+            }
+        } else if lower.starts_with("in:")
+            || lower == "has:attachment"
+            || lower.starts_with("filename:")
+        {
+            continue;
+        } else {
+            parts.push(format!("TEXT {}", quote_imap(token)));
+        }
+    }
+    parts.join(" ")
 }
 
 /// Returns `true` for virtual IMAP mailboxes that only mirror messages already
@@ -955,6 +1152,32 @@ impl MailProvider for ImapProvider {
                 let mut fresh = self.connect().await?;
                 let out = self
                     .list_messages_on_session(&mut fresh, remote_folder_id, start, limit)
+                    .await?;
+                self.release_session(fresh).await;
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (mut session, reused) = self.acquire_session().await?;
+        match self.search_messages_on_session(&mut session, query, limit).await {
+            Ok(out) => {
+                self.release_session(session).await;
+                Ok(out)
+            }
+            Err(_) if reused => {
+                let mut fresh = self.connect().await?;
+                let out = self
+                    .search_messages_on_session(&mut fresh, query, limit)
                     .await?;
                 self.release_session(fresh).await;
                 Ok(out)

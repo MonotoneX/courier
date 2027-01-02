@@ -967,6 +967,133 @@ impl MailProvider for GoogleProvider {
         Ok(summaries)
     }
 
+    async fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let token = self.access_token().await?;
+        let max_results = limit.clamp(1, 100);
+        let url = format!(
+            "{GMAIL_API_BASE}/messages?maxResults={max_results}&q={}",
+            urlencoding::encode(trimmed)
+        );
+        let resp = self.http.get(&url).bearer_auth(&token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("Gmail search_messages failed ({status}): {txt}");
+        }
+        let list_resp: GmailMessageListResponse = resp.json().await?;
+        if list_resp.messages.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sem = Arc::new(Semaphore::new(8));
+        let mut join_set = JoinSet::new();
+
+        for m in list_resp.messages.into_iter().take(max_results) {
+            let sem = sem.clone();
+            let http = self.http.clone();
+            let token = token.clone();
+            let msg_id = m.id;
+
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let url = format!(
+                    "{GMAIL_API_BASE}/messages/{}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Date",
+                    urlencoding::encode(&msg_id)
+                );
+                let resp = http.get(&url).bearer_auth(&token).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let msg: GmailMessage = resp.json().await.ok()?;
+
+                let headers = msg
+                    .payload
+                    .as_ref()
+                    .map(|p| p.headers.as_slice())
+                    .unwrap_or(&[]);
+
+                let subject_raw = header_value(headers, "Subject").unwrap_or("").trim();
+                let subject = if subject_raw.is_empty() {
+                    "(No subject)".to_string()
+                } else {
+                    subject_raw.to_string()
+                };
+                let (from_name, from_email) =
+                    parse_from_header(header_value(headers, "From").unwrap_or(""));
+                let to_addrs = header_value(headers, "To").unwrap_or("").trim().to_string();
+                let cc_addrs = header_value(headers, "Cc").unwrap_or("").trim().to_string();
+
+                let received_at = msg
+                    .internal_date
+                    .parse::<i64>()
+                    .map(|ms| if ms > 10_000_000_000 { ms / 1000 } else { ms })
+                    .ok()
+                    .or_else(|| {
+                        header_value(headers, "Date")
+                            .and_then(|d| chrono::DateTime::parse_from_rfc2822(d).ok())
+                            .map(|dt| dt.timestamp())
+                    })
+                    .unwrap_or(0);
+
+                let unread = msg.label_ids.iter().any(|l| l == "UNREAD");
+                let starred = msg.label_ids.iter().any(|l| l == "STARRED");
+                let remote_folder_id = if msg.label_ids.iter().any(|l| l == "INBOX") {
+                    "INBOX"
+                } else if msg.label_ids.iter().any(|l| l == "SENT") {
+                    "SENT"
+                } else if msg.label_ids.iter().any(|l| l == "DRAFT") {
+                    "DRAFT"
+                } else if msg.label_ids.iter().any(|l| l == "TRASH") {
+                    "TRASH"
+                } else if msg.label_ids.iter().any(|l| l == "SPAM") {
+                    "SPAM"
+                } else {
+                    "ARCHIVE"
+                }
+                .to_string();
+
+                let thread_id = if msg.thread_id.is_empty() {
+                    msg.id.clone()
+                } else {
+                    msg.thread_id
+                };
+
+                Some(RemoteMessageSummary {
+                    remote_id: msg.id,
+                    remote_folder_id,
+                    thread_id,
+                    subject,
+                    from_name,
+                    from_email,
+                    to_addrs,
+                    cc_addrs,
+                    received_at,
+                    unread,
+                    starred,
+                    has_attachments: false,
+                    snippet: decode_html_entities(&msg.snippet).trim().to_string(),
+                })
+            });
+        }
+
+        let mut summaries = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(summary)) = res {
+                summaries.push(summary);
+            }
+        }
+        summaries.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        Ok(summaries)
+    }
+
     async fn fetch_message_body(
         &self,
         local_message_id: &str,

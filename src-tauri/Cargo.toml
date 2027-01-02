@@ -62,6 +62,7 @@ futures-util = "0.3"
 webkit2gtk = "3"
 webkit2gtk-sys = { version = "3", features = ["v2_42"] }
 glib = "0.22"
+gtk = "0.19"
 
 [profile.release]
 panic = "abort"

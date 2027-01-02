@@ -28,7 +28,9 @@ pub fn send_batch_mail_notification(app: AppHandle, count: usize, account_label:
 
         #[cfg(target_os = "linux")]
         {
-            notif.action("default", "Open");
+            notif
+                .hint(notify_rust::Hint::DesktopEntry("courier".into()))
+                .action("default", "Open");
             match notif.show() {
                 Ok(handle) => {
                     handle.wait_for_action(|action| {
@@ -75,6 +77,7 @@ pub fn send_mail_notification(
         #[cfg(target_os = "linux")]
         {
             notif
+                .hint(notify_rust::Hint::DesktopEntry("courier".into()))
                 .action("default", "Open")
                 .action("mark_read", "Mark as Read")
                 .action("archive", "Archive");

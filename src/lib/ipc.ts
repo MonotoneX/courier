@@ -111,6 +111,8 @@ export const api = {
     }),
   searchThreads: (req: SearchQuery) =>
     invoke<ThreadSummary[]>("search_threads", { req }),
+  searchRemoteMessages: (req: SearchQuery) =>
+    invoke<number>("search_remote_messages", { req }),
   getThreadMessages: (accountId: string, threadId: string) =>
     invoke<MessageDetail[]>("get_thread_messages", { accountId, threadId }),
   setThreadUnread: (accountId: string, threadId: string, unread: boolean) =>
@@ -210,6 +212,7 @@ export const api = {
     invoke<void>("add_trusted_sender", { email }),
   removeTrustedSender: (email: string) =>
     invoke<void>("remove_trusted_sender", { email }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   // Pending cold-start UI events (tray Compose / notification click)
   takePendingUiEvents: () => invoke<PendingUiEvents>("take_pending_ui_events"),

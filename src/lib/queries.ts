@@ -320,6 +320,18 @@ export function useSearchThreads(req: SearchQuery, enabled: boolean) {
   });
 }
 
+export function useSearchRemoteMessages() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: SearchQuery) => api.searchRemoteMessages(req),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["search"] });
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    },
+  });
+}
+
 export function useThreadMessages(
   accountId: string | null,
   threadId: string | null,

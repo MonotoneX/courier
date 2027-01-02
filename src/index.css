@@ -150,17 +150,18 @@ mark.courier-mark,
   font-weight: 500;
 }
 
-/* TipTap editor styling */
+/* TipTap editor styling (zero-margin line model matching Gmail / Zoho Mail) */
 .ProseMirror {
   outline: none;
   min-height: 14rem;
   color: var(--fg);
   font-size: 0.9375rem;
-  line-height: 1.65;
+  line-height: 1.5;
 }
 
 .ProseMirror p {
-  margin: 0.35em 0;
+  margin: 0;
+  min-height: 1.5em;
 }
 
 .ProseMirror h1,
@@ -237,6 +238,45 @@ mark.courier-mark,
   height: auto;
   border-radius: 4px;
   margin: 0.25em 0;
+}
+
+.ProseMirror mark {
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.5em 0;
+  table-layout: fixed;
+}
+
+.ProseMirror th,
+.ProseMirror td {
+  border: 1px solid var(--border-strong);
+  padding: 0.35rem 0.6rem;
+  vertical-align: top;
+  min-width: 2.5rem;
+}
+
+.ProseMirror th {
+  background-color: var(--surface-2);
+  font-weight: 600;
+  text-align: left;
+}
+
+.ProseMirror .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+
+.ProseMirror th,
+.ProseMirror td {
+  position: relative;
 }
 
 .signature-editor .ProseMirror {

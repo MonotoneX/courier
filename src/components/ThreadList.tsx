@@ -7,6 +7,7 @@ import {
   Archive,
   Check,
   ChevronDown,
+  Cloud,
   Filter,
   Loader2,
   Mail,
@@ -29,6 +30,7 @@ import {
   usePendingActions,
   useSchedulePendingThreadAction,
   useScheduledSends,
+  useSearchRemoteMessages,
   useSearchThreads,
   useSettings,
   useThreads,
@@ -494,6 +496,55 @@ export function ThreadList() {
     },
     debouncedSearch.length > 0,
   );
+  const searchRemoteMessages = useSearchRemoteMessages();
+  const [remoteSearchedQuery, setRemoteSearchedQuery] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    setRemoteSearchedQuery(null);
+  }, [debouncedSearch, effectiveAccountId]);
+
+  const handleSearchServerHistory = useCallback(() => {
+    const q = debouncedSearch.trim();
+    if (!q || searchRemoteMessages.isPending) return;
+    searchRemoteMessages.mutate(
+      {
+        query: q,
+        accountId: effectiveAccountId,
+        folderId: null,
+        folderRole: null,
+        fuzzy: fuzzySearch,
+        limit: 50,
+      },
+      {
+        onSuccess: (added) => {
+          setRemoteSearchedQuery(q);
+          if (added > 0) {
+            showToast(
+              `Found ${added} older email${added === 1 ? "" : "s"} on server`,
+              "success",
+            );
+          } else {
+            showToast("No older matching emails found on server");
+          }
+        },
+        onError: (err) =>
+          showToast(
+            err instanceof Error
+              ? err.message
+              : "Failed to search older emails on server",
+            "error",
+          ),
+      },
+    );
+  }, [
+    debouncedSearch,
+    effectiveAccountId,
+    fuzzySearch,
+    searchRemoteMessages,
+    showToast,
+  ]);
 
   const pendingHiddenKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -1377,6 +1428,34 @@ export function ThreadList() {
                   ? "Scheduled emails, undo-send countdowns, and offline retries will appear here."
                   : "Messages in this mailbox will appear here."}
             </p>
+            {isSearching && accounts.length > 0 && (
+              <div className="mt-3 flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={searchRemoteMessages.isPending}
+                  onClick={handleSearchServerHistory}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:bg-surface-2 disabled:opacity-50"
+                >
+                  {searchRemoteMessages.isPending ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                      Searching server history…
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+                      Search older emails on server
+                    </>
+                  )}
+                </button>
+                {remoteSearchedQuery === debouncedSearch &&
+                  !searchRemoteMessages.isPending && (
+                    <span className="text-[11px] text-fg-muted">
+                      No additional matches found on server
+                    </span>
+                  )}
+              </div>
+            )}
             {!isSearching && !starredOnly && accounts.length > 0 && !reachedRemoteEnd && (
               <button
                 type="button"
@@ -1468,6 +1547,34 @@ export function ThreadList() {
             )}
 
             {/* Bottom pagination / load older emails footer */}
+            {threads.length > 0 && isSearching && accounts.length > 0 && (
+              <div className="flex flex-col items-center justify-center gap-1 border-t border-border px-3 py-3 text-xs text-fg-muted">
+                <button
+                  type="button"
+                  disabled={searchRemoteMessages.isPending}
+                  onClick={handleSearchServerHistory}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-border-strong hover:text-fg disabled:opacity-50"
+                >
+                  {searchRemoteMessages.isPending ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                      Searching server history…
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                      Search older emails on server
+                    </>
+                  )}
+                </button>
+                {remoteSearchedQuery === debouncedSearch &&
+                  !searchRemoteMessages.isPending && (
+                    <span className="text-[11px] text-fg-muted">
+                      Server history checked for “{debouncedSearch}”
+                    </span>
+                  )}
+              </div>
+            )}
             {threads.length > 0 && !isSearching && !starredOnly && accounts.length > 0 && (
               <div className="flex items-center justify-center border-t border-border px-3 py-3 text-xs text-fg-muted">
                 {loadMoreMessages.isPending ? (

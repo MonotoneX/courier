@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import DOMPurify from "dompurify";
 import {
   Archive,
@@ -388,7 +387,7 @@ function ShadowEmailBody({
                 to: rawTo,
               });
             } else if (/^https?:\/\//i.test(href)) {
-              void openUrl(href);
+              void api.openExternalUrl(href);
             }
           }
           return;
@@ -1007,26 +1006,68 @@ export function ThreadView({
       return;
     }
 
-    const ownEmail = receivingAccount?.email.toLowerCase() ?? "";
+    const dedupeEmails = (emails: string[]) => {
+      const seen = new Set<string>();
+      const result: string[] = [];
+      for (const email of emails) {
+        const key = email.trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        result.push(email.trim());
+      }
+      return result;
+    };
+
+    const accountEmail = (
+      receivingAccount?.email ??
+      accounts.find((a) => a.id === msg.accountId)?.email ??
+      ""
+    ).toLowerCase();
+    const isFromSelf =
+      accountEmail !== "" && msg.fromEmail.trim().toLowerCase() === accountEmail;
+
+    let to = msg.fromEmail;
     let cc = "";
-    if (mode === "replyAll") {
-      const allRecipients = [
-        ...parseEmailList(msg.toAddrs),
-        ...parseEmailList(msg.ccAddrs),
-      ]
-        .map((a) => a.email)
-        .filter(
-          (email) =>
-            email.toLowerCase() !== ownEmail &&
-            email.toLowerCase() !== msg.fromEmail.toLowerCase(),
+
+    if (isFromSelf) {
+      const originalTo = dedupeEmails(
+        parseEmailList(msg.toAddrs)
+          .map((a) => a.email)
+          .filter((email) => email.toLowerCase() !== accountEmail),
+      );
+      to = originalTo.join(", ");
+
+      if (mode === "replyAll") {
+        const toSet = new Set(originalTo.map((e) => e.toLowerCase()));
+        const originalCc = dedupeEmails(
+          parseEmailList(msg.ccAddrs)
+            .map((a) => a.email)
+            .filter(
+              (email) =>
+                email.toLowerCase() !== accountEmail &&
+                !toSet.has(email.toLowerCase()),
+            ),
         );
-      cc = Array.from(new Set(allRecipients)).join(", ");
+        cc = originalCc.join(", ");
+      }
+    } else if (mode === "replyAll") {
+      const fromLower = msg.fromEmail.trim().toLowerCase();
+      const allRecipients = dedupeEmails(
+        [...parseEmailList(msg.toAddrs), ...parseEmailList(msg.ccAddrs)]
+          .map((a) => a.email)
+          .filter(
+            (email) =>
+              email.toLowerCase() !== accountEmail &&
+              email.toLowerCase() !== fromLower,
+          ),
+      );
+      cc = allRecipients.join(", ");
     }
 
     openComposer({
       mode,
       accountId: msg.accountId,
-      to: msg.fromEmail,
+      to,
       cc,
       subject: normalizeReplySubject(msg.subject, "Re:"),
       inReplyTo: msg.remoteId,
@@ -1906,7 +1947,7 @@ export function ThreadView({
                                     href={part}
                                     onClick={(e) => {
                                       e.preventDefault();
-                                      void openUrl(part);
+                                      void api.openExternalUrl(part);
                                     }}
                                     className="text-accent underline underline-offset-2 hover:opacity-80"
                                   >
@@ -2131,7 +2172,7 @@ export function ThreadView({
           }
           if (previewData && "kind" in previewData && previewData.kind === "inline-image") {
             if (/^https?:\/\//i.test(previewData.src)) {
-              void openUrl(previewData.src).catch(() =>
+              void api.openExternalUrl(previewData.src).catch(() =>
                 showToast("Could not open image URL", "error"),
               );
             } else {

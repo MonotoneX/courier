@@ -812,6 +812,258 @@ impl MailProvider for EwsProvider {
         Ok(out)
     }
 
+    async fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteMessageSummary>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let max_entries = limit.clamp(1, 100);
+        let body = format!(
+            r#"
+<m:FindItem Traversal="Shallow">
+  <m:ItemShape>
+    <t:BaseShape>Default</t:BaseShape>
+    <t:AdditionalProperties>
+      <t:FieldURI FieldURI="item:ParentFolderId" />
+      <t:FieldURI FieldURI="item:ConversationId" />
+      <t:FieldURI FieldURI="item:DateTimeReceived" />
+      <t:FieldURI FieldURI="item:HasAttachments" />
+      <t:FieldURI FieldURI="item:Preview" />
+      <t:FieldURI FieldURI="item:DisplayTo" />
+      <t:FieldURI FieldURI="item:DisplayCc" />
+      <t:FieldURI FieldURI="message:IsRead" />
+      <t:FieldURI FieldURI="message:From" />
+      <t:FieldURI FieldURI="item:Flag" />
+      <t:ExtendedFieldURI PropertyTag="0x5D01" PropertyType="String" />
+      <t:ExtendedFieldURI PropertyTag="0x5D02" PropertyType="String" />
+    </t:AdditionalProperties>
+  </m:ItemShape>
+  <m:IndexedPageItemView MaxEntriesReturned="{max_entries}" Offset="0" BasePoint="Beginning" />
+  <m:SortOrder>
+    <t:FieldOrder Order="Descending">
+      <t:FieldURI FieldURI="item:DateTimeReceived" />
+    </t:FieldOrder>
+  </m:SortOrder>
+  <m:ParentFolderIds>
+    <t:DistinguishedFolderId Id="inbox" />
+    <t:DistinguishedFolderId Id="sentitems" />
+  </m:ParentFolderIds>
+  <m:QueryString>{}</m:QueryString>
+</m:FindItem>"#,
+            xml_escape(trimmed)
+        );
+
+        let xml = self.soap_request(&body).await?;
+        let mut reader = Reader::from_str(&xml);
+        let mut out = Vec::new();
+
+        let mut in_msg = false;
+        let mut in_from = false;
+        let mut in_ext_prop = false;
+        let mut ext_prop_is_sender_smtp = false;
+        let mut cur_tag = String::new();
+        let mut id = String::new();
+        let mut parent_folder_id = String::new();
+        let mut conv_id = String::new();
+        let mut subject = String::new();
+        let mut preview = String::new();
+        let mut from_name = String::new();
+        let mut from_email = String::new();
+        let mut sender_smtp = String::new();
+        let mut display_to = String::new();
+        let mut display_cc = String::new();
+        let mut received = String::new();
+        let mut is_read = false;
+        let mut has_attachments = false;
+        let mut flagged = false;
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "Message" {
+                        in_msg = true;
+                        in_from = false;
+                        in_ext_prop = false;
+                        ext_prop_is_sender_smtp = false;
+                        id.clear();
+                        parent_folder_id.clear();
+                        conv_id.clear();
+                        subject.clear();
+                        preview.clear();
+                        from_name.clear();
+                        from_email.clear();
+                        sender_smtp.clear();
+                        display_to.clear();
+                        display_cc.clear();
+                        received.clear();
+                        is_read = false;
+                        has_attachments = false;
+                        flagged = false;
+                    } else if in_msg {
+                        if tag == "From" {
+                            in_from = true;
+                        } else if tag == "ExtendedProperty" {
+                            in_ext_prop = true;
+                            ext_prop_is_sender_smtp = false;
+                        } else if tag == "ItemId" {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == "Id" {
+                                    id = attr.unescape_value().unwrap_or_default().into_owned();
+                                }
+                            }
+                        } else if tag == "ParentFolderId" {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == "Id" {
+                                    parent_folder_id =
+                                        attr.unescape_value().unwrap_or_default().into_owned();
+                                }
+                            }
+                        } else if tag == "ConversationId" {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == "Id" {
+                                    conv_id =
+                                        attr.unescape_value().unwrap_or_default().into_owned();
+                                }
+                            }
+                        }
+                        cur_tag = tag;
+                    }
+                }
+                Ok(Event::Empty(e)) if in_msg => {
+                    let tag = local_name(e.name().as_ref());
+                    if in_ext_prop && tag == "ExtendedFieldURI" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "PropertyTag" {
+                                let val = attr.unescape_value().unwrap_or_default();
+                                if val.eq_ignore_ascii_case("0x5d01")
+                                    || val.eq_ignore_ascii_case("0x5d02")
+                                {
+                                    ext_prop_is_sender_smtp = true;
+                                }
+                            }
+                        }
+                    } else if tag == "ItemId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                id = attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    } else if tag == "ParentFolderId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                parent_folder_id =
+                                    attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    } else if tag == "ConversationId" {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == "Id" {
+                                conv_id = attr.unescape_value().unwrap_or_default().into_owned();
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Text(t)) if in_msg => {
+                    let txt = t.unescape().unwrap_or_default().into_owned();
+                    match cur_tag.as_str() {
+                        "Subject" => subject.push_str(&txt),
+                        "Preview" => preview.push_str(&txt),
+                        "DisplayTo" => display_to.push_str(&txt),
+                        "DisplayCc" => display_cc.push_str(&txt),
+                        "DateTimeReceived" => received.push_str(&txt),
+                        "IsRead" => is_read = txt.eq_ignore_ascii_case("true"),
+                        "HasAttachments" => has_attachments = txt.eq_ignore_ascii_case("true"),
+                        "FlagStatus" => flagged = txt.eq_ignore_ascii_case("flagged"),
+                        "Name" if in_from => from_name.push_str(&txt),
+                        "EmailAddress" if in_from => from_email.push_str(&txt),
+                        "Value" if in_ext_prop && ext_prop_is_sender_smtp && sender_smtp.is_empty() => {
+                            sender_smtp.push_str(&txt);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    let tag = local_name(e.name().as_ref());
+                    if tag == "From" {
+                        in_from = false;
+                    } else if tag == "ExtendedProperty" {
+                        in_ext_prop = false;
+                        ext_prop_is_sender_smtp = false;
+                    } else if tag == "Message" && in_msg {
+                        in_msg = false;
+                        if !id.is_empty() {
+                            let tid = if conv_id.is_empty() {
+                                id.clone()
+                            } else {
+                                conv_id.clone()
+                            };
+                            let smtp_candidate = sender_smtp.trim();
+                            let effective_email = if !smtp_candidate.is_empty()
+                                && smtp_candidate.contains('@')
+                                && (from_email.trim().is_empty() || is_exchange_dn(&from_email))
+                            {
+                                smtp_candidate.to_string()
+                            } else {
+                                from_email.trim().to_string()
+                            };
+                            let display_from = if from_name.trim().is_empty() {
+                                effective_email
+                                    .split('@')
+                                    .next()
+                                    .unwrap_or(&effective_email)
+                                    .to_string()
+                            } else {
+                                from_name.trim().to_string()
+                            };
+                            out.push(RemoteMessageSummary {
+                                remote_id: id.clone(),
+                                remote_folder_id: parent_folder_id.clone(),
+                                thread_id: tid,
+                                subject: if subject.trim().is_empty() {
+                                    "(No subject)".to_string()
+                                } else {
+                                    subject.trim().to_string()
+                                },
+                                from_name: display_from,
+                                from_email: effective_email,
+                                to_addrs: normalize_ews_display_list(&display_to),
+                                cc_addrs: normalize_ews_display_list(&display_cc),
+                                received_at: parse_iso_timestamp(&received),
+                                unread: !is_read,
+                                starred: flagged,
+                                has_attachments,
+                                snippet: normalize_snippet(&preview),
+                            });
+                        }
+                    }
+                    cur_tag.clear();
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => break,
+                _ => {}
+            }
+        }
+
+        for msg in &mut out {
+            if is_exchange_dn(&msg.from_email) {
+                if let Some(smtp) = self.resolve_exchange_dn(&msg.from_email).await {
+                    if msg.from_name == msg.from_email || is_exchange_dn(&msg.from_name) {
+                        msg.from_name = smtp.split('@').next().unwrap_or(&smtp).to_string();
+                    }
+                    msg.from_email = smtp;
+                }
+            }
+        }
+        out.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        out.truncate(max_entries);
+        Ok(out)
+    }
+
     async fn fetch_message_body(
         &self,
         local_message_id: &str,
